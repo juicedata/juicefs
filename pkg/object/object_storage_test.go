@@ -1023,6 +1023,75 @@ func TestSharding(t *testing.T) {
 	testStorage(t, s)
 }
 
+type retryLimitListStore struct {
+	ObjectStorage
+	keys     []string
+	failures int
+}
+
+func (s *retryLimitListStore) List(ctx context.Context, prefix, startAfter, token, delimiter string, limit int64, followLink bool) ([]Object, bool, string, error) {
+	if startAfter != "" && s.failures > 0 {
+		s.failures--
+		return nil, false, "", errors.New("transient list error")
+	}
+	var objs []Object
+	for _, k := range s.keys {
+		if k > startAfter {
+			objs = append(objs, &obj{key: k})
+			if len(objs) == 2 {
+				break
+			}
+		}
+	}
+	if len(objs) == 0 {
+		return nil, false, "", nil
+	}
+	hasMore := objs[len(objs)-1].Key() < s.keys[len(s.keys)-1]
+	if !hasMore {
+		return objs, false, "", nil
+	}
+	return objs, true, objs[len(objs)-1].Key(), nil
+}
+
+func TestListAllRetryLimit(t *testing.T) {
+	keys := []string{"k0", "k1", "k2", "k3"}
+	mem, _ := newMem("paged", "", "", "")
+	for _, c := range []struct {
+		failures int
+		want     []string
+		failed   bool
+	}{
+		{maxListRetries, keys, false},
+		{maxListRetries + 1, keys[:2], true},
+	} {
+		t.Run(fmt.Sprintf("failures=%d", c.failures), func(t *testing.T) {
+			ch, err := ListAll(context.Background(), &retryLimitListStore{ObjectStorage: mem, keys: keys, failures: c.failures}, "", "", false, true)
+			if err != nil {
+				t.Fatalf("list all: %s", err)
+			}
+			var got []string
+			var failed bool
+			timeout := time.After(10 * time.Second)
+			for done := false; !done; {
+				select {
+				case o, ok := <-ch:
+					if !ok {
+						done = true
+					} else if o == nil {
+						failed = true
+					} else {
+						got = append(got, o.Key())
+					}
+				case <-timeout:
+					t.Fatalf("list all does not stop after %d failures, got %v", c.failures, got)
+				}
+			}
+			if failed != c.failed || !reflect.DeepEqual(got, c.want) {
+				t.Fatalf("got %v (failed %v), want %v (failed %v)", got, failed, c.want, c.failed)
+			}
+		})
+	}
+}
 func TestSQLite(t *testing.T) {
 	dbPath := filepath.Join(t.TempDir(), "teststore.db")
 	s, err := newSQLStore("sqlite3", dbPath, "", "")
