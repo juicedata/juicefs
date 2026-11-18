@@ -199,6 +199,7 @@ type wrapper struct {
 	supergroup string
 	conf       javaConf
 	cached     bool // retained in activefs after terminate=0 without a live handle
+	fixedIds   bool // set by jfs_set_ids; updateCtx keeps the identity
 }
 
 type logWriter struct {
@@ -401,6 +402,7 @@ type javaConf struct {
 	PushRemoteWriteAuth string `json:"pushRemoteWriteAuth"`
 	GuidMask            string `json:"guidMask"`
 	Caller              int    `json:"caller"`
+	UsageTag            string `json:"usageTag,omitempty"`
 	RootGroup           string `json:"rootGroup"` // Group name mapped to GID 0.
 	Subdir              string `json:"subdir"`
 
@@ -878,7 +880,11 @@ func jfs_init(credentialPtr uintptr, count int32, cname, cjsonConf, cuser, group
 			go vfs.Backup(m, blob, conf.BackupMeta, conf.BackupSkipTrash)
 		}
 		if !jConf.NoUsageReport && !jConf.NoSession {
-			go usage.ReportUsage(m, "java-sdk "+version.Version())
+			tag := "java-sdk"
+			if jConf.UsageTag != "" {
+				tag = jConf.UsageTag
+			}
+			go usage.ReportUsage(m, tag+" "+version.Version())
 		}
 		jfs, err := fs.NewFileSystem(conf, m, store, registry)
 		if err != nil {
@@ -917,6 +923,7 @@ func jfs_init(credentialPtr uintptr, count int32, cname, cjsonConf, cuser, group
 				return nil, nil
 			}
 		}
+		registries[jfs] = registry
 		return jfs, pushers
 	})
 }
@@ -1012,6 +1019,9 @@ func updateUidGrouping(name string, uidstr, grouping *string) {
 }
 
 func updateCtx(w *wrapper, groups []string) {
+	if w.fixedIds {
+		return
+	}
 	if w.isSuperuser(w.user, groups) {
 		w.ctx = meta.NewContext(uint32(os.Getpid()), 0, []uint32{0})
 	} else {
@@ -1105,6 +1115,7 @@ activeLoop:
 						}
 						w.Close()
 						delete(activefs, k)
+						delete(registries, w.FileSystem)
 						closePushers = w.pushers
 					} else {
 						w.cached = true
