@@ -99,6 +99,9 @@ func (f *jFile) Close() error {
 }
 
 func (j *juiceFS) Get(rCtx context.Context, key string, off, limit int64, getters ...object.AttrGetter) (io.ReadCloser, error) {
+	if err := object.CheckKey(key); err != nil {
+		return nil, err
+	}
 	ctx := meta.WrapWithoutCancel(rCtx, pid, uid, []uint32{gid})
 	f, err := j.jfs.Open(ctx, j.path(key), vfs.MODE_MASK_R)
 	if err != 0 {
@@ -121,6 +124,9 @@ var bufPool = sync.Pool{
 }
 
 func (j *juiceFS) Put(rCtx context.Context, key string, in io.Reader, getters ...object.AttrGetter) (err error) {
+	if err := object.CheckKey(key); err != nil {
+		return err
+	}
 	ctx := meta.WrapWithoutCancel(rCtx, pid, uid, []uint32{gid})
 	if vfs.IsSpecialName(key) {
 		return fmt.Errorf("skip special file %s for jfs: %w", key, utils.ErrSkipped)
@@ -184,6 +190,9 @@ func (j *juiceFS) Put(rCtx context.Context, key string, in io.Reader, getters ..
 }
 
 func (j *juiceFS) Delete(rCtx context.Context, key string, getters ...object.AttrGetter) error {
+	if err := object.CheckKey(key); err != nil {
+		return err
+	}
 	ctx := meta.WrapWithoutCancel(rCtx, pid, uid, []uint32{gid})
 	if key == "" {
 		return nil
@@ -231,6 +240,9 @@ func (o *jObj) StorageClass() string { return "" }
 func (o *jObj) Status() string       { return "" }
 
 func (j *juiceFS) Head(rCtx context.Context, key string) (object.Object, error) {
+	if err := object.CheckKey(key); err != nil {
+		return nil, err
+	}
 	ctx := meta.WrapWithoutCancel(rCtx, pid, uid, []uint32{gid})
 	errConv := func(eno syscall.Errno) error {
 		if errors.Is(eno, syscall.ENOENT) {
@@ -254,6 +266,9 @@ func (j *juiceFS) Head(rCtx context.Context, key string) (object.Object, error) 
 }
 
 func (j *juiceFS) List(ctx context.Context, prefix, marker, token, delimiter string, limit int64, followLink bool) ([]object.Object, bool, string, error) {
+	if err := object.CheckKey(prefix); err != nil {
+		return nil, false, "", err
+	}
 	if delimiter != "/" {
 		return nil, false, "", utils.ErrNotSUP
 	}
@@ -349,6 +364,9 @@ func (j *juiceFS) readDirSorted(dirname string, followLink bool) ([]*mEntry, sys
 }
 
 func (j *juiceFS) Chtimes(key string, mtime time.Time) error {
+	if err := object.CheckKey(key); err != nil {
+		return err
+	}
 	f, err := j.jfs.Lopen(ctx, j.path(key), 0)
 	if err != 0 {
 		return err
@@ -374,6 +392,9 @@ func syscallMode(i os.FileMode) (o uint32) {
 }
 
 func (j *juiceFS) Chmod(key string, mode os.FileMode) error {
+	if err := object.CheckKey(key); err != nil {
+		return err
+	}
 	f, err := j.jfs.Open(ctx, j.path(key), 0)
 	if err != 0 {
 		return err
@@ -383,6 +404,9 @@ func (j *juiceFS) Chmod(key string, mode os.FileMode) error {
 }
 
 func (j *juiceFS) Chown(key string, owner, group string) error {
+	if err := object.CheckKey(key); err != nil {
+		return err
+	}
 	uid := utils.LookupUser(owner)
 	gid := utils.LookupGroup(group)
 	if uid == -1 || gid == -1 {
@@ -397,6 +421,9 @@ func (j *juiceFS) Chown(key string, owner, group string) error {
 }
 
 func (j *juiceFS) Symlink(oldName, newName string) error {
+	if err := object.CheckKey(newName); err != nil {
+		return err
+	}
 	p := j.path(newName)
 	err := j.jfs.Symlink(ctx, oldName, p)
 	if err == syscall.ENOENT {
@@ -409,6 +436,9 @@ func (j *juiceFS) Symlink(oldName, newName string) error {
 }
 
 func (j *juiceFS) Readlink(name string) (string, error) {
+	if err := object.CheckKey(name); err != nil {
+		return "", err
+	}
 	target, err := j.jfs.Readlink(ctx, j.path(name))
 	return string(target), toError(err)
 }
