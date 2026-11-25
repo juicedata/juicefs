@@ -191,8 +191,8 @@ func TestWithRetry(t *testing.T) {
 		if IsFileSystem(s) {
 			t.Fatalf("mem should not be a file system")
 		}
-		if _, ok := As[SupportTier](s); !ok {
-			t.Fatalf("SupportTier should be kept")
+		if _, ok := As[SupportTier](s); ok {
+			t.Fatalf("mem should not support tiers")
 		}
 		s = WithRetry(WithPrefix(mem, "p/"))
 		if _, ok := As[SupportSymlink](s); ok || IsFileSystem(s) {
@@ -202,6 +202,16 @@ func TestWithRetry(t *testing.T) {
 		s = WithRetry(WithPrefix(file, "p/"))
 		if _, ok := As[SupportSymlink](s); !ok || !IsFileSystem(s) {
 			t.Fatalf("FileSystem and SupportSymlink should be kept")
+		}
+		if WithRetry(s) != s {
+			t.Fatalf("WithRetry should not wrap twice")
+		}
+		tier, ok := As[SupportTier](WithRetry(&fullCapStub{filestore: file.(*filestore)}))
+		if !ok {
+			t.Fatalf("SupportTier should be kept")
+		}
+		if err := tier.InitTiers(NewTiers("STANDARD_IA")); err != nil || tier.GetTier(ctx).Sc != "STANDARD_IA" {
+			t.Fatalf("init tiers: %v", err)
 		}
 		Shutdown(s)
 	})

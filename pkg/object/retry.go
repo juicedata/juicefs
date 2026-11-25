@@ -56,6 +56,9 @@ type withRetry struct {
 // WithRetry returns an object storage that retries requests failed with transient errors.
 // Optional capabilities of o resolved by As (FileSystem, SupportSymlink, ...) are not retried.
 func WithRetry(o ObjectStorage) ObjectStorage {
+	if _, ok := o.(*withRetry); ok {
+		return o
+	}
 	return &withRetry{o}
 }
 
