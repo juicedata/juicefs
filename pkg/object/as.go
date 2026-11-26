@@ -17,6 +17,7 @@
 package object
 
 import (
+	"context"
 	"io"
 	"os"
 	"time"
@@ -135,6 +136,6 @@ type prefixedUploadPartStream struct {
 	prefix string
 }
 
-func (p *prefixedUploadPartStream) UploadPartStream(key string, uploadID string, num int, in io.Reader) (*Part, error) {
-	return p.ups.UploadPartStream(p.prefix+key, uploadID, num, in)
+func (p *prefixedUploadPartStream) UploadPartStream(ctx context.Context, key string, uploadID string, num int, in io.Reader) (*Part, error) {
+	return p.ups.UploadPartStream(ctx, p.prefix+key, uploadID, num, in)
 }
