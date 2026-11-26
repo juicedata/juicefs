@@ -70,7 +70,7 @@ func TestCluster(t *testing.T) {
 	todo := make(chan object.Object, 100)
 	var conf Config
 	conf.Workers = []string{workerAddr}
-	addr, stop, err := startManager(&conf, todo, nil)
+	addr, stop, err := startManager(ctx, &conf, todo, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -90,7 +90,7 @@ func TestCluster(t *testing.T) {
 	// worker
 	conf.Manager = addr
 	mytodo := make(chan object.Object, 100)
-	go fetchJobs(mytodo, &conf, nil)
+	go fetchJobs(ctx, mytodo, &conf, nil)
 
 	todo <- &obj{key: "test"}
 	close(todo)
@@ -107,7 +107,7 @@ func TestCluster(t *testing.T) {
 	stop()
 	// drop the keep-alive connection closed by the manager, then ECONNREFUSED makes the worker exit (see sendStats)
 	http.DefaultClient.CloseIdleConnections()
-	if _, err := httpRequest("http://"+addr+"/stats", nil); !errors.Is(err, syscall.ECONNREFUSED) {
+	if _, err := httpRequest(ctx, "http://"+addr+"/stats", nil); !errors.Is(err, syscall.ECONNREFUSED) {
 		t.Fatalf("manager should refuse stats after stopped, got %v", err)
 	}
 }
@@ -311,7 +311,7 @@ func TestRetryUnfinished(t *testing.T) {
 		handled.IncrInt64(9) // all but lost were handled
 		failed.Increment()
 
-		retryUnfinished(src, dst, config, mgr, 0)
+		retryUnfinished(ctx, src, dst, config, mgr, 0)
 
 		assertDstHasKeys(t, dst, "lost", "fail")
 		if objs, n := mgr.unfinishedObjects(); len(objs) != 0 || n != 0 {
@@ -333,7 +333,7 @@ func TestRetryUnfinished(t *testing.T) {
 		mgr.MarkCompleted("done")
 		mgr.MarkFailed("fail")
 
-		retryUnfinished(src, dst, config, mgr, 0)
+		retryUnfinished(ctx, src, dst, config, mgr, 0)
 
 		for _, key := range []string{"lost", "fail"} {
 			if _, err := dst.Head(ctx, key); err == nil {
@@ -354,7 +354,7 @@ func TestRetryUnfinished(t *testing.T) {
 		handled.IncrInt64(9)
 		failed.Increment()
 
-		retryUnfinished(src, failPutStore{dst}, config, mgr, 0)
+		retryUnfinished(ctx, src, failPutStore{dst}, config, mgr, 0)
 
 		if n := failed.Current(); n != 2 {
 			t.Fatalf("expect 2 failed, got %d", n)
@@ -378,7 +378,7 @@ func TestRetryUnfinished(t *testing.T) {
 		handled.IncrInt64(4)
 		failed.Increment()
 
-		retryUnfinished(src, dst, config, mgr, 6)
+		retryUnfinished(ctx, src, dst, config, mgr, 6)
 
 		if _, err := dst.Head(ctx, "lost"); err == nil {
 			t.Fatalf("lost should not be retried")
@@ -396,7 +396,7 @@ func TestRetryUnfinished(t *testing.T) {
 			mgr.MarkCompleted("done")
 			handled.IncrInt64(4)
 
-			retryUnfinished(src, dst, config, mgr, 0)
+			retryUnfinished(ctx, src, dst, config, mgr, 0)
 
 			if _, err := dst.Head(ctx, "lost"); err == nil {
 				t.Fatalf("lost should not be retried with %s", name)
@@ -411,7 +411,7 @@ func TestRetryUnfinished(t *testing.T) {
 		mgr.MarkCompleted("done")
 		handled.IncrInt64(4)
 
-		retryUnfinished(src, dst, config, mgr, 0)
+		retryUnfinished(ctx, src, dst, config, mgr, 0)
 
 		assertDstHasKeys(t, dst, "lost")
 		if _, err := src.Head(ctx, "lost"); err == nil {

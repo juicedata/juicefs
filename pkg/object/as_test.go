@@ -54,7 +54,7 @@ func (s *fullCapStub) Shutdown() {
 	s.shutdowns++
 }
 
-func (s *fullCapStub) UploadPartStream(key string, uploadID string, num int, in io.Reader) (*Part, error) {
+func (s *fullCapStub) UploadPartStream(ctx context.Context, key string, uploadID string, num int, in io.Reader) (*Part, error) {
 	data, err := io.ReadAll(in)
 	if err != nil {
 		return nil, err
@@ -88,7 +88,7 @@ func (w *overridingWrapper) Readlink(name string) (string, error) {
 	return "target", nil
 }
 
-func (w *overridingWrapper) UploadPartStream(key string, uploadID string, num int, in io.Reader) (*Part, error) {
+func (w *overridingWrapper) UploadPartStream(ctx context.Context, key string, uploadID string, num int, in io.Reader) (*Part, error) {
 	w.calls = append(w.calls, "stream:"+key)
 	return &Part{Num: num}, nil
 }
@@ -228,7 +228,7 @@ func TestAsCapabilities(t *testing.T) {
 		prefixed := &passthroughWrapper{WithPrefix(stub, "dir/")}
 		ups, ok := As[SupportUploadPartStream](prefixed)
 		require.True(t, ok)
-		part, err := ups.UploadPartStream("obj", "uid", 2, bytes.NewReader([]byte("payload")))
+		part, err := ups.UploadPartStream(ctx, "obj", "uid", 2, bytes.NewReader([]byte("payload")))
 		require.NoError(t, err)
 		require.Equal(t, 2, part.Num)
 		require.Equal(t, []string{"dir/obj"}, stub.streamKeys)
@@ -304,7 +304,7 @@ func TestAsCapabilities(t *testing.T) {
 		require.Equal(t, "target", target)
 		ups, ok := As[SupportUploadPartStream](prefixed)
 		require.True(t, ok)
-		_, err = ups.UploadPartStream("k", "u", 1, bytes.NewReader(nil))
+		_, err = ups.UploadPartStream(ctx, "k", "u", 1, bytes.NewReader(nil))
 		require.NoError(t, err)
 		require.Equal(t, []string{"chtimes:p/k", "symlink:old->p/l", "readlink:p/l", "stream:p/k"}, w.calls)
 
