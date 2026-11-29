@@ -107,7 +107,7 @@
           },
           "editorMode": "code",
           "exemplar": false,
-          "expr": "sort(max(juicefs_uptime{vol_name=\"$name\", instance=~\"$instance\"}) by (${node_label}, juicefs_version))",
+          "expr": "sort(max(juicefs_uptime{vol_name=\"$name\", instance=~\"$instance\"}) by (${node_label}, juicefs_version, mp))",
           "format": "table",
           "instant": true,
           "legendFormat": "__auto",
@@ -126,14 +126,16 @@
             "includeByName": {},
             "indexByName": {
               "Time": 0,
-              "Value": 3,
+              "Value": 4,
               "${node_label}": 1,
-              "juicefs_version": 2
+              "juicefs_version": 2,
+              "mp": 3
             },
             "renameByName": {
               "Value": "uptime",
               "${node_label}": "",
-              "juicefs_version": "version"
+              "juicefs_version": "version",
+              "mp": "Mount point"
             }
           }
         }
