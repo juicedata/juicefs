@@ -21,6 +21,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -879,9 +880,15 @@ func (r *Replayer) compactChunk(ctx Context, e *ChangeEntry) error {
 	if err != nil {
 		return err
 	}
+	if skipped < 0 || skipped > math.MaxInt32 {
+		return fmt.Errorf("%s: argument 2 %d out of range", e.Op, skipped)
+	}
 	nslices, err := e.Int64(3)
 	if err != nil {
 		return err
+	}
+	if nslices <= 0 || nslices > math.MaxInt32 {
+		return fmt.Errorf("%s: argument 3 %d out of range", e.Op, nslices)
 	}
 	pos, err := e.Uint32(4)
 	if err != nil {
@@ -908,10 +915,10 @@ func (r *Replayer) applyCompactChunk(ctx Context, inode Ino, indx uint32, skippe
 	if st != 0 {
 		return st
 	}
-	n := skipped + nslices
-	if n > len(ss) {
+	if skipped > len(ss) || nslices > len(ss)-skipped {
 		return syscall.EINVAL
 	}
+	n := skipped + nslices
 	compacted := ss[skipped:n]
 	var delayed []byte
 	if m.toTrash(0) {
