@@ -4661,6 +4661,9 @@ func (m *redisMeta) doDelQuota(ctx Context, qtype uint32, key uint64) error {
 	if err != nil {
 		return err
 	}
+	if m.conf.ReadOnly {
+		return syscall.EROFS
+	}
 
 	field := strconv.FormatUint(key, 10)
 	_, err = m.rdb.TxPipelined(ctx, func(pipe redis.Pipeliner) error {
