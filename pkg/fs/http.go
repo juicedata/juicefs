@@ -120,13 +120,32 @@ func (hfs *webdavFS) OpenFile(ctx context.Context, name string, flag int, perm o
 		if err == syscall.ENOENT && flag&os.O_CREATE != 0 {
 			f, err = hfs.fs.Create(hfs.ctx, name, uint16(perm), hfs.umask)
 		}
-	} else if flag&os.O_TRUNC != 0 {
-		if errno := hfs.fs.Truncate(hfs.ctx, name, 0); errno != 0 {
-			return nil, errno
+	} else {
+		if f.info.IsDir() {
+			var dirMask uint8
+			switch flag & (os.O_RDONLY | os.O_WRONLY | os.O_RDWR) {
+			case os.O_RDONLY:
+				dirMask = meta.MODE_MASK_R
+			case os.O_WRONLY:
+				dirMask = meta.MODE_MASK_W
+			default:
+				dirMask = meta.MODE_MASK_R | meta.MODE_MASK_W
+			}
+			if flag&os.O_APPEND != 0 {
+				dirMask |= meta.MODE_MASK_W
+			}
+			if errno := hfs.fs.m.Access(hfs.ctx, f.inode, dirMask, f.info.attr); errno != 0 {
+				return nil, econv(errno)
+			}
 		}
-	} else if flag&os.O_APPEND != 0 {
-		if _, err := f.Seek(hfs.ctx, 0, 2); err != nil {
-			return nil, err
+		if flag&os.O_TRUNC != 0 {
+			if errno := hfs.fs.Truncate(hfs.ctx, name, 0); errno != 0 {
+				return nil, errno
+			}
+		} else if flag&os.O_APPEND != 0 {
+			if _, err := f.Seek(hfs.ctx, 0, 2); err != nil {
+				return nil, err
+			}
 		}
 	}
 	return &davFile{f, hfs.ctx, hfs.fs, hfs.config}, econv(err)
@@ -227,22 +246,22 @@ func (f *davFile) Patch(patches []webdav.Proppatch) ([]webdav.Propstat, error) {
 }
 
 func (f *davFile) Seek(offset int64, whence int) (int64, error) {
-	n, err := f.File.Seek(meta.Background(), offset, whence)
+	n, err := f.File.Seek(f.mctx, offset, whence)
 	return n, econv(err)
 }
 
 func (f *davFile) Read(b []byte) (n int, err error) {
-	n, err = f.File.Read(meta.Background(), b)
+	n, err = f.File.Read(f.mctx, b)
 	return n, econv(err)
 }
 
 func (f *davFile) Write(buf []byte) (n int, err error) {
-	n, err = f.File.Write(meta.Background(), buf)
+	n, err = f.File.Write(f.mctx, buf)
 	return n, econv(err)
 }
 
 func (f *davFile) Readdir(count int) (fi []os.FileInfo, err error) {
-	fi, err = f.File.Readdir(meta.Background(), count)
+	fi, err = f.File.Readdir(f.mctx, count)
 	// skip the first two (. and ..)
 	for len(fi) > 0 && (fi[0].Name() == "." || fi[0].Name() == "..") {
 		fi = fi[1:]
@@ -251,7 +270,7 @@ func (f *davFile) Readdir(count int) (fi []os.FileInfo, err error) {
 }
 
 func (f *davFile) Close() error {
-	return econv(f.File.Close(meta.Background()))
+	return econv(f.File.Close(f.mctx))
 }
 
 type WebdavConfig struct {
