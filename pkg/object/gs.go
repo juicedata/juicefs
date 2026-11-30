@@ -40,7 +40,6 @@ import (
 )
 
 type gs struct {
-	DefaultObjectStorage
 	clients []*storage.Client
 	index   uint64
 	bucket  string

@@ -41,7 +41,6 @@ import (
 )
 
 type wasb struct {
-	DefaultObjectStorage
 	container    *container.Client
 	azblobCli    *azblob.Client
 	cName        string

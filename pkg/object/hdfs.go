@@ -56,6 +56,12 @@ func (h *hdfsclient) String() string {
 	return fmt.Sprintf("hdfs://%s%s", h.addr, h.basePath)
 }
 
+func (h *hdfsclient) Limits() Limits {
+	l := h.DefaultObjectStorage.Limits()
+	l.IsFileSystem = true
+	return l
+}
+
 func (h *hdfsclient) path(key string) (string, error) {
 	if err := CheckKey(key); err != nil {
 		return "", err

@@ -438,6 +438,8 @@ func (j *juiceFS) Limits() object.Limits {
 	return object.Limits{
 		IsSupportMultipartUpload: true,
 		IsSupportUploadPartCopy:  false,
+		IsFileSystem:             true,
+		SupportSymlink:           true,
 		MinPartSize:              4 << 30,
 		MaxPartSize:              4 << 30,
 		MaxPartCount:             10000000,

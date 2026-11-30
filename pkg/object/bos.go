@@ -39,7 +39,6 @@ import (
 )
 
 type bosclient struct {
-	DefaultObjectStorage
 	bucket string
 	c      *bos.Client
 	tierStorage

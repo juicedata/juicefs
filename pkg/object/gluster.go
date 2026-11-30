@@ -52,6 +52,7 @@ func (g *gluster) String() string {
 func (g *gluster) Limits() Limits {
 	l := g.DefaultObjectStorage.Limits()
 	l.PutInplace = true
+	l.IsFileSystem = true
 	return l
 }
 

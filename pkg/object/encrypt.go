@@ -31,6 +31,7 @@ import (
 	"io"
 	"os"
 	"strings"
+	"time"
 
 	"github.com/emmansun/gmsm/pkcs8"
 	"github.com/emmansun/gmsm/sm2"
@@ -356,21 +357,35 @@ func (e *encrypted) Put(ctx context.Context, key string, in io.Reader, getters .
 	return e.ObjectStorage.Put(ctx, key, bytes.NewReader(ciphertext), getters...)
 }
 
-func (e *encrypted) InitTiers(init Tiers) error {
-	if o, ok := e.ObjectStorage.(SupportTier); ok {
-		if err := o.InitTiers(init); err != nil {
-			return err
-		}
-	}
-	return nil
+func (e *encrypted) Limits() Limits {
+	l := e.ObjectStorage.Limits()
+	l.IsFileSystem = false
+	l.SupportSymlink = false
+	return l
 }
 
-func (e *encrypted) GetTier(ctx context.Context) Tier {
-	if o, ok := e.ObjectStorage.(SupportTier); ok {
-		return o.GetTier(ctx)
-	}
-	return Tier{}
+func (e *encrypted) UploadPartStream(key string, uploadID string, num int, in io.Reader) (*Part, error) {
+	return nil, notSupported
+}
+
+func (e *encrypted) Chmod(path string, mode os.FileMode) error {
+	return notSupported
+}
+
+func (e *encrypted) Chown(path, owner, group string) error {
+	return notSupported
+}
+
+func (e *encrypted) Chtimes(path string, mtime time.Time) error {
+	return notSupported
+}
+
+func (e *encrypted) Symlink(oldName, newName string) error {
+	return notSupported
+}
+
+func (e *encrypted) Readlink(name string) (string, error) {
+	return "", notSupported
 }
 
 var _ ObjectStorage = (*encrypted)(nil)
-var _ SupportTier = (*encrypted)(nil)

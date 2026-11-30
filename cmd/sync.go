@@ -24,6 +24,7 @@ import (
 	_ "net/http/pprof"
 	"net/url"
 	"os"
+	"path"
 	"path/filepath"
 	"regexp"
 	"runtime"
@@ -378,7 +379,28 @@ func extractToken(uri string) (string, string) {
 	return uri, ""
 }
 
+// withPrefixAndDir returns base with prefix, and the storage of the prefix's parent
+// directory (sharing base) used to place the checkpoint of a single-file sync.
+func withPrefixAndDir(base object.ObjectStorage, prefix string) (object.ObjectStorage, object.ObjectStorage) {
+	store := object.WithPrefix(base, prefix)
+	if prefix == "" || strings.HasSuffix(prefix, "/") {
+		return store, store
+	}
+	dir := path.Clean(path.Dir(prefix))
+	if dir == "." {
+		return store, base
+	}
+	return store, object.WithPrefix(base, strings.TrimRight(dir, "/")+"/")
+}
+
 func createSyncStorage(uri string, conf *sync.Config) (object.ObjectStorage, error) {
+	store, _, err := createSyncStorageWithDir(uri, conf)
+	return store, err
+}
+
+// createSyncStorageWithDir also returns the storage of the parent directory of uri,
+// which is the storage itself if uri denotes a directory.
+func createSyncStorageWithDir(uri string, conf *sync.Config) (object.ObjectStorage, object.ObjectStorage, error) {
 	// nolint:staticcheck
 	uri = strings.TrimPrefix(uri, "sftp://")
 	if !strings.Contains(uri, "://") {
@@ -409,7 +431,8 @@ func createSyncStorage(uri string, conf *sync.Config) (object.ObjectStorage, err
 				user = parts[0]
 				pass = parts[1]
 			}
-			return object.CreateStorage("sftp", uri, user, pass, "")
+			store, err := object.CreateStorage("sftp", uri, user, pass, "")
+			return store, store, err
 		}
 	}
 	uri, token := extractToken(uri)
@@ -433,7 +456,7 @@ func createSyncStorage(uri string, conf *sync.Config) (object.ObjectStorage, err
 	} else if name == "jfs" {
 		endpoint, err = url.PathUnescape(u.Host)
 		if err != nil {
-			return nil, fmt.Errorf("unescape %s: %s", u.Host, err)
+			return nil, nil, fmt.Errorf("unescape %s: %s", u.Host, err)
 		}
 		if os.Getenv(endpoint) != "" {
 			conf.Env[endpoint] = os.Getenv(endpoint)
@@ -459,7 +482,7 @@ func createSyncStorage(uri string, conf *sync.Config) (object.ObjectStorage, err
 		if pathStyle, _ := strconv.ParseBool(q.Get("path-style")); pathStyle {
 			container, prefix, _ := strings.Cut(strings.TrimPrefix(u.Path, "/"), "/")
 			if container == "" {
-				return nil, fmt.Errorf("path-style swift URL %s has no container", utils.RemovePassword(uri))
+				return nil, nil, fmt.Errorf("path-style swift URL %s has no container", utils.RemovePassword(uri))
 			}
 			endpoint += "/" + url.PathEscape(container)
 			u.Path = "/" + prefix
@@ -471,6 +494,7 @@ func createSyncStorage(uri string, conf *sync.Config) (object.ObjectStorage, err
 	}
 
 	store, err := object.CreateStorage(name, endpoint, accessKey, secretKey, token)
+	dirStore := store
 	if name == "nfs" && err != nil {
 		p := u.Path
 		for err != nil && strings.Contains(err.Error(), "MNT3ERR_NOENT") {
@@ -478,46 +502,53 @@ func createSyncStorage(uri string, conf *sync.Config) (object.ObjectStorage, err
 			store, err = object.CreateStorage(name, u.Host+p, accessKey, secretKey, token)
 		}
 		if err == nil {
-			store = object.WithPrefix(store, u.Path[len(p):])
+			store, dirStore = withPrefixAndDir(store, u.Path[len(p):])
 		}
 	}
 	if err != nil {
-		return nil, fmt.Errorf("create %s %s: %s", name, endpoint, err)
+		return nil, nil, fmt.Errorf("create %s %s: %s", name, endpoint, err)
 	}
 
 	if conf.Links {
-		if _, ok := store.(object.SupportSymlink); !ok {
+		if !store.Limits().SupportSymlink {
 			logger.Warnf("storage %q does not support symlink, ignore it", utils.RemovePassword(uri))
 			conf.Links = false
 		}
 	}
 
 	if conf.Perms {
-		if _, ok := store.(object.FileSystem); !ok {
+		if !store.Limits().IsFileSystem {
 			logger.Warnf("%q is not a file system, can not preserve permissions", store)
 			conf.Perms = false
 		}
 	}
 	switch name {
-	case "file", "nfs":
+	case "file":
+		if !strings.HasSuffix(endpoint, "/") {
+			dir := strings.TrimRight(path.Clean(path.Dir(endpoint)), "/") + "/"
+			if dirStore, err = object.CreateStorage(name, dir, accessKey, secretKey, token); err != nil {
+				return nil, nil, fmt.Errorf("create %s %s: %s", name, dir, err)
+			}
+		}
+	case "nfs":
 	case "minio":
 		if strings.Count(u.Path, "/") > 1 {
 			// skip bucket name
-			store = object.WithPrefix(store, strings.SplitN(u.Path[1:], "/", 2)[1])
+			store, dirStore = withPrefixAndDir(store, strings.SplitN(u.Path[1:], "/", 2)[1])
 		}
 	case "s3":
 		if isS3PathTypeUrl && strings.Count(u.Path, "/") > 1 {
-			store = object.WithPrefix(store, strings.SplitN(u.Path[1:], "/", 2)[1])
+			store, dirStore = withPrefixAndDir(store, strings.SplitN(u.Path[1:], "/", 2)[1])
 		} else if len(u.Path) > 1 {
-			store = object.WithPrefix(store, u.Path[1:])
+			store, dirStore = withPrefixAndDir(store, u.Path[1:])
 		}
 	default:
 		if len(u.Path) > 1 {
-			store = object.WithPrefix(store, u.Path[1:])
+			store, dirStore = withPrefixAndDir(store, u.Path[1:])
 		}
 	}
 	object.InitStorageTiers(store, object.NewTiers(""))
-	return store, nil
+	return store, dirStore, nil
 }
 
 func isS3PathType(endpoint string) bool {
@@ -606,7 +637,7 @@ func doSync(c *cli.Context) error {
 	if err != nil {
 		return err
 	}
-	dst, err := createSyncStorage(dstURL, config)
+	dst, ckptDst, err := createSyncStorageWithDir(dstURL, config)
 	if err != nil {
 		return err
 	}
@@ -620,6 +651,12 @@ func doSync(c *cli.Context) error {
 	src, err = wrapSyncEncryptedStore(src, c.String("decrypt-rsa-key"), "JFS_DECRYPT_RSA_PASSPHRASE", "decrypt", c.String("decrypt-algo"))
 	if err != nil {
 		return err
+	}
+	if config.EnableCheckpoint && config.Manager == "" && ckptDst != dst {
+		// ckptDst shares the underlying storage with dst, so only wrap encryption here.
+		if config.CheckpointStorage, err = wrapSyncEncryptedStore(ckptDst, c.String("encrypt-rsa-key"), "JFS_ENCRYPT_RSA_PASSPHRASE", "encrypt", c.String("encrypt-algo")); err != nil {
+			return err
+		}
 	}
 	dst, err = wrapSyncEncryptedStore(dst, c.String("encrypt-rsa-key"), "JFS_ENCRYPT_RSA_PASSPHRASE", "encrypt", c.String("encrypt-algo"))
 	if err != nil {

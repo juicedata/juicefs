@@ -654,9 +654,14 @@ func TestCheckpointPlacedAtParentForFileDst(t *testing.T) {
 	src, _ := object.CreateStorage("mem", "src", "", "", "")
 	base, _ := object.CreateStorage("mem", "base", "", "", "")
 	fileDst := object.WithPrefix(base, "subdir/target")
+	parentDst := object.WithPrefix(base, "subdir/")
+	cfg := &Config{CheckpointStorage: parentDst}
 
-	mgr := NewCheckpointManager(src, fileDst, nil)
+	mgr := NewCheckpointManager(src, fileDst, cfg)
 
+	if mgr.checkpointKey != generateCheckpointKey(src.String(), fileDst.String(), cfg) {
+		t.Errorf("checkpoint key hash changed unexpectedly: got %q", mgr.checkpointKey)
+	}
 	if strings.HasPrefix(mgr.checkpointKey, "/") {
 		t.Errorf("checkpoint key should not start with '/': %q", mgr.checkpointKey)
 	}
@@ -669,7 +674,7 @@ func TestCheckpointPlacedAtParentForFileDst(t *testing.T) {
 		t.Fatalf("Save: %v", err)
 	}
 
-	loader := NewCheckpointManager(src, fileDst, nil)
+	loader := NewCheckpointManager(src, fileDst, cfg)
 	if _, err := loader.Load(); err != nil {
 		t.Errorf("Load via file-like dst should succeed: %v", err)
 	}

@@ -75,6 +75,13 @@ type sftpStore struct {
 	pool   []*conn
 }
 
+func (f *sftpStore) Limits() Limits {
+	l := f.DefaultObjectStorage.Limits()
+	l.IsFileSystem = true
+	l.SupportSymlink = true
+	return l
+}
+
 // Open a new connection to the SFTP server.
 func (f *sftpStore) sftpConnection() (c *conn, err error) {
 	c = &conn{

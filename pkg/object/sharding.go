@@ -39,6 +39,8 @@ func (s *sharded) String() string {
 func (s *sharded) Limits() Limits {
 	l := s.stores[0].Limits()
 	l.IsSupportUploadPartCopy = false
+	l.IsFileSystem = false
+	l.SupportSymlink = false
 	return l
 }
 
@@ -78,11 +80,17 @@ func (s *sharded) Delete(ctx context.Context, key string, getters ...AttrGetter)
 	return s.pick(key).Delete(ctx, key, getters...)
 }
 
+func (s *sharded) Shutdown() {
+	for _, st := range s.stores {
+		Shutdown(st)
+	}
+}
+
 func (s *sharded) InitTiers(init Tiers) error {
 	var err = notSupported
 	for _, o := range s.stores {
-		if o, ok := o.(SupportTier); ok {
-			err = o.InitTiers(init)
+		if e := o.InitTiers(init); !errors.Is(e, notSupported) {
+			err = e
 		}
 	}
 	return err
@@ -90,8 +98,8 @@ func (s *sharded) InitTiers(init Tiers) error {
 
 func (s *sharded) GetTier(ctx context.Context) Tier {
 	for _, o := range s.stores {
-		if o, ok := o.(SupportTier); ok {
-			return o.GetTier(ctx)
+		if t := o.GetTier(ctx); t != (Tier{}) {
+			return t
 		}
 	}
 	return Tier{}
@@ -284,5 +292,4 @@ func NewSharded(name, endpoint, ak, sk, token string, shards int) (ObjectStorage
 	return &sharded{stores: stores}, nil
 }
 
-var _ SupportTier = (*sharded)(nil)
 var _ ObjectStorage = (*sharded)(nil)

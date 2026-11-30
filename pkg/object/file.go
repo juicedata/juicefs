@@ -44,6 +44,13 @@ type filestore struct {
 	root string
 }
 
+func (d *filestore) Limits() Limits {
+	l := d.DefaultObjectStorage.Limits()
+	l.IsFileSystem = true
+	l.SupportSymlink = true
+	return l
+}
+
 func (d *filestore) Symlink(oldName, newName string) error {
 	p, err := d.path(newName)
 	if err != nil {

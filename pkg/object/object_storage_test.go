@@ -107,12 +107,10 @@ func listAll(ctx context.Context, s ObjectStorage, prefix, marker string, limit 
 
 func setStorageClass(o ObjectStorage) string {
 	sc := getScStr(o)
-	if os, ok := o.(SupportTier); ok {
-		tiers := NewTiers(sc)
-		tiers[1] = Tier{ID: 1, Sc: sc}
-		if err := os.InitTiers(tiers); err != nil {
-			logger.Warnf("Set storage tier: %s", err)
-		}
+	tiers := NewTiers(sc)
+	tiers[1] = Tier{ID: 1, Sc: sc}
+	if err := o.InitTiers(tiers); err != nil && !errors.Is(err, notSupported) {
+		logger.Warnf("Set storage tier: %s", err)
 	}
 	return sc
 }
@@ -237,8 +235,7 @@ func testStorage(t *testing.T, s ObjectStorage) {
 	if d, e := get(s, "test", 6, 2); e != nil || d != "" {
 		t.Logf("out-of-range get: '', but got %v, error: %s", len(d), e)
 	}
-	switch s.(*withPrefix).os.(type) {
-	case FileSystem:
+	if s.Limits().IsFileSystem {
 		objs, err2 := listAll(ctx, s, "", "", 2, true)
 		if err2 == nil {
 			if len(objs) != 2 {
@@ -270,7 +267,10 @@ func testStorage(t *testing.T, s ObjectStorage) {
 		} else if len(objs) != 0 {
 			t.Fatalf("list3 should not return anything, but got %d", len(objs))
 		}
-	default:
+	} else {
+		if err := s.Chmod("test", 0644); !errors.Is(err, notSupported) {
+			t.Fatalf("non-filesystem Chmod should return notSupported, got %v", err)
+		}
 		objs, err2 := listAll(ctx, s, "", "", 1, true)
 		if err2 == nil {
 			if len(objs) != 1 {
@@ -350,7 +350,7 @@ func testStorage(t *testing.T, s ObjectStorage) {
 			t.Logf("list is not supported")
 		}
 	} else {
-		if _, ok := s.(*withPrefix).os.(FileSystem); !ok {
+		if !s.Limits().IsFileSystem {
 			keys := []string{"a/", "a1", "b/", "c/"}
 			if len(obs) != 4 {
 				t.Fatalf("list should return 4 results but got %d", len(obs))
@@ -393,8 +393,7 @@ func testStorage(t *testing.T, s ObjectStorage) {
 			t.Logf("list with delimiter is not supported")
 		}
 	} else {
-		switch s.(*withPrefix).os.(type) {
-		case FileSystem:
+		if s.Limits().IsFileSystem {
 			if len(obs) == 0 || obs[0].Key() != "" {
 				t.Fatalf("list should return itself")
 			} else {
@@ -435,8 +434,7 @@ func testStorage(t *testing.T, s ObjectStorage) {
 			t.Logf("list with delimiter is not supported")
 		}
 	} else {
-		switch s.(*withPrefix).os.(type) {
-		case FileSystem:
+		if s.Limits().IsFileSystem {
 			if len(obs) == 0 || obs[0].Key() != "a/" {
 				t.Fatalf("list should return itself")
 			} else {
@@ -996,9 +994,8 @@ func TestMarsharl(t *testing.T) {
 	if err := s.Put(ctx, "hello", bytes.NewReader([]byte("world"))); err != nil {
 		t.Fatalf("PUT failed: %s", err)
 	}
-	fs := s.(FileSystem)
-	_ = fs.Chown("hello", "user", "group")
-	_ = fs.Chmod("hello", 0764)
+	_ = s.Chown("hello", "user", "group")
+	_ = s.Chmod("hello", 0764)
 	o, err := s.Head(ctx, "hello")
 	if err != nil {
 		t.Fatalf("HEAD failed: %s", err)
@@ -1261,7 +1258,7 @@ func TestListPrefixBoundary(t *testing.T) {
 
 func testListPrefixBoundary(t *testing.T, store ObjectStorage) {
 	t.Helper()
-	_, isFileSystem := store.(FileSystem)
+	isFileSystem := store.Limits().IsFileSystem
 	_, isMinIO := store.(*minio)
 	store = WithPrefix(store, fmt.Sprintf("unit-test/list-prefix-boundary-%d/", time.Now().UnixNano()))
 	// Flat keys also allow filesystem backends to use the same fixture.

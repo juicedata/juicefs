@@ -51,6 +51,13 @@ type nfsStore struct {
 	target *nfs.Target
 }
 
+func (n *nfsStore) Limits() Limits {
+	l := n.DefaultObjectStorage.Limits()
+	l.IsFileSystem = true
+	l.SupportSymlink = true
+	return l
+}
+
 type nfsEntry struct {
 	*nfs.EntryPlus
 	name      string

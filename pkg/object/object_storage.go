@@ -50,21 +50,6 @@ func setUserAgent(req *http.Request) {
 	req.Header.Set("User-Agent", UserAgent)
 }
 
-type MtimeChanger interface {
-	Chtimes(path string, mtime time.Time) error
-}
-
-type SupportSymlink interface {
-	// Symlink create a symbolic link
-	Symlink(oldName, newName string) error
-	// Readlink read a symbolic link
-	Readlink(name string) (string, error)
-}
-
-type SupportUploadPartStream interface {
-	UploadPartStream(key string, uploadID string, num int, in io.Reader) (*Part, error)
-}
-
 type File interface {
 	Object
 	Owner() string
@@ -128,12 +113,6 @@ func UnmarshalObject(m map[string]interface{}) Object {
 	return &o
 }
 
-type FileSystem interface {
-	MtimeChanger
-	Chmod(path string, mode os.FileMode) error
-	Chown(path string, owner, group string) error
-}
-
 var notSupported = utils.ErrNotSUP
 
 // CheckKey returns an error wrapping utils.ErrUnsafeKey if key could escape the root of a storage that maps keys to paths.
@@ -178,6 +157,10 @@ func (s DefaultObjectStorage) UploadPart(ctx context.Context, key string, upload
 	return nil, notSupported
 }
 
+func (s DefaultObjectStorage) UploadPartStream(key string, uploadID string, num int, in io.Reader) (*Part, error) {
+	return nil, notSupported
+}
+
 func (s DefaultObjectStorage) UploadPartCopy(ctx context.Context, key string, uploadID string, num int, srcKey string, off, size int64) (*Part, error) {
 	return nil, notSupported
 }
@@ -203,6 +186,36 @@ func (s DefaultObjectStorage) ListAll(ctx context.Context, prefix, marker string
 func (s DefaultObjectStorage) Restore(ctx context.Context, key string, days int32) error {
 	return notSupported
 }
+
+func (s DefaultObjectStorage) Chmod(path string, mode os.FileMode) error {
+	return notSupported
+}
+
+func (s DefaultObjectStorage) Chown(path, owner, group string) error {
+	return notSupported
+}
+
+func (s DefaultObjectStorage) Chtimes(path string, mtime time.Time) error {
+	return notSupported
+}
+
+func (s DefaultObjectStorage) Symlink(oldName, newName string) error {
+	return notSupported
+}
+
+func (s DefaultObjectStorage) Readlink(name string) (string, error) {
+	return "", notSupported
+}
+
+func (s DefaultObjectStorage) InitTiers(init Tiers) error {
+	return notSupported
+}
+
+func (s DefaultObjectStorage) GetTier(ctx context.Context) Tier {
+	return Tier{}
+}
+
+func (s DefaultObjectStorage) Shutdown() {}
 
 type Creator func(bucket, accessKey, secretKey, token string) (ObjectStorage, error)
 
@@ -486,17 +499,13 @@ type TierKey struct{}
 
 const DefaultRestoreDays = 3
 
-type SupportTier interface {
-	InitTiers(init Tiers) error
-	GetTier(ctx context.Context) Tier
-}
-
 // InitStorageTiers applies tiers and warns if explicitly configured tiers cannot be set.
 func InitStorageTiers(storage ObjectStorage, tiers Tiers) {
-	if tierStorage, ok := storage.(SupportTier); ok {
-		if err := tierStorage.InitTiers(tiers); err != nil && hasConfiguredTiers(tiers) {
-			logger.Warnf("Set storage tier: %s", err)
-		}
+	if storage == nil {
+		return
+	}
+	if err := storage.InitTiers(tiers); err != nil && hasConfiguredTiers(tiers) {
+		logger.Warnf("Set storage tier: %s", err)
 	}
 }
 
@@ -515,6 +524,7 @@ type runtimeTier struct {
 }
 
 type tierStorage struct {
+	DefaultObjectStorage
 	tiers map[uint8]runtimeTier
 }
 

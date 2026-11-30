@@ -19,6 +19,7 @@ package object
 import (
 	"context"
 	"io"
+	"os"
 	"time"
 )
 
@@ -71,6 +72,8 @@ type Limits struct {
 	IsSupportMultipartUpload bool
 	IsSupportUploadPartCopy  bool
 	PutInplace               bool
+	IsFileSystem             bool
+	SupportSymlink           bool
 	MinPartSize              int64
 	MaxPartSize              int64
 	MaxPartCount             int64
@@ -107,6 +110,8 @@ type ObjectStorage interface {
 	CreateMultipartUpload(ctx context.Context, key string) (*MultipartUpload, error)
 	// UploadPart upload a part of an object.
 	UploadPart(ctx context.Context, key string, uploadID string, num int, body []byte) (*Part, error)
+	// UploadPartStream uploads a part of an object from a reader when supported.
+	UploadPartStream(key string, uploadID string, num int, in io.Reader) (*Part, error)
 	// UploadPartCopy Uploads a part by copying data from an existing object as data source.
 	UploadPartCopy(ctx context.Context, key string, uploadID string, num int, srcKey string, off, size int64) (*Part, error)
 	// AbortUpload abort a multipart upload.
@@ -117,27 +122,28 @@ type ObjectStorage interface {
 	ListUploads(ctx context.Context, marker string) ([]*PendingPart, string, error)
 	// Restore restores an archived object to be available for read.
 	Restore(ctx context.Context, key string, days int32) error
-}
 
-type Shutdownable interface {
+	// Chmod changes the mode of path on file-system storages.
+	Chmod(path string, mode os.FileMode) error
+	// Chown changes the owner and group of path on file-system storages.
+	Chown(path, owner, group string) error
+	// Chtimes updates the modification time of path when supported.
+	Chtimes(path string, mtime time.Time) error
+	// Symlink creates newName as a symbolic link to oldName when supported.
+	Symlink(oldName, newName string) error
+	// Readlink returns the destination of the named symbolic link when supported.
+	Readlink(name string) (string, error)
+
+	// InitTiers configures storage tiers when supported.
+	InitTiers(init Tiers) error
+	// GetTier returns the runtime tier for ctx when supported.
+	GetTier(ctx context.Context) Tier
+	// Shutdown releases resources held by the object storage.
 	Shutdown()
 }
 
 func Shutdown(o ObjectStorage) {
-	switch o := o.(type) {
-	case *encrypted:
-		Shutdown(o.ObjectStorage)
-	case *chunkedEncrypted:
-		Shutdown(o.ObjectStorage)
-	case *withPrefix:
-		Shutdown(o.os)
-	case *sharded:
-		for _, s := range o.stores {
-			Shutdown(s)
-		}
-	default:
-		if s, ok := o.(Shutdownable); ok {
-			s.Shutdown()
-		}
+	if o != nil {
+		o.Shutdown()
 	}
 }

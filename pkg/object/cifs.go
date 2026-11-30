@@ -43,7 +43,6 @@ type cifsConn struct {
 }
 
 var _ ObjectStorage = (*cifsStore)(nil)
-var _ FileSystem = (*cifsStore)(nil)
 
 type cifsStore struct {
 	DefaultObjectStorage
@@ -54,6 +53,12 @@ type cifsStore struct {
 	password        string
 	pool            chan *cifsConn
 	connIdleTimeout time.Duration
+}
+
+func (c *cifsStore) Limits() Limits {
+	l := c.DefaultObjectStorage.Limits()
+	l.IsFileSystem = true
+	return l
 }
 
 // checkCifsKey also treats `\` as a separator, since SMB uses it regardless of the client OS.
@@ -81,12 +86,10 @@ func (c *cifsStore) Chmod(path string, mode os.FileMode) error {
 	})
 }
 
-// Chown implements FileSystem.
 func (c *cifsStore) Chown(path string, owner string, group string) error {
 	return notSupported
 }
 
-// Chtimes implements MtimeChanger.
 func (c *cifsStore) Chtimes(path string, mtime time.Time) error {
 	if err := checkCifsKey(path); err != nil {
 		return err

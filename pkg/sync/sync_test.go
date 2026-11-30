@@ -430,14 +430,12 @@ func TestSyncLink(t *testing.T) {
 
 	a, _ := object.CreateStorage("file", tmpA, "", "", "")
 	a.Put(ctx, "a1", bytes.NewReader([]byte("test")))
-	as := a.(object.SupportSymlink)
-	as.Symlink(tmpA+"a1", "l1")
-	as.Symlink("./../a1", "d1/l2")
-	as.Symlink("./../notExist", "l3")
+	a.Symlink(tmpA+"a1", "l1")
+	a.Symlink("./../a1", "d1/l2")
+	a.Symlink("./../notExist", "l3")
 
 	b, _ := object.CreateStorage("file", tmpB, "", "", "")
-	bs := b.(object.SupportSymlink)
-	bs.Symlink(tmpB+"a1", "l1")
+	b.Symlink(tmpB+"a1", "l1")
 
 	if err := Sync(a, b, &Config{
 		Threads:     50,
@@ -453,7 +451,7 @@ func TestSyncLink(t *testing.T) {
 		t.Fatalf("sync: %s", err)
 	}
 
-	l1, err := bs.Readlink("l1")
+	l1, err := b.Readlink("l1")
 	if err != nil || l1 != tmpA+"a1" {
 		t.Fatalf("readlink: %s content: %s", err, l1)
 	}
@@ -465,7 +463,7 @@ func TestSyncLink(t *testing.T) {
 		t.Fatalf("read content failed: err %s content %s", err, string(c))
 	}
 
-	l2, err := bs.Readlink("d1/l2")
+	l2, err := b.Readlink("d1/l2")
 	if err != nil || l2 != "./../a1" {
 		t.Fatalf("readlink: %s", err)
 	}
@@ -477,7 +475,7 @@ func TestSyncLink(t *testing.T) {
 		t.Fatalf("read content failed: err %s content %s", err, string(c))
 	}
 
-	l3, err := bs.Readlink("l3")
+	l3, err := b.Readlink("l3")
 	if err != nil || l3 != "./../notExist" {
 		t.Fatalf("readlink: %s", err)
 	}
@@ -497,7 +495,7 @@ func TestSyncFilesFromSymlinkDirWithLinks(t *testing.T) {
 			if err := src.Put(ctx, "dir1/file1", bytes.NewReader([]byte("test"))); err != nil {
 				t.Fatalf("put file: %s", err)
 			}
-			if err := src.(object.SupportSymlink).Symlink("dir1", "dir-link"); err != nil {
+			if err := src.Symlink("dir1", "dir-link"); err != nil {
 				t.Fatalf("symlink dir-link: %s", err)
 			}
 
@@ -534,9 +532,8 @@ func TestSyncLinkWithOutFollow(t *testing.T) {
 
 	a, _ := object.CreateStorage("file", tmpA, "", "", "")
 	a.Put(ctx, "a1", bytes.NewReader([]byte("test")))
-	as := a.(object.SupportSymlink)
-	as.Symlink(tmpA+"a1", "l1")
-	as.Symlink("./../notExist", "l3")
+	a.Symlink(tmpA+"a1", "l1")
+	a.Symlink("./../notExist", "l3")
 
 	b, _ := object.CreateStorage("file", tmpB, "", "", "")
 
@@ -606,12 +603,10 @@ func TestSyncCheckAllLink(t *testing.T) {
 
 	a, _ := object.CreateStorage("file", tmpA, "", "", "")
 	a.Put(ctx, "a1", bytes.NewReader([]byte("test")))
-	as := a.(object.SupportSymlink)
-	as.Symlink(tmpA+"a1", "l1")
+	a.Symlink(tmpA+"a1", "l1")
 
 	b, _ := object.CreateStorage("file", tmpB, "", "", "")
-	bs := b.(object.SupportSymlink)
-	bs.Symlink(tmpB+"a1", "l1")
+	b.Symlink(tmpB+"a1", "l1")
 
 	if err := Sync(a, b, &Config{
 		Threads:     50,
@@ -626,7 +621,7 @@ func TestSyncCheckAllLink(t *testing.T) {
 		t.Fatalf("sync: %s", err)
 	}
 
-	l1, err := bs.Readlink("l1")
+	l1, err := b.Readlink("l1")
 	if err != nil || l1 != tmpA+"a1" {
 		t.Fatalf("readlink: %s content: %s", err, l1)
 	}
@@ -645,11 +640,9 @@ func TestSyncCheckNewLink(t *testing.T) {
 
 	a, _ := object.CreateStorage("file", tmpA, "", "", "")
 	a.Put(ctx, "a1", bytes.NewReader([]byte("test")))
-	as := a.(object.SupportSymlink)
-	as.Symlink(tmpA+"a1", "l1")
+	a.Symlink(tmpA+"a1", "l1")
 
 	b, _ := object.CreateStorage("file", tmpB, "", "", "")
-	bs := b.(object.SupportSymlink)
 
 	if err := Sync(a, b, &Config{
 		Threads:     50,
@@ -664,7 +657,7 @@ func TestSyncCheckNewLink(t *testing.T) {
 		t.Fatalf("sync: %s", err)
 	}
 
-	l1, err := bs.Readlink("l1")
+	l1, err := b.Readlink("l1")
 	if err != nil || l1 != tmpA+"a1" {
 		t.Fatalf("readlink: %s content: %s", err, l1)
 	}
