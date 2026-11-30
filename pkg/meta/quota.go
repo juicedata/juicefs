@@ -1067,6 +1067,10 @@ func (m *baseMeta) repairUgUsage(ctx Context, qtype uint32, usageMap map[uint64]
 }
 
 func (m *baseMeta) checkUGUsage(ctx Context, repair bool, quotas map[string]*Quota) error {
+	if !m.getFormat().UserGroupQuota {
+		return nil
+	}
+
 	userUsage, groupUsage, err := m.scanGlobalUserGroupUsage(ctx)
 	if err != nil {
 		return fmt.Errorf("scan global user group usage: %w", err)
