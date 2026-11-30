@@ -2128,16 +2128,21 @@ func (m *baseMeta) Open(ctx Context, inode Ino, flags uint32, attr *Attr) (st sy
 	if m.conf.ReadOnly && flags&(syscall.O_WRONLY|syscall.O_RDWR|syscall.O_TRUNC|syscall.O_APPEND) != 0 {
 		return syscall.EROFS
 	}
+	if attr == nil {
+		attr = &Attr{}
+	}
+	var cached bool
 	defer func() {
 		if st == 0 {
 			m.touchAtime(ctx, inode, attr)
+		} else if cached {
+			_ = m.Close(ctx, inode)
 		}
 	}()
 	if m.conf.OpenCache > 0 && m.of.OpenCheck(inode, attr) {
-		return 0
-	}
-	// attr may be valid, see fs.Open()
-	if attr != nil && !attr.Full {
+		cached = true
+	} else if !attr.Full {
+		// attr may be valid, see fs.Open()
 		if st = m.GetAttr(ctx, inode, attr); st != 0 {
 			return
 		}
@@ -2172,7 +2177,9 @@ func (m *baseMeta) Open(ctx Context, inode Ino, flags uint32, attr *Attr) (st sy
 			return syscall.EPERM
 		}
 	}
-	m.of.Open(inode, attr)
+	if !cached {
+		m.of.Open(inode, attr)
+	}
 	return 0
 }
 

@@ -3575,12 +3575,12 @@ func testOpenCache(t *testing.T, m Meta) {
 	ctx := Background()
 	var inode Ino
 	var attr = &Attr{}
-	if st := m.Create(ctx, 1, "f", 0644, 022, 0, &inode, attr); st != 0 {
-		t.Fatalf("create f: %s", st)
+	if st := m.Create(ctx, 1, "oc_f", 0644, 022, 0, &inode, attr); st != 0 {
+		t.Fatalf("create oc_f: %s", st)
 	}
-	defer m.Unlink(ctx, 1, "f")
+	defer m.Unlink(ctx, 1, "oc_f")
 	if st := m.Open(ctx, inode, syscall.O_RDWR, attr); st != 0 {
-		t.Fatalf("open f: %s", st)
+		t.Fatalf("open oc_f: %s", st)
 	}
 	defer m.Close(ctx, inode)
 
@@ -3600,6 +3600,114 @@ func testOpenCache(t *testing.T, m Meta) {
 	}
 	if attr.Uid != 1 {
 		t.Fatalf("attr uid should be 1: %+v", *attr)
+	}
+
+	base := m.getBase()
+	origOpenCache, origExpire := base.conf.OpenCache, base.of.expire
+	base.conf.OpenCache = time.Minute
+	base.of.expire = time.Minute
+	defer func() {
+		base.conf.OpenCache = origOpenCache
+		base.of.expire = origExpire
+	}()
+
+	owner := NewContext(1, 2000, []uint32{2000})
+	other := NewContext(2, 1000, []uint32{1000})
+
+	// Create populates the open cache; another user must still fail Access.
+	var privIno Ino
+	var privAttr Attr
+	if st := m.Create(owner, 1, "oc_private", 0600, 0, 0, &privIno, &privAttr); st != 0 {
+		t.Fatalf("create oc_private: %s", st)
+	}
+	defer m.Unlink(ctx, 1, "oc_private")
+	if st := m.Open(other, privIno, syscall.O_RDONLY, &Attr{}); st != syscall.EACCES {
+		t.Fatalf("open cached 0600 by other O_RDONLY: got %s, want EACCES", st)
+	}
+	if st := m.Open(other, privIno, syscall.O_WRONLY, &Attr{}); st != syscall.EACCES {
+		t.Fatalf("open cached 0600 by other O_WRONLY: got %s, want EACCES", st)
+	}
+	if st := m.Open(owner, privIno, syscall.O_RDONLY, &Attr{}); st != 0 {
+		t.Fatalf("open cached 0600 by owner: %s", st)
+	}
+	_ = m.Close(owner, privIno)
+	_ = m.Close(owner, privIno) // close handle opened by Create
+	if base.of.IsOpen(privIno) {
+		t.Fatalf("rejected cached opens leaked openfiles refs for inode %d", privIno)
+	}
+
+	// Create with write-only mode for owner (0200): owner O_RDONLY must still fail.
+	var woOwnerIno Ino
+	if st := m.Create(other, 1, "oc_wo_owner", 0200, 0, 0, &woOwnerIno, &Attr{}); st != 0 {
+		t.Fatalf("create oc_wo_owner: %s", st)
+	}
+	defer m.Unlink(ctx, 1, "oc_wo_owner")
+	if st := m.Open(other, woOwnerIno, syscall.O_RDONLY, &Attr{}); st != syscall.EACCES {
+		t.Fatalf("open cached 0200 by owner O_RDONLY: got %s, want EACCES", st)
+	}
+	if st := m.Open(other, woOwnerIno, syscall.O_WRONLY, &Attr{}); st != 0 {
+		t.Fatalf("open cached 0200 by owner O_WRONLY: %s", st)
+	}
+	_ = m.Close(other, woOwnerIno)
+	_ = m.Close(other, woOwnerIno)
+
+	// Open O_WRONLY on 0622 populates cache; subsequent O_RDONLY must still fail.
+	var woIno Ino
+	if st := m.Create(owner, 1, "oc_wo", 0622, 0, 0, &woIno, &Attr{}); st != 0 {
+		t.Fatalf("create oc_wo: %s", st)
+	}
+	defer m.Unlink(ctx, 1, "oc_wo")
+	_ = m.Close(owner, woIno)
+	if st := m.Open(other, woIno, syscall.O_WRONLY, &Attr{}); st != 0 {
+		t.Fatalf("open 0622 O_WRONLY: %s", st)
+	}
+	_ = m.Close(other, woIno)
+	if st := m.Open(other, woIno, syscall.O_RDONLY, &Attr{}); st != syscall.EACCES {
+		t.Fatalf("open cached 0622 O_RDONLY: got %s, want EACCES", st)
+	}
+	if base.of.IsOpen(woIno) {
+		t.Fatalf("rejected cached O_RDONLY leaked openfiles refs for inode %d", woIno)
+	}
+
+	// Immutable and append-only flags must still be enforced on open-cache hits.
+	var flagIno Ino
+	if st := m.Create(ctx, 1, "oc_flags", 0666, 0, 0, &flagIno, &Attr{}); st != 0 {
+		t.Fatalf("create oc_flags: %s", st)
+	}
+	defer func() {
+		_ = m.SetAttr(ctx, flagIno, SetAttrFlag, 0, &Attr{Flags: 0})
+		_ = m.Unlink(ctx, 1, "oc_flags")
+	}()
+	_ = m.Close(ctx, flagIno)
+	if st := m.SetAttr(ctx, flagIno, SetAttrFlag, 0, &Attr{Flags: FlagImmutable}); st != 0 {
+		t.Fatalf("set immutable: %s", st)
+	}
+	if st := m.Open(ctx, flagIno, syscall.O_RDONLY, &Attr{}); st != 0 {
+		t.Fatalf("open immutable O_RDONLY: %s", st)
+	}
+	_ = m.Close(ctx, flagIno)
+	if st := m.Open(ctx, flagIno, syscall.O_WRONLY, &Attr{}); st != syscall.EPERM {
+		t.Fatalf("open cached immutable O_WRONLY: got %s, want EPERM", st)
+	}
+	if base.of.IsOpen(flagIno) {
+		t.Fatalf("rejected cached immutable open leaked openfiles refs for inode %d", flagIno)
+	}
+	if st := m.SetAttr(ctx, flagIno, SetAttrFlag, 0, &Attr{Flags: FlagAppend}); st != 0 {
+		t.Fatalf("set append: %s", st)
+	}
+	if st := m.Open(ctx, flagIno, syscall.O_RDONLY, &Attr{}); st != 0 {
+		t.Fatalf("open append O_RDONLY: %s", st)
+	}
+	_ = m.Close(ctx, flagIno)
+	if st := m.Open(ctx, flagIno, syscall.O_WRONLY, &Attr{}); st != syscall.EPERM {
+		t.Fatalf("open cached append O_WRONLY: got %s, want EPERM", st)
+	}
+	if st := m.Open(ctx, flagIno, syscall.O_WRONLY|syscall.O_APPEND, &Attr{}); st != 0 {
+		t.Fatalf("open cached append O_WRONLY|O_APPEND: %s", st)
+	}
+	_ = m.Close(ctx, flagIno)
+	if base.of.IsOpen(flagIno) {
+		t.Fatalf("rejected cached append open leaked openfiles refs for inode %d", flagIno)
 	}
 }
 
