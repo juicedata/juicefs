@@ -432,7 +432,11 @@ func createSyncStorageWithDir(uri string, conf *sync.Config) (object.ObjectStora
 				pass = parts[1]
 			}
 			store, err := object.CreateStorage("sftp", uri, user, pass, "")
-			return store, store, err
+			if err != nil {
+				return nil, nil, err
+			}
+			store = object.WithRetry(store)
+			return store, store, nil
 		}
 	}
 	uri, token := extractToken(uri)
@@ -495,6 +499,7 @@ func createSyncStorageWithDir(uri string, conf *sync.Config) (object.ObjectStora
 
 	store, err := object.CreateStorage(name, endpoint, accessKey, secretKey, token)
 	dirStore := store
+	var nfsPrefixed bool
 	if name == "nfs" && err != nil {
 		p := u.Path
 		for err != nil && strings.Contains(err.Error(), "MNT3ERR_NOENT") {
@@ -502,11 +507,18 @@ func createSyncStorageWithDir(uri string, conf *sync.Config) (object.ObjectStora
 			store, err = object.CreateStorage(name, u.Host+p, accessKey, secretKey, token)
 		}
 		if err == nil {
+			store = object.WithRetry(store)
 			store, dirStore = withPrefixAndDir(store, u.Path[len(p):])
+			nfsPrefixed = true
 		}
 	}
 	if err != nil {
 		return nil, nil, fmt.Errorf("create %s %s: %s", name, endpoint, err)
+	}
+	// jfs retries in its own chunk store
+	if name != "jfs" && !nfsPrefixed {
+		store = object.WithRetry(store)
+		dirStore = store
 	}
 
 	if conf.Links {
@@ -529,6 +541,7 @@ func createSyncStorageWithDir(uri string, conf *sync.Config) (object.ObjectStora
 			if dirStore, err = object.CreateStorage(name, dir, accessKey, secretKey, token); err != nil {
 				return nil, nil, fmt.Errorf("create %s %s: %s", name, dir, err)
 			}
+			dirStore = object.WithRetry(dirStore)
 		}
 	case "nfs":
 	case "minio":
@@ -678,6 +691,7 @@ func doSync(c *cli.Context) error {
 			prometheus.WrapRegistererWith(prometheus.Labels{"cmd": "sync", "pid": strconv.Itoa(os.Getpid())}, registry))
 		config.Registerer.MustRegister(collectors.NewProcessCollector(collectors.ProcessCollectorOpts{}))
 		config.Registerer.MustRegister(collectors.NewGoCollector())
+		object.InitMetrics(config.Registerer)
 		metricsAddr := exposeMetrics(c, config.Registerer, registry)
 		if c.IsSet("consul") {
 			metadata := make(map[string]string)
