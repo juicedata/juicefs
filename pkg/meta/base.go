@@ -53,6 +53,7 @@ const (
 	nlocks         = 1024
 	maxSymCacheNum = int32(10000)
 	unknownUsage   = -1
+	maxFileSize    = ChunkSize << 31
 )
 
 var (
@@ -2287,6 +2288,9 @@ func (m *baseMeta) Write(ctx Context, inode Ino, indx uint32, off uint32, slice 
 }
 
 func (m *baseMeta) Truncate(ctx Context, inode Ino, flags uint8, length uint64, attr *Attr, skipPermCheck bool) syscall.Errno {
+	if length >= maxFileSize {
+		return syscall.EFBIG
+	}
 	defer m.timeit("Truncate", time.Now())
 	f := m.of.find(inode)
 	if f != nil {
@@ -2321,6 +2325,9 @@ func (m *baseMeta) Fallocate(ctx Context, inode Ino, mode uint8, off uint64, siz
 	}
 	if size == 0 {
 		return syscall.EINVAL
+	}
+	if off >= maxFileSize || size >= maxFileSize-off {
+		return syscall.EFBIG
 	}
 	defer m.timeit("Fallocate", time.Now())
 	f := m.of.find(inode)

@@ -18,9 +18,12 @@ package meta
 
 import (
 	"fmt"
+	"math"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
+	"syscall"
 	"testing"
 	"time"
 )
@@ -145,5 +148,43 @@ func TestReplayMoveDuringDirStatFlush(t *testing.T) {
 	// a, b and f
 	if got := quotas[uint64(q)]; got.UsedSpace != 3*align4K(0) || got.UsedInodes != 3 {
 		t.Fatalf("quota usage of q: %+v", got)
+	}
+}
+
+func TestReplayTruncateAndFallocateBounds(t *testing.T) {
+	r, dst := newTestReplayer(t)
+	ctx := Background()
+	replayEntry(t, r, "CREATE(1,f,0,0,1,420,18,,Keep,true,0,420):5000")
+	replayEntry(t, r, "WRITE(5000,0,0,1,4096,1716440753,0):1")
+
+	entries := []string{
+		fmt.Sprintf("TRUNCATE(5000,4096,%d,0)", uint64(maxFileSize)),
+		fmt.Sprintf("TRUNCATE(5000,4096,%d,0)", uint64(math.MaxUint64)),
+		fmt.Sprintf("FALLOCATE(5000,%d,1,%d)", uint64(maxFileSize), fallocKeepSize),
+		fmt.Sprintf("FALLOCATE(5000,100,%d,%d)", uint64(math.MaxUint64-50), fallocPunchHole|fallocKeepSize),
+	}
+	for _, entry := range entries {
+		e, err := ParseChangeEntry(1, "1.0|"+entry+"|(3,1)")
+		if err != nil {
+			t.Fatalf("parse %s: %s", entry, err)
+		}
+		err = r.Replay(ctx, e)
+		if err == nil || !strings.Contains(err.Error(), syscall.EFBIG.Error()) {
+			t.Fatalf("replay %s: got %v, want %v", entry, err, syscall.EFBIG)
+		}
+	}
+
+	// Guard against uint64 addition overflow even if doFallocate is called directly.
+	var delta dirStat
+	var attr Attr
+	if st := dst.en.doFallocate(ctx, 5000, fallocPunchHole|fallocKeepSize, 100, math.MaxUint64-50, &delta, &attr); st != 0 {
+		t.Fatalf("doFallocate: %s", st)
+	}
+	var slices []Slice
+	if st := dst.Read(ctx, 5000, 0, &slices); st != 0 {
+		t.Fatalf("read chunk: %s", st)
+	}
+	if len(slices) != 2 || slices[0].Len != 100 || slices[1].Id != 0 || slices[1].Len != 3996 {
+		t.Fatalf("unexpected slices after doFallocate clamp: %+v", slices)
 	}
 }
