@@ -184,6 +184,15 @@ func WithCheckpointStorage(dst, ckpt object.ObjectStorage) object.ObjectStorage 
 	return &checkpointStorageHolder{ObjectStorage: dst, ckpt: ckpt}
 }
 
+// WrapCheckpointStorage applies fn to s, and if s carries a dedicated checkpoint
+// storage, applies fn to that checkpoint storage as well.
+func WrapCheckpointStorage(s object.ObjectStorage, fn func(object.ObjectStorage) object.ObjectStorage) object.ObjectStorage {
+	if h, ok := s.(*checkpointStorageHolder); ok {
+		return WithCheckpointStorage(fn(h.ObjectStorage), fn(h.ckpt))
+	}
+	return fn(s)
+}
+
 func resolveCheckpointStorage(dst object.ObjectStorage) object.ObjectStorage {
 	for o := dst; o != nil; {
 		if h, ok := o.(*checkpointStorageHolder); ok {

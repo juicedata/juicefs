@@ -391,7 +391,7 @@ func withPrefixAndDir(base object.ObjectStorage, prefix string) (object.ObjectSt
 	return store, object.WithPrefix(base, strings.TrimRight(dir, "/")+"/")
 }
 
-func createSyncStorage(uri string, conf *sync.Config) (object.ObjectStorage, object.ObjectStorage, error) {
+func createSyncStorage(uri string, conf *sync.Config) (object.ObjectStorage, error) {
 	// nolint:staticcheck
 	uri = strings.TrimPrefix(uri, "sftp://")
 	if !strings.Contains(uri, "://") {
@@ -422,8 +422,7 @@ func createSyncStorage(uri string, conf *sync.Config) (object.ObjectStorage, obj
 				user = parts[0]
 				pass = parts[1]
 			}
-			store, err := object.CreateStorage("sftp", uri, user, pass, "")
-			return store, store, err
+			return object.CreateStorage("sftp", uri, user, pass, "")
 		}
 	}
 	uri, token := extractToken(uri)
@@ -447,7 +446,7 @@ func createSyncStorage(uri string, conf *sync.Config) (object.ObjectStorage, obj
 	} else if name == "jfs" {
 		endpoint, err = url.PathUnescape(u.Host)
 		if err != nil {
-			return nil, nil, fmt.Errorf("unescape %s: %s", u.Host, err)
+			return nil, fmt.Errorf("unescape %s: %s", u.Host, err)
 		}
 		if os.Getenv(endpoint) != "" {
 			conf.Env[endpoint] = os.Getenv(endpoint)
@@ -473,7 +472,7 @@ func createSyncStorage(uri string, conf *sync.Config) (object.ObjectStorage, obj
 		if pathStyle, _ := strconv.ParseBool(q.Get("path-style")); pathStyle {
 			container, prefix, _ := strings.Cut(strings.TrimPrefix(u.Path, "/"), "/")
 			if container == "" {
-				return nil, nil, fmt.Errorf("path-style swift URL %s has no container", utils.RemovePassword(uri))
+				return nil, fmt.Errorf("path-style swift URL %s has no container", utils.RemovePassword(uri))
 			}
 			endpoint += "/" + url.PathEscape(container)
 			u.Path = "/" + prefix
@@ -500,7 +499,7 @@ func createSyncStorage(uri string, conf *sync.Config) (object.ObjectStorage, obj
 		}
 	}
 	if err != nil {
-		return nil, nil, fmt.Errorf("create %s %s: %s", name, endpoint, err)
+		return nil, fmt.Errorf("create %s %s: %s", name, endpoint, err)
 	}
 
 	sc := object.NewStorageController(store)
@@ -523,7 +522,7 @@ func createSyncStorage(uri string, conf *sync.Config) (object.ObjectStorage, obj
 			dir := strings.TrimRight(path.Clean(path.Dir(endpoint)), "/") + "/"
 			dirStore, err = newStore(dir)
 			if err != nil {
-				return nil, nil, fmt.Errorf("create %s %s: %s", name, dir, err)
+				return nil, fmt.Errorf("create %s %s: %s", name, dir, err)
 			}
 		}
 	case "nfs":
@@ -544,7 +543,7 @@ func createSyncStorage(uri string, conf *sync.Config) (object.ObjectStorage, obj
 		}
 	}
 	object.InitStorageTiers(store, object.NewTiers(""))
-	return store, dirStore, nil
+	return sync.WithCheckpointStorage(store, dirStore), nil
 }
 
 func isS3PathType(endpoint string) bool {
@@ -572,7 +571,9 @@ func wrapSyncEncryptedStore(store object.ObjectStorage, keyPath, passphraseEnv, 
 		return nil, fmt.Errorf("create %sor: %w", mode, err)
 	}
 
-	return object.NewChunkedEncrypted(store, encryptor), nil
+	return sync.WrapCheckpointStorage(store, func(s object.ObjectStorage) object.ObjectStorage {
+		return object.NewChunkedEncrypted(s, encryptor)
+	}), nil
 }
 
 func loadClusterWorkerConfig(r io.Reader) (string, string, error) {
@@ -629,11 +630,11 @@ func doSync(c *cli.Context) error {
 	if hasTrailingSlash(srcURL) != hasTrailingSlash(dstURL) {
 		logger.Fatalf("SRC and DST should both end with path separator or not!")
 	}
-	src, _, err := createSyncStorage(srcURL, config)
+	src, err := createSyncStorage(srcURL, config)
 	if err != nil {
 		return err
 	}
-	dst, ckptDst, err := createSyncStorage(dstURL, config)
+	dst, err := createSyncStorage(dstURL, config)
 	if err != nil {
 		return err
 	}
@@ -648,18 +649,9 @@ func doSync(c *cli.Context) error {
 	if err != nil {
 		return err
 	}
-	sameCkpt := ckptDst == dst
 	dst, err = wrapSyncEncryptedStore(dst, c.String("encrypt-rsa-key"), "JFS_ENCRYPT_RSA_PASSPHRASE", "encrypt", c.String("encrypt-algo"))
 	if err != nil {
 		return err
-	}
-	if sameCkpt {
-		ckptDst = dst
-	} else {
-		ckptDst, err = wrapSyncEncryptedStore(ckptDst, c.String("encrypt-rsa-key"), "JFS_ENCRYPT_RSA_PASSPHRASE", "encrypt", c.String("encrypt-algo"))
-		if err != nil {
-			return err
-		}
 	}
 
 	if config.Manager == "" && !config.Dry {
@@ -686,5 +678,5 @@ func doSync(c *cli.Context) error {
 			metric.RegisterToConsul(c.String("consul"), metricsAddr, metadata)
 		}
 	}
-	return sync.Sync(src, sync.WithCheckpointStorage(dst, ckptDst), config)
+	return sync.Sync(src, dst, config)
 }
