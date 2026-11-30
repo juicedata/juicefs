@@ -20,8 +20,6 @@ import (
 	"context"
 	"fmt"
 	"io"
-	"path"
-	"strings"
 )
 
 type withPrefix struct {
@@ -29,38 +27,13 @@ type withPrefix struct {
 	prefix string
 }
 
-type dirStorager interface {
-	dirStorage() ObjectStorage
-}
-
 // WithPrefix return an object storage that add a prefix to keys.
 func WithPrefix(os ObjectStorage, prefix string) ObjectStorage {
 	return &withPrefix{os, prefix}
 }
 
-// DirStorage returns an ObjectStorage representing the parent directory of s.
-// If s already represents a directory (String() ends with "/"), it is returned unchanged.
-// For file-like storages, returns a new storage rooted at the parent directory.
-func DirStorage(s ObjectStorage) ObjectStorage {
-	if d, ok := s.(dirStorager); ok {
-		return d.dirStorage()
-	}
-	return s
-}
-
 func (p *withPrefix) unwrapLayer(key string) (ObjectStorage, string, invariant) {
 	return p.os, p.prefix + key, invNamespace | invPayload
-}
-
-func (p *withPrefix) dirStorage() ObjectStorage {
-	if strings.HasSuffix(p.String(), "/") {
-		return p
-	}
-	dir := path.Clean(path.Dir(p.prefix))
-	if dir == "." {
-		return DirStorage(p.os)
-	}
-	return &withPrefix{os: p.os, prefix: dir + "/"}
 }
 
 func (p *withPrefix) String() string {

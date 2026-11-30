@@ -360,8 +360,4 @@ func (e *encrypted) unwrapLayer(key string) (ObjectStorage, string, invariant) {
 	return e.ObjectStorage, key, invNone
 }
 
-func (e *encrypted) dirStorage() ObjectStorage {
-	return NewEncrypted(DirStorage(e.ObjectStorage), e.enc)
-}
-
 var _ ObjectStorage = (*encrypted)(nil)

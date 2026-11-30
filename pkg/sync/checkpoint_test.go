@@ -20,6 +20,7 @@ import (
 	"bytes"
 	"math"
 	"os"
+	"path/filepath"
 	"reflect"
 	"slices"
 	"strings"
@@ -650,13 +651,26 @@ func TestProduceFromListOverlappingPrefixes(t *testing.T) {
 	assertDstHasKeys(t, dst, "dir/sub/y", "dir/sub/pending")
 }
 
+type passthroughTestStorage struct {
+	object.ObjectStorage
+}
+
+func (p *passthroughTestStorage) Unwrap() object.ObjectStorage {
+	return p.ObjectStorage
+}
+
 func TestCheckpointPlacedAtParentForFileDst(t *testing.T) {
 	src, _ := object.CreateStorage("mem", "src", "", "", "")
 	base, _ := object.CreateStorage("mem", "base", "", "", "")
-	fileDst := object.WithPrefix(base, "subdir/target")
+	rawFileDst := object.WithPrefix(base, "subdir/target")
+	parentDst := object.WithPrefix(base, "subdir/")
+	fileDst := &passthroughTestStorage{ObjectStorage: WithCheckpointStorage(rawFileDst, parentDst)}
 
 	mgr := NewCheckpointManager(src, fileDst, nil)
 
+	if mgr.checkpointKey != generateCheckpointKey(src.String(), rawFileDst.String(), nil) {
+		t.Errorf("checkpoint key hash changed unexpectedly: got %q", mgr.checkpointKey)
+	}
 	if strings.HasPrefix(mgr.checkpointKey, "/") {
 		t.Errorf("checkpoint key should not start with '/': %q", mgr.checkpointKey)
 	}
@@ -681,5 +695,13 @@ func TestCheckpointPlacedAtParentForFileDst(t *testing.T) {
 	wrongBaseKey := "subdir/target" + mgr.checkpointKey
 	if _, err := base.Head(ctx, wrongBaseKey); err == nil {
 		t.Errorf("checkpoint should NOT exist at wrong path %q", wrongBaseKey)
+	}
+
+	dirRoot := t.TempDir() + "/"
+	fsDst, _ := object.CreateStorage("file", filepath.Join(dirRoot, "a.txt"), "", "", "")
+	fsParent, _ := object.CreateStorage("file", dirRoot, "", "", "")
+	wrappedFS := WithCheckpointStorage(fsDst, fsParent)
+	if !object.NewStorageController(wrappedFS).IsFileSystem() {
+		t.Fatalf("WithCheckpointStorage should preserve FileSystem capability via Unwrap")
 	}
 }

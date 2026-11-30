@@ -48,7 +48,7 @@ func TestCreateSyncStorageWithoutConfiguredTiers(t *testing.T) {
 	logger.SetOutput(&logs)
 	defer logger.SetOutput(originalOutput)
 
-	if _, err := createSyncStorage(storageName+"://bucket/prefix", &juicesync.Config{}); err != nil {
+	if _, _, err := createSyncStorage(storageName+"://bucket/prefix", &juicesync.Config{}); err != nil {
 		t.Fatalf("create sync storage: %s", err)
 	}
 	if initCalls != 1 {
@@ -247,7 +247,7 @@ func TestCreateSyncStorageSwiftPathStyle(t *testing.T) {
 		{"swift://u:p@" + host + "/me%40example.com?path-style=true", "swift://me@example.com/"},
 		{"swift://u:p@" + host + "/a%25b%3Fc/x/?path-style=true", "swift://a%b?c/x/"},
 	} {
-		store, err := createSyncStorage(c.uri, conf)
+		store, _, err := createSyncStorage(c.uri, conf)
 		if err != nil {
 			t.Fatalf("%s: %s", c.uri, err)
 		}
@@ -255,7 +255,7 @@ func TestCreateSyncStorageSwiftPathStyle(t *testing.T) {
 			t.Errorf("%s: got %s, want %s", c.uri, store.String(), c.want)
 		}
 	}
-	if _, err := createSyncStorage("swift://u:p@"+host+"/?path-style=true", conf); err == nil {
+	if _, _, err := createSyncStorage("swift://u:p@"+host+"/?path-style=true", conf); err == nil {
 		t.Error("expected an error for a path-style URL without a container")
 	}
 	if len(authed) != 3 || authed[0] != "u" {
@@ -275,5 +275,76 @@ func TestCreateSyncStorageSwiftPathStyle(t *testing.T) {
 		if got := hasTrailingSlash(uri); got != want {
 			t.Errorf("hasTrailingSlash(%s) = %v, want %v", uri, got, want)
 		}
+	}
+}
+
+func TestCreateSyncStorageCheckpointDir(t *testing.T) {
+	tmpDir := t.TempDir()
+	localDir := filepath.Join(tmpDir, "dir") + "/"
+	localFile := filepath.Join(tmpDir, "target.txt")
+
+	tests := []struct {
+		name     string
+		uri      string
+		wantDst  string
+		wantCkpt string
+		wantSame bool
+	}{
+		{
+			name:     "prefix_dir",
+			uri:      "mem://bucket/subdir/",
+			wantDst:  "mem://https://bucket/subdir/",
+			wantCkpt: "mem://https://bucket/subdir/",
+			wantSame: true,
+		},
+		{
+			name:     "prefix_file",
+			uri:      "mem://bucket/subdir/file",
+			wantDst:  "mem://https://bucket/subdir/file",
+			wantCkpt: "mem://https://bucket/subdir/",
+		},
+		{
+			name:     "prefix_toplevel_file",
+			uri:      "mem://bucket/file",
+			wantDst:  "mem://https://bucket/file",
+			wantCkpt: "mem://https://bucket/",
+		},
+		{
+			name:     "prefix_nested_file",
+			uri:      "mem://bucket/a/b/c",
+			wantDst:  "mem://https://bucket/a/b/c",
+			wantCkpt: "mem://https://bucket/a/b/",
+		},
+		{
+			name:     "file_dir",
+			uri:      localDir,
+			wantDst:  "file://" + filepath.ToSlash(localDir),
+			wantCkpt: "file://" + filepath.ToSlash(localDir),
+			wantSame: true,
+		},
+		{
+			name:     "file_single",
+			uri:      localFile,
+			wantDst:  "file://" + filepath.ToSlash(localFile),
+			wantCkpt: "file://" + filepath.ToSlash(tmpDir) + "/",
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			dst, ckpt, err := createSyncStorage(tc.uri, &juicesync.Config{})
+			if err != nil {
+				t.Fatalf("createSyncStorage(%q): %v", tc.uri, err)
+			}
+			if dst.String() != tc.wantDst {
+				t.Errorf("dst.String() = %q, want %q", dst.String(), tc.wantDst)
+			}
+			if ckpt.String() != tc.wantCkpt {
+				t.Errorf("ckpt.String() = %q, want %q", ckpt.String(), tc.wantCkpt)
+			}
+			if (dst == ckpt) != tc.wantSame {
+				t.Errorf("dst == ckpt is %v, want %v", dst == ckpt, tc.wantSame)
+			}
+		})
 	}
 }

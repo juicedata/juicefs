@@ -165,12 +165,45 @@ func newCheckpoint(config *Config) *Checkpoint {
 	}
 }
 
+type checkpointStorageHolder struct {
+	object.ObjectStorage
+	ckpt object.ObjectStorage
+}
+
+func (h *checkpointStorageHolder) Unwrap() object.ObjectStorage {
+	return h.ObjectStorage
+}
+
+// WithCheckpointStorage attaches a dedicated storage (e.g. parent directory for
+// single-file sync) for checkpoint persistence without altering dst's data path
+// or optional capabilities.
+func WithCheckpointStorage(dst, ckpt object.ObjectStorage) object.ObjectStorage {
+	if ckpt == nil || ckpt == dst {
+		return dst
+	}
+	return &checkpointStorageHolder{ObjectStorage: dst, ckpt: ckpt}
+}
+
+func resolveCheckpointStorage(dst object.ObjectStorage) object.ObjectStorage {
+	for o := dst; o != nil; {
+		if h, ok := o.(*checkpointStorageHolder); ok {
+			return h.ckpt
+		}
+		if u, ok := o.(interface{ Unwrap() object.ObjectStorage }); ok {
+			o = u.Unwrap()
+			continue
+		}
+		break
+	}
+	return dst
+}
+
 // NewCheckpointManager creates a new checkpoint manager
 func NewCheckpointManager(src, dst object.ObjectStorage, config *Config) *CheckpointManager {
 	checkpoint := newCheckpoint(config)
 	return &CheckpointManager{
 		multipartUploadStore: newMultipartUploadStore(checkpoint.MultipartUploads),
-		dst:                  object.DirStorage(dst),
+		dst:                  resolveCheckpointStorage(dst),
 		checkpoint:           checkpoint,
 		checkpointKey:        generateCheckpointKey(src.String(), dst.String(), config),
 		stopChan:             make(chan struct{}),

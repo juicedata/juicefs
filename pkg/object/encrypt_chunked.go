@@ -336,8 +336,4 @@ func (e *chunkedEncrypted) unwrapLayer(key string) (ObjectStorage, string, invar
 	return e.ObjectStorage, key, invNamespace
 }
 
-func (e *chunkedEncrypted) dirStorage() ObjectStorage {
-	return NewChunkedEncrypted(DirStorage(e.ObjectStorage), e.enc)
-}
-
 var _ ObjectStorage = (*chunkedEncrypted)(nil)
