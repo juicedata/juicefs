@@ -300,7 +300,7 @@ func TestCreateSyncStorageCheckpointDir(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			base, _ = object.CreateStorage("mem", "bucket", "", "", "")
-			dst, err := createSyncStorage(tc.uri, &juicesync.Config{})
+			dst, err := createSyncStorage(tc.uri, &juicesync.Config{EnableCheckpoint: true})
 			if err != nil {
 				t.Fatalf("createSyncStorage(%q): %v", tc.uri, err)
 			}
@@ -321,6 +321,22 @@ func TestCreateSyncStorageCheckpointDir(t *testing.T) {
 		})
 	}
 
+	t.Run("disabled_or_worker_skips_wrapper", func(t *testing.T) {
+		base, _ = object.CreateStorage("mem", "bucket", "", "", "")
+		for _, cfg := range []*juicesync.Config{
+			{},
+			{EnableCheckpoint: true, Manager: "127.0.0.1:9999"},
+		} {
+			dst, err := createSyncStorage(filepath.Join(t.TempDir(), "target.txt"), cfg)
+			if err != nil {
+				t.Fatalf("createSyncStorage: %v", err)
+			}
+			if _, ok := dst.(interface{ Unwrap() object.ObjectStorage }); ok {
+				t.Fatalf("expected unwrapped storage when checkpoint is inactive (cfg=%+v), got %T", cfg, dst)
+			}
+		}
+	})
+
 	t.Run("encrypted_local_single_file", func(t *testing.T) {
 		privKey, err := rsa.GenerateKey(rand.Reader, 2048)
 		if err != nil {
@@ -333,7 +349,7 @@ func TestCreateSyncStorageCheckpointDir(t *testing.T) {
 
 		dstParent := t.TempDir()
 		dstFile := filepath.Join(dstParent, "target.txt")
-		dst, err := createSyncStorage(dstFile, &juicesync.Config{})
+		dst, err := createSyncStorage(dstFile, &juicesync.Config{EnableCheckpoint: true})
 		if err != nil {
 			t.Fatalf("createSyncStorage: %v", err)
 		}

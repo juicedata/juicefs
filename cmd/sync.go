@@ -483,6 +483,7 @@ func createSyncStorage(uri string, conf *sync.Config) (object.ObjectStorage, err
 		}
 	}
 
+	needCkpt := conf != nil && conf.EnableCheckpoint && conf.Manager == ""
 	newStore := func(ep string) (object.ObjectStorage, error) {
 		return object.CreateStorage(name, ep, accessKey, secretKey, token)
 	}
@@ -518,7 +519,7 @@ func createSyncStorage(uri string, conf *sync.Config) (object.ObjectStorage, err
 	}
 	switch name {
 	case "file":
-		if !strings.HasSuffix(endpoint, "/") {
+		if needCkpt && !strings.HasSuffix(endpoint, "/") {
 			dir := strings.TrimRight(path.Clean(path.Dir(endpoint)), "/") + "/"
 			dirStore, err = newStore(dir)
 			if err != nil {
@@ -543,6 +544,9 @@ func createSyncStorage(uri string, conf *sync.Config) (object.ObjectStorage, err
 		}
 	}
 	object.InitStorageTiers(store, object.NewTiers(""))
+	if !needCkpt {
+		return store, nil
+	}
 	return sync.WithCheckpointStorage(store, dirStore), nil
 }
 
