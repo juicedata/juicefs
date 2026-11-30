@@ -453,6 +453,7 @@ test_disk_failover()
         --cache-dir=/var/jfsCache1:/var/jfsCache2:/var/jfsCache3 --io-retries 1 
     dd if=/dev/urandom of=/tmp/test bs=1M count=1024
     cp /tmp/test /tmp/jfs/test
+    mountpoint -q /var/jfsCache1 || { echo "/var/jfsCache1 must be mounted before stopping Redis"; exit 1; }
     /etc/init.d/redis-server stop
     ./juicefs warmup /tmp/jfs/test
     ./juicefs warmup --check /tmp/jfs 2>&1 | tee warmup.log
@@ -478,6 +479,7 @@ test_disk_failover_lru()
         --cache-dir=/var/jfsCache1:/var/jfsCache2:/var/jfsCache3 --io-retries 1 --cache-eviction lru
     dd if=/dev/urandom of=/tmp/test bs=1M count=1024
     cp /tmp/test /tmp/jfs/test
+    mountpoint -q /var/jfsCache1 || { echo "/var/jfsCache1 must be mounted before stopping Redis"; exit 1; }
     /etc/init.d/redis-server stop
     ./juicefs warmup /tmp/jfs/test
     ./juicefs warmup --check /tmp/jfs 2>&1 | tee warmup.log
@@ -609,13 +611,18 @@ get_staging_file_count(){
 }
 
 mount_jfsCache1(){
+    local pid pids
     capacity=$1
     [[ -z $capacity ]] && capacity=100G
     inodes=$2
     [[ -z $inodes ]] && inodes=10000000
     /etc/init.d/redis-server start
     timeout 30s bash -c 'until nc -zv localhost 6379; do sleep 1; done'
+    pids=$(ps -ww -eo pid=,comm=,args= | awk '$2 == "juicefs" && $4 == "mount" && $6 == "/var/jfsCache1" {print $1}')
     umount -l /var/jfsCache1 || true
+    for pid in $pids; do
+        wait_mount_process_killed "$pid" 60
+    done
     rm -rf /var/jfsCache1
     redis-cli flushall
     rm -rf /var/jfs/test
