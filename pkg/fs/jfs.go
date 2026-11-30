@@ -400,7 +400,7 @@ func (j *juiceFS) Chown(key string, owner, group string) error {
 	}
 	uid := utils.LookupUser(owner)
 	gid := utils.LookupGroup(group)
-	if uid == -1 || gid == -1 {
+	if uid < 0 || gid < 0 {
 		return fmt.Errorf("user(%s):group(%s) not found", owner, group)
 	}
 	f, err := j.jfs.Lopen(ctx, j.path(key), 0)
