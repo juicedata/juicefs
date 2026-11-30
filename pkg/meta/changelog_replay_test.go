@@ -188,3 +188,40 @@ func TestReplayTruncateAndFallocateBounds(t *testing.T) {
 		t.Fatalf("unexpected slices after doFallocate clamp: %+v", slices)
 	}
 }
+
+func TestReplayCompactChunkBounds(t *testing.T) {
+	r, _ := newTestReplayer(t)
+	ctx := Background()
+	replayEntry(t, r, "CREATE(1,f,0,0,1,420,18,,Keep,true,0,420):5000")
+	replayEntry(t, r, "WRITE(5000,0,0,1,4096,1716440753,0):1")
+
+	cases := []struct {
+		name    string
+		skipped int64
+		nslices int64
+		wantErr string
+	}{
+		{"negative skipped", -1, 1, "argument 2"},
+		{"overflow skipped", math.MaxInt32 + 1, 1, "argument 2"},
+		{"zero nslices", 0, 0, "argument 3"},
+		{"negative nslices", 0, -1, "argument 3"},
+		{"overflow nslices", 0, math.MaxInt32 + 1, "argument 3"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			entry := fmt.Sprintf("COMPACTCHUNK(5000,0,%d,%d,0,2,4096)", tc.skipped, tc.nslices)
+			e, err := ParseChangeEntry(1, "1.0|"+entry+"|(3,1)")
+			if err != nil {
+				t.Fatalf("parse %s: %s", entry, err)
+			}
+			err = r.Replay(ctx, e)
+			if err == nil || !strings.Contains(err.Error(), tc.wantErr) {
+				t.Fatalf("replay %s: got %v, want error containing %q", entry, err, tc.wantErr)
+			}
+		})
+	}
+
+	if st := r.applyCompactChunk(ctx, 5000, 0, math.MaxInt, 1, 0, 2, 4096); st != syscall.EINVAL {
+		t.Fatalf("applyCompactChunk overflow: got %v, want EINVAL", st)
+	}
+}
