@@ -25,6 +25,7 @@ import (
 	"io"
 	"net/http"
 	"os"
+	"slices"
 	"strings"
 	"syscall"
 
@@ -346,7 +347,15 @@ func (h *indexHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 }
 
 func newWebdavHandler(fs *FileSystem, config WebdavConfig) http.Handler {
-	ctx := meta.NewContext(uint32(os.Getpid()), uint32(utils.GetCurrentUID()), []uint32{uint32(utils.GetCurrentGID())})
+	gids := []uint32{uint32(utils.GetCurrentGID())}
+	if groups, err := os.Getgroups(); err == nil {
+		for _, g := range groups {
+			if gid := uint32(g); !slices.Contains(gids, gid) {
+				gids = append(gids, gid)
+			}
+		}
+	}
+	ctx := meta.NewContext(uint32(os.Getpid()), uint32(utils.GetCurrentUID()), gids)
 	hfs := &webdavFS{ctx, fs, uint16(utils.GetUmask()), config}
 	srv := &webdav.Handler{
 		FileSystem: hfs,
