@@ -25,6 +25,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math"
 	"math/rand"
 	"os"
 	"reflect"
@@ -1177,6 +1178,15 @@ func testMetaClient(t *testing.T, m Meta) {
 	}
 	if st := m.Fallocate(ctx, inode, fallocPunchHole|fallocKeepSize, 0, 0, nil); st != syscall.EINVAL {
 		t.Fatalf("fallocate: %s", st)
+	}
+	if st := m.Fallocate(ctx, inode, fallocPunchHole|fallocKeepSize, maxFileSize, 1, nil); st != syscall.EFBIG {
+		t.Fatalf("fallocate off >= maxFileSize: %s", st)
+	}
+	if st := m.Fallocate(ctx, inode, 0, maxFileSize-10, 10, nil); st != syscall.EFBIG {
+		t.Fatalf("fallocate off+size >= maxFileSize: %s", st)
+	}
+	if st := m.Fallocate(ctx, inode, fallocPunchHole|fallocKeepSize, 100, math.MaxUint64-50, nil); st != syscall.EFBIG {
+		t.Fatalf("fallocate off+size overflow: %s", st)
 	}
 	if st := m.Fallocate(ctx, parent, fallocPunchHole|fallocKeepSize, 100, 50, nil); st != syscall.EPERM {
 		t.Fatalf("fallocate dir: %s", st)
@@ -2716,6 +2726,12 @@ func testTruncateAndDelete(t *testing.T, m Meta) {
 	}
 	if st := m.Truncate(ctx, inode, 0, (300<<20)+10, attr, false); st != 0 {
 		t.Fatalf("truncate file %s", st)
+	}
+	if st := m.Truncate(ctx, inode, 0, maxFileSize, attr, false); st != syscall.EFBIG {
+		t.Fatalf("truncate file >= maxFileSize: %s", st)
+	}
+	if st := m.Truncate(ctx, inode, 0, math.MaxUint64, attr, false); st != syscall.EFBIG {
+		t.Fatalf("truncate file overflow: %s", st)
 	}
 	var total int64
 	slices := make(map[Ino][]Slice)

@@ -1823,22 +1823,25 @@ func (m *dbMeta) doFallocate(ctx Context, inode Ino, mode uint8, off uint64, siz
 		}
 		if mode&(fallocZeroRange|fallocPunchHole) != 0 && off < old {
 			off, size := off, size
-			if off+size > old {
+			if size > old-off {
 				size = old - off
 			}
 			for size > 0 {
 				indx := uint32(off / ChunkSize)
-				coff := off % ChunkSize
-				l := size
-				if coff+size > ChunkSize {
+				coff := uint32(off % ChunkSize)
+				l := uint32(ChunkSize)
+				if size < ChunkSize {
+					l = uint32(size)
+				}
+				if l > ChunkSize-coff {
 					l = ChunkSize - coff
 				}
-				err = m.appendSlice(s, inode, indx, marshalSlice(uint32(coff), 0, 0, 0, uint32(l)))
+				err = m.appendSlice(s, inode, indx, marshalSlice(coff, 0, 0, 0, l))
 				if err != nil {
 					return err
 				}
-				off += l
-				size -= l
+				off += uint64(l)
+				size -= uint64(l)
 			}
 		}
 		m.parseAttr(&nodeAttr, attr)

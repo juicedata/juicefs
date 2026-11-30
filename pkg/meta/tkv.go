@@ -1434,19 +1434,22 @@ func (m *kvMeta) doFallocate(ctx Context, inode Ino, mode uint8, off uint64, siz
 		tx.set(m.inodeKey(inode), m.marshal(&t))
 		if mode&(fallocZeroRange|fallocPunchHole) != 0 && off < old {
 			off, size := off, size
-			if off+size > old {
+			if size > old-off {
 				size = old - off
 			}
 			for size > 0 {
 				indx := uint32(off / ChunkSize)
-				coff := off % ChunkSize
-				l := size
-				if coff+size > ChunkSize {
+				coff := uint32(off % ChunkSize)
+				l := uint32(ChunkSize)
+				if size < ChunkSize {
+					l = uint32(size)
+				}
+				if l > ChunkSize-coff {
 					l = ChunkSize - coff
 				}
-				tx.append(m.chunkKey(inode, indx), marshalSlice(uint32(coff), 0, 0, 0, uint32(l)))
-				off += l
-				size -= l
+				tx.append(m.chunkKey(inode, indx), marshalSlice(coff, 0, 0, 0, l))
+				off += uint64(l)
+				size -= uint64(l)
 			}
 		}
 		*attr = t
