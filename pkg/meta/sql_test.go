@@ -21,6 +21,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"net"
 	"net/url"
 	"os"
 	"path"
@@ -32,6 +33,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/go-sql-driver/mysql"
 	aclAPI "github.com/juicedata/juicefs/pkg/acl"
 	"xorm.io/xorm"
 	xormlog "xorm.io/xorm/log"
@@ -694,6 +696,52 @@ func TestMySQLClient(t *testing.T) { //skip mutate
 		t.Fatalf("create meta: %s", err)
 	}
 	testMeta(t, m)
+}
+
+func TestMySQLRetryDialError(t *testing.T) { //skip mutate
+	var failDials atomic.Int32
+	mysql.RegisterDialContext("jfs-flaky-tcp", func(ctx context.Context, addr string) (net.Conn, error) {
+		var d net.Dialer
+		if failDials.Add(-1) >= 0 {
+			addr = "127.0.0.1:1" // nothing listens here: a real "connect: connection refused" dial error
+		}
+		return d.DialContext(ctx, "tcp", addr)
+	})
+	m, err := newSQLMeta("mysql", "root:@jfs-flaky-tcp(127.0.0.1:3306)/dev", testConfig())
+	if err != nil {
+		t.Fatalf("create meta: %s", err)
+	}
+	t.Cleanup(func() { _ = m.Shutdown() })
+	if err := m.Reset(); err != nil {
+		t.Fatalf("reset meta: %s", err)
+	}
+	if err := m.Init(testFormat(), true); err != nil {
+		t.Fatalf("init meta: %s", err)
+	}
+	ctx := Background()
+	var inode Ino
+	var attr Attr
+	if st := m.Create(ctx, RootInode, "f", 0644, 022, 0, &inode, &attr); st != 0 {
+		t.Fatalf("create: %s", st)
+	}
+	t.Cleanup(func() { m.Close(ctx, inode) })
+
+	m.(*dbMeta).db.DB().SetMaxIdleConns(0) // every statement opens a new connection
+	failDials.Store(3)
+	if st := m.Write(ctx, inode, 0, 0, Slice{Id: 1, Size: 100, Len: 100}, time.Now()); st != 0 {
+		t.Fatalf("write during a short connect outage: %s", st)
+	}
+	if failDials.Load() >= 0 {
+		t.Fatalf("dial failures were not injected")
+	}
+	dnsErr := &net.OpError{Op: "dial", Net: "tcp", Err: &net.DNSError{Err: "Temporary failure in name resolution", Name: "db", IsTemporary: true}}
+	if !m.(*dbMeta).shouldRetry(dnsErr) {
+		t.Fatalf("DNS lookup failure should be retried")
+	}
+	// an established connection may have executed the statement already
+	if m.(*dbMeta).shouldRetry(&net.OpError{Op: "read", Net: "tcp", Err: syscall.ECONNRESET}) {
+		t.Fatalf("read error on an established connection should not be retried")
+	}
 }
 
 func TestPostgreSQLClient(t *testing.T) { //skip mutate
