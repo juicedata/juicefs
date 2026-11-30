@@ -7840,18 +7840,43 @@ func TestRedisCleanupLeakedInodes(t *testing.T) {
 		}
 	}
 
-	if err := m.rdb.SAdd(ctx, sessionKey, "invalid").Err(); err != nil {
+	staleSid := m.sid + 1
+	staleSsid := strconv.FormatUint(staleSid, 10)
+	staleKey := m.sustained(staleSid)
+	if err := m.rdb.HSet(ctx, m.sessionInfos(), staleSsid, "{}").Err(); err != nil {
+		t.Fatalf("add stale session info: %s", err)
+	}
+	if err := m.rdb.ZAdd(ctx, m.allSessions(), redis.Z{
+		Score:  float64(time.Now().Add(-time.Minute).Unix()),
+		Member: staleSsid,
+	}).Err(); err != nil {
+		t.Fatalf("add stale session: %s", err)
+	}
+	if err := m.rdb.SAdd(ctx, staleKey, "invalid").Err(); err != nil {
 		t.Fatalf("add invalid sustained member: %s", err)
 	}
 	m.cleanupLeakedInodes(true)
 	if exists, err := m.rdb.Exists(ctx, m.inodeKey(leaked)).Result(); err != nil || exists != 1 {
 		t.Fatalf("cleanup proceeded with an invalid sustained member: exists=%d, err=%v", exists, err)
 	}
-	if _, err := m.GetSession(m.sid, true); err == nil {
+	if _, err := m.GetSession(staleSid, true); err == nil {
 		t.Fatal("expected an error reading the invalid sustained member")
 	}
-	if err := m.rdb.SRem(ctx, sessionKey, "invalid").Err(); err != nil {
-		t.Fatalf("remove invalid sustained member: %s", err)
+	var scanned int
+	if err := m.doScanSustainedInodes(ctx, func(uid, gid uint32, length uint64) error {
+		scanned++
+		return nil
+	}); err != nil || scanned != 1 {
+		t.Fatalf("scan sustained inodes: scanned=%d, err=%v", scanned, err)
+	}
+	if err := m.doCleanStaleSession(staleSid); err != nil {
+		t.Fatalf("clean stale session: %s", err)
+	}
+	if exists, err := m.rdb.Exists(ctx, staleKey).Result(); err != nil || exists != 0 {
+		t.Fatalf("stale sustained key still exists: exists=%d, err=%v", exists, err)
+	}
+	if _, err := m.GetSession(staleSid, false); err == nil {
+		t.Fatal("expected stale session to be removed")
 	}
 
 	m.cleanupLeakedInodes(true)

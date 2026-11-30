@@ -906,7 +906,8 @@ func (m *redisMeta) doScanSustainedInodes(ctx Context, fn func(uid, gid uint32, 
 			for _, sinode := range inodes {
 				ino, err := parseSustainedInode(key, sinode)
 				if err != nil {
-					return err
+					logger.Warnf("%s", err)
+					continue
 				}
 				inoKeys = append(inoKeys, m.inodeKey(ino))
 			}
@@ -3062,7 +3063,10 @@ func (m *redisMeta) doCleanStaleSession(sid uint64) error {
 			inode, err := parseSustainedInode(key, sinode)
 			if err != nil {
 				logger.Warnf("%s", err)
-				fail = true
+				if err := m.rdb.SRem(ctx, key, sinode).Err(); err != nil {
+					logger.Warnf("SRem %s %q: %s", key, sinode, err)
+					fail = true
+				}
 				continue
 			}
 			if err := m.doDeleteSustainedInode(ctx, sid, inode); err != nil {
