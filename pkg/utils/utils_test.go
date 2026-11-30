@@ -194,13 +194,13 @@ func TestLookupUserGroupBounds(t *testing.T) {
 		{"2147483647", math.MaxInt32, true},
 		{"4294967294", func() int {
 			if wantHighOK {
-				return int(uint64(4294967294))
+				return int(maxValid - 1)
 			}
 			return -1
 		}(), wantHighOK},
 		{"4294967295", func() int {
 			if wantHighOK {
-				return int(uint64(math.MaxUint32))
+				return int(maxValid)
 			}
 			return -1
 		}(), wantHighOK},
