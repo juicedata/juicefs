@@ -318,4 +318,19 @@ func TestJFS(t *testing.T) {
 	if data, err := io.ReadAll(r); err != nil || string(data) != "hello" {
 		t.Fatalf("read %q: %v", data, err)
 	}
+
+	jfsFS := vol.(object.FileSystem)
+	for _, tc := range []struct {
+		owner string
+		group string
+	}{
+		{"4294967296", "0"},
+		{"0", "4294967296"},
+		{"-2", "0"},
+		{"0", "-4294967296"},
+	} {
+		if err := jfsFS.Chown("d/f", tc.owner, tc.group); err == nil || !strings.Contains(err.Error(), "not found") {
+			t.Fatalf("Chown(%q, %q) = %v, want not found error", tc.owner, tc.group, err)
+		}
+	}
 }
