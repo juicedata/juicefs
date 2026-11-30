@@ -171,10 +171,8 @@ func quota(c *cli.Context) error {
 		qkey = c.String("path")
 		qtype = meta.DirQuotaType
 	} else {
-		if cmd == meta.QuotaList {
+		if cmd == meta.QuotaList || cmd == meta.QuotaCheck {
 			qtype = meta.AllQuotaType
-		} else if cmd == meta.QuotaCheck {
-			qtype = meta.UserQuotaType // check user and group quotas by default
 		} else {
 			logger.Fatalf("Please specify the directory with `--path <dir>` option or specify user/group with `--uid <uid>`/`--gid <gid>` option")
 		}
@@ -202,6 +200,9 @@ func quota(c *cli.Context) error {
 	} else if cmd == meta.QuotaCheck {
 		strict = c.Bool("strict")
 		repair = c.Bool("repair")
+		if repair && qtype != meta.DirQuotaType {
+			qtype = meta.AllQuotaType
+		}
 	}
 
 	if err := m.HandleQuota(meta.Background(), cmd, qkey, qtype, qs, strict, repair, c.Bool("create")); err != nil {
@@ -210,19 +211,21 @@ func quota(c *cli.Context) error {
 		return nil
 	}
 
-	printQuotaResult(qtype, qs)
+	printQuotaResult(cmd, qtype, qs)
 	return nil
 }
 
-func printQuotaResult(qtype uint32, qs map[string]*meta.Quota) {
+func printQuotaResult(cmd uint8, qtype uint32, qs map[string]*meta.Quota) {
 	result := make([][]string, 1, len(qs)+1)
 	var firstCol string
-	switch qtype {
-	case meta.UserQuotaType:
+	switch {
+	case cmd == meta.QuotaCheck && qtype == meta.AllQuotaType:
+		firstCol = "ID"
+	case qtype == meta.UserQuotaType:
 		firstCol = "User ID"
-	case meta.GroupQuotaType:
+	case qtype == meta.GroupQuotaType:
 		firstCol = "Group ID"
-	case meta.DirQuotaType:
+	case qtype == meta.DirQuotaType:
 		firstCol = "Path"
 	default:
 		firstCol = "Path/ID"
