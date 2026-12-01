@@ -220,6 +220,58 @@ func TestWebdavPermissions(t *testing.T) {
 			}
 		}
 	})
+
+	t.Run("http-unreadable-file", func(t *testing.T) {
+		if err := jfs.Mkdir(owner, "/listing", 0755, 0); err != 0 {
+			t.Fatal(err)
+		}
+		f, err := jfs.Create(owner, "/listing/secret", 0600, 0)
+		if err != 0 {
+			t.Fatal(err)
+		}
+		if _, err := f.Write(owner, []byte("secret-data")); err != 0 {
+			t.Fatal(err)
+		}
+		if err := f.Close(owner); err != 0 {
+			t.Fatal(err)
+		}
+		ts := httptest.NewServer(&indexHandler{Handler: &webdav.Handler{FileSystem: dav, LockSystem: webdav.NewMemLS()}})
+		defer ts.Close()
+		do := func(method, path string, header map[string]string) (int, string) {
+			req, err := http.NewRequest(method, ts.URL+path, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			for k, v := range header {
+				req.Header.Set(k, v)
+			}
+			resp, err := http.DefaultClient.Do(req)
+			if err != nil {
+				t.Fatal(err)
+			}
+			body, _ := io.ReadAll(resp.Body)
+			_ = resp.Body.Close()
+			return resp.StatusCode, string(body)
+		}
+
+		// Listing needs no read permission on the files, like ls(1).
+		for _, tc := range []struct{ path, depth string }{{"/listing", "1"}, {"/listing/secret", "0"}} {
+			code, body := do("PROPFIND", tc.path, map[string]string{"Depth": tc.depth})
+			if code != http.StatusMultiStatus || !strings.Contains(body, "/listing/secret") {
+				t.Fatalf("PROPFIND %s: status=%d, want 207 listing /listing/secret: %s", tc.path, code, body)
+			}
+		}
+		// Reading the content still does.
+		if code, body := do("GET", "/listing/secret", nil); code == http.StatusOK || strings.Contains(body, "secret-data") {
+			t.Fatalf("GET /listing/secret: status=%d body=%q, want denied", code, body)
+		}
+		if code, _ := do("COPY", "/listing/secret", map[string]string{"Destination": ts.URL + "/copied-secret"}); code < 300 {
+			t.Fatalf("COPY /listing/secret: status=%d, want denied", code)
+		}
+		if _, err := jfs.Stat(owner, "/copied-secret"); err != syscall.ENOENT {
+			t.Fatalf("COPY created /copied-secret: stat=%s", err)
+		}
+	})
 }
 
 func TestWebdavNoPprofExposure(t *testing.T) {
