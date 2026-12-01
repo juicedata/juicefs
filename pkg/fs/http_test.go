@@ -32,6 +32,7 @@ import (
 
 	"github.com/juicedata/juicefs/pkg/meta"
 	"github.com/juicedata/juicefs/pkg/utils"
+	"golang.org/x/net/webdav"
 )
 
 func TestWebdav(t *testing.T) {
@@ -244,5 +245,151 @@ func TestWebdavNoPprofExposure(t *testing.T) {
 		if strings.Contains(string(body), os.Args[0]) {
 			t.Fatalf("GET %s: response leaked process command line", path)
 		}
+	}
+}
+
+func TestWebdavDirPermissions(t *testing.T) {
+	jfs := createTestFS(t)
+	owner := meta.NewContext(1, 2000, []uint32{2000})
+	user := meta.NewContext(1, 1000, []uint32{1000})
+	dav := &webdavFS{ctx: user, fs: jfs}
+	handler := &indexHandler{
+		Handler: &webdav.Handler{
+			FileSystem: dav,
+			LockSystem: webdav.NewMemLS(),
+		},
+	}
+	ts := httptest.NewServer(handler)
+	defer ts.Close()
+
+	makeDirWithFile := func(dir string, dirMode uint16, child string) {
+		t.Helper()
+		if err := jfs.Mkdir(owner, dir, 0755, 0); err != 0 {
+			t.Fatalf("mkdir %s: %s", dir, err)
+		}
+		f, err := jfs.Create(owner, dir+"/"+child, 0644, 0)
+		if err != 0 {
+			t.Fatalf("create %s/%s: %s", dir, child, err)
+		}
+		if _, err := f.Write(owner, []byte("secret")); err != 0 {
+			t.Fatalf("write %s/%s: %s", dir, child, err)
+		}
+		if err := f.Close(owner); err != 0 {
+			t.Fatalf("close %s/%s: %s", dir, child, err)
+		}
+		d, err := jfs.Open(owner, dir, 0)
+		if err != 0 {
+			t.Fatalf("open %s: %s", dir, err)
+		}
+		if err := d.Chmod(owner, dirMode); err != 0 {
+			t.Fatalf("chmod %s: %s", dir, err)
+		}
+		_ = d.Close(owner)
+	}
+
+	makeDirWithFile("/private-dir", 0700, "hidden")
+	makeDirWithFile("/exec-only", 0711, "pub")
+	makeDirWithFile("/no-search", 0744, "unsearchable")
+	makeDirWithFile("/readable-dir", 0755, "visible")
+	makeDirWithFile("/writable-dir", 0777, "open")
+
+	for _, tc := range []struct {
+		name string
+		dir  string
+		flag int
+		want error
+	}{
+		{"private-read", "/private-dir", os.O_RDONLY, nil},
+		{"exec-only-read", "/exec-only", os.O_RDONLY, nil},
+		{"no-search-read", "/no-search", os.O_RDONLY, nil},
+		{"readable-read", "/readable-dir", os.O_RDONLY, nil},
+		{"readable-rdwr", "/readable-dir", os.O_RDWR, syscall.EACCES},
+		{"writable-rdwr", "/writable-dir", os.O_RDWR, nil},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f, err := dav.OpenFile(context.Background(), tc.dir, tc.flag, 0)
+			if err == nil {
+				_ = f.Close()
+			}
+			if !errors.Is(err, tc.want) {
+				t.Fatalf("OpenFile(%s, %d): got %v, want %v", tc.dir, tc.flag, err, tc.want)
+			}
+		})
+	}
+
+	// Verify Readdir itself enforces user context permissions (not meta.Background).
+	t.Run("readdir-after-chmod", func(t *testing.T) {
+		makeDirWithFile("/revoked-dir", 0755, "secret")
+		f, err := dav.OpenFile(context.Background(), "/revoked-dir", os.O_RDONLY, 0)
+		if err != nil {
+			t.Fatalf("OpenFile /revoked-dir: %v", err)
+		}
+		defer f.Close()
+		d, errno := jfs.Open(owner, "/revoked-dir", 0)
+		if errno != 0 {
+			t.Fatal(errno)
+		}
+		if errno := d.Chmod(owner, 0711); errno != 0 {
+			t.Fatal(errno)
+		}
+		_ = d.Close(owner)
+		if entries, err := f.Readdir(0); !errors.Is(err, syscall.EACCES) {
+			t.Fatalf("Readdir on 0711 dir: got entries=%d err=%v, want EACCES", len(entries), err)
+		}
+	})
+
+	// Non-readable directories must still be listed in their parent.
+	t.Run("http-list-parent", func(t *testing.T) {
+		resp, err := http.Get(ts.URL + "/")
+		if err != nil {
+			t.Fatal(err)
+		}
+		body, _ := io.ReadAll(resp.Body)
+		_ = resp.Body.Close()
+		for _, dir := range []string{"private-dir", "exec-only", "no-search"} {
+			if !strings.Contains(string(body), dir) {
+				t.Fatalf("GET / does not list %q: %s", dir, string(body))
+			}
+		}
+	})
+
+	// Verify HTTP GET (PROPFIND) and COPY do not enumerate or copy non-readable directories.
+	for _, tc := range []struct {
+		dir   string
+		child string
+		dst   string
+	}{
+		{"/private-dir", "hidden", "/copied-private"},
+		{"/exec-only", "pub", "/copied-exec"},
+		{"/no-search", "unsearchable", "/copied-no-search"},
+	} {
+		t.Run("http"+tc.dir, func(t *testing.T) {
+			resp, err := http.Get(ts.URL + tc.dir)
+			if err != nil {
+				t.Fatal(err)
+			}
+			body, _ := io.ReadAll(resp.Body)
+			_ = resp.Body.Close()
+			if strings.Contains(string(body), tc.child) {
+				t.Fatalf("GET %s leaked child %q in body: %s", tc.dir, tc.child, string(body))
+			}
+
+			req, err := http.NewRequest("COPY", ts.URL+tc.dir, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			req.Header.Set("Destination", ts.URL+tc.dst)
+			resp, err = http.DefaultClient.Do(req)
+			if err != nil {
+				t.Fatal(err)
+			}
+			_ = resp.Body.Close()
+			if resp.StatusCode >= 200 && resp.StatusCode < 300 {
+				t.Fatalf("COPY %s -> %s unexpectedly succeeded with %d", tc.dir, tc.dst, resp.StatusCode)
+			}
+			if _, errno := jfs.Stat(user, tc.dst+"/"+tc.child); errno != syscall.ENOENT {
+				t.Fatalf("COPY %s copied %s despite EACCES (stat=%s)", tc.dir, tc.child, errno)
+			}
+		})
 	}
 }
