@@ -4983,6 +4983,12 @@ func (m *kvMeta) doSetFacl(ctx Context, ino Ino, aclType uint8, rule *aclAPI.Rul
 }
 
 func (m *kvMeta) doGetFacl(ctx Context, ino Ino, aclType uint8, aclId uint32, rule *aclAPI.Rule) syscall.Errno {
+	if aclId != aclAPI.None {
+		if cRule := m.aclCache.Get(aclId); cRule != nil {
+			*rule = *cRule
+			return 0
+		}
+	}
 	return errno(m.client.txn(ctx, func(tx *kvTxn) error {
 		if aclId == aclAPI.None {
 			val := tx.get(m.inodeKey(ino))

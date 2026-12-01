@@ -382,6 +382,14 @@ func (c *aclCacheWithMissCount) GetMissIds() []uint32 {
 	return c.Cache.GetMissIds()
 }
 
+type noTxnClient struct {
+	tkvClient
+}
+
+func (noTxnClient) txn(context.Context, func(*kvTxn) error, int) error {
+	return errors.New("unexpected transaction")
+}
+
 func TestExpireTime(t *testing.T) {
 	for _, c := range []struct{ heartbeat, timeout, expected time.Duration }{
 		{12 * time.Second, 0, time.Minute},
@@ -621,6 +629,26 @@ func testACL(t *testing.T, m Meta) {
 		var got aclAPI.Rule
 		require.Zero(t, m.GetFacl(ctx, subDirIno, aclAPI.TypeAccess, &got))
 		assert.True(t, got.IsEqual(uncached))
+	})
+
+	t.Run("CachedACLSkipsTxn", func(t *testing.T) {
+		base := m.getBase()
+		var attr Attr
+		require.Zero(t, m.GetAttr(ctx, subDirIno, &attr))
+		cached := base.aclCache.Get(attr.AccessACL)
+		require.NotNil(t, cached)
+
+		if km, ok := m.(*kvMeta); ok {
+			client := km.client
+			km.client = noTxnClient{client}
+			defer func() { km.client = client }()
+		}
+		// SQL transactions fail on a canceled context.
+		cctx := WrapWithCancel(context.Background(), 0, 0, []uint32{0})
+		cctx.Cancel()
+		var got aclAPI.Rule
+		require.Zero(t, base.en.doGetFacl(cctx, subDirIno, aclAPI.TypeAccess, attr.AccessACL, &got))
+		assert.True(t, got.IsEqual(cached))
 	})
 
 	// case: set minimal default acl
