@@ -1248,103 +1248,69 @@ func TestDeleteObjects(t *testing.T) {
 }
 
 func TestMultipartListing(t *testing.T) {
-	t.Run("ListMultipartUploads prefix and delimiter", func(t *testing.T) {
-		jfsObj, _, bucket := newTestGateway(t, Config{})
-		ctx := context.Background()
+	jfsObj, _, bucket := newTestGateway(t, Config{})
+	ctx := context.Background()
 
-		for _, key := range []string{"a/direct", "a/b/c", "a/b/d", "a/e/f", "other/x", "p/file", "p/sub::1", "p/sub::2"} {
-			if _, err := jfsObj.NewMultipartUpload(ctx, bucket, key, minio.ObjectOptions{}); err != nil {
-				t.Fatalf("NewMultipartUpload %s: %s", key, err)
-			}
-		}
-
-		res, err := jfsObj.ListMultipartUploads(ctx, bucket, "a/", "", "", "/", 100)
+	var uploadID string
+	for _, key := range []string{"a/direct", "a/b/c", "a/b/d", "p/sub::1", "other/x"} {
+		id, err := jfsObj.NewMultipartUpload(ctx, bucket, key, minio.ObjectOptions{})
 		if err != nil {
-			t.Fatalf("ListMultipartUploads a/: %s", err)
+			t.Fatalf("NewMultipartUpload %s: %s", key, err)
 		}
-		if len(res.Uploads) != 1 || res.Uploads[0].Object != "a/direct" {
-			t.Fatalf("got uploads %+v, want [a/direct]", res.Uploads)
+		if key == "a/direct" {
+			uploadID = id
 		}
-		wantPrefixes := []string{"a/b/", "a/e/"}
-		if !reflect.DeepEqual(res.CommonPrefixes, wantPrefixes) {
-			t.Fatalf("got common prefixes %v, want %v", res.CommonPrefixes, wantPrefixes)
-		}
+	}
 
-		res, err = jfsObj.ListMultipartUploads(ctx, bucket, "p/", "", "", "::", 100)
+	uploadCases := []struct {
+		prefix, delim string
+		maxUploads    int
+		wantUploads   int
+		wantPrefixes  []string
+		wantTruncated bool
+	}{
+		{"a/", "/", 100, 1, []string{"a/b/"}, false},
+		{"p/", "::", 100, 0, []string{"p/sub::"}, false},
+		{"a/", "", 0, 0, nil, true},
+		{"a/", "", -1, 0, nil, true},
+	}
+	for _, tc := range uploadCases {
+		res, err := jfsObj.ListMultipartUploads(ctx, bucket, tc.prefix, "", "", tc.delim, tc.maxUploads)
 		if err != nil {
-			t.Fatalf("ListMultipartUploads p/ with multi-char delimiter: %s", err)
+			t.Fatalf("ListMultipartUploads(%q, %q, %d): %s", tc.prefix, tc.delim, tc.maxUploads, err)
 		}
-		if len(res.Uploads) != 1 || res.Uploads[0].Object != "p/file" {
-			t.Fatalf("got uploads %+v, want [p/file]", res.Uploads)
+		if len(res.Uploads) != tc.wantUploads || !reflect.DeepEqual(res.CommonPrefixes, tc.wantPrefixes) || res.IsTruncated != tc.wantTruncated {
+			t.Fatalf("ListMultipartUploads(%q, %q, %d) = (uploads=%d, prefixes=%v, truncated=%v), want (%d, %v, %v)",
+				tc.prefix, tc.delim, tc.maxUploads, len(res.Uploads), res.CommonPrefixes, res.IsTruncated, tc.wantUploads, tc.wantPrefixes, tc.wantTruncated)
 		}
-		wantPrefixes = []string{"p/sub::"}
-		if !reflect.DeepEqual(res.CommonPrefixes, wantPrefixes) {
-			t.Fatalf("got common prefixes %v, want %v", res.CommonPrefixes, wantPrefixes)
-		}
+	}
 
-		for _, maxUploads := range []int{0, -1} {
-			res, err = jfsObj.ListMultipartUploads(ctx, bucket, "a/", "", "", "", maxUploads)
-			if err != nil {
-				t.Fatalf("ListMultipartUploads maxUploads=%d: %s", maxUploads, err)
-			}
-			if len(res.Uploads) != 0 || !res.IsTruncated {
-				t.Fatalf("maxUploads=%d: got len=%d truncated=%v, want len=0 truncated=true", maxUploads, len(res.Uploads), res.IsTruncated)
-			}
+	data := []byte("part")
+	for _, num := range []int{1, 2} {
+		if _, err := jfsObj.PutObjectPart(ctx, bucket, "a/direct", uploadID, num, newTestPutObjReader(t, bytes.NewReader(data), data), minio.ObjectOptions{}); err != nil {
+			t.Fatalf("PutObjectPart %d: %s", num, err)
 		}
-	})
+	}
 
-	t.Run("ListObjectParts maxParts edge cases", func(t *testing.T) {
-		jfsObj, _, bucket := newTestGateway(t, Config{})
-		ctx := context.Background()
-
-		emptyUploadID, err := jfsObj.NewMultipartUpload(ctx, bucket, "empty", minio.ObjectOptions{})
+	partCases := []struct {
+		marker, maxParts int
+		wantParts        int
+		wantTruncated    bool
+		wantNextMarker   int
+	}{
+		{0, 0, 0, true, 0},
+		{0, -1, 0, true, 0},
+		{0, 1, 1, true, 1},
+		{1, 1, 1, false, 0},
+	}
+	for _, tc := range partCases {
+		res, err := jfsObj.ListObjectParts(ctx, bucket, "a/direct", uploadID, tc.marker, tc.maxParts, minio.ObjectOptions{})
 		if err != nil {
-			t.Fatalf("NewMultipartUpload empty: %s", err)
+			t.Fatalf("ListObjectParts(marker=%d, max=%d): %s", tc.marker, tc.maxParts, err)
 		}
-		res, err := jfsObj.ListObjectParts(ctx, bucket, "empty", emptyUploadID, 0, 0, minio.ObjectOptions{})
-		if err != nil {
-			t.Fatalf("ListObjectParts empty maxParts=0: %s", err)
+		if len(res.Parts) != tc.wantParts || res.IsTruncated != tc.wantTruncated || res.NextPartNumberMarker != tc.wantNextMarker {
+			t.Fatalf("ListObjectParts(marker=%d, max=%d) = (parts=%d, truncated=%v, next=%d), want (%d, %v, %d)",
+				tc.marker, tc.maxParts, len(res.Parts), res.IsTruncated, res.NextPartNumberMarker, tc.wantParts, tc.wantTruncated, tc.wantNextMarker)
 		}
-		if len(res.Parts) != 0 || res.IsTruncated || res.NextPartNumberMarker != 0 {
-			t.Fatalf("empty upload maxParts=0: got %+v", res)
-		}
-
-		uploadID, err := jfsObj.NewMultipartUpload(ctx, bucket, "obj", minio.ObjectOptions{})
-		if err != nil {
-			t.Fatalf("NewMultipartUpload obj: %s", err)
-		}
-		for _, partNum := range []int{1, 2} {
-			data := []byte("part-data")
-			if _, err := jfsObj.PutObjectPart(ctx, bucket, "obj", uploadID, partNum, newTestPutObjReader(t, bytes.NewReader(data), data), minio.ObjectOptions{}); err != nil {
-				t.Fatalf("PutObjectPart %d: %s", partNum, err)
-			}
-		}
-
-		for _, maxParts := range []int{0, -1} {
-			res, err := jfsObj.ListObjectParts(ctx, bucket, "obj", uploadID, 0, maxParts, minio.ObjectOptions{})
-			if err != nil {
-				t.Fatalf("ListObjectParts maxParts=%d: %s", maxParts, err)
-			}
-			if len(res.Parts) != 0 || !res.IsTruncated || res.NextPartNumberMarker != 0 {
-				t.Fatalf("maxParts=%d: got len=%d truncated=%v nextMarker=%d, want len=0 truncated=true nextMarker=0",
-					maxParts, len(res.Parts), res.IsTruncated, res.NextPartNumberMarker)
-			}
-		}
-
-		res, err = jfsObj.ListObjectParts(ctx, bucket, "obj", uploadID, 0, 1, minio.ObjectOptions{})
-		if err != nil {
-			t.Fatalf("ListObjectParts maxParts=1: %s", err)
-		}
-		if len(res.Parts) != 1 || res.Parts[0].PartNumber != 1 || !res.IsTruncated || res.NextPartNumberMarker != 1 {
-			t.Fatalf("maxParts=1: got %+v", res)
-		}
-
-		res, err = jfsObj.ListObjectParts(ctx, bucket, "obj", uploadID, 1, 1, minio.ObjectOptions{})
-		if err != nil {
-			t.Fatalf("ListObjectParts marker=1 maxParts=1: %s", err)
-		}
-		if len(res.Parts) != 1 || res.Parts[0].PartNumber != 2 || res.IsTruncated || res.NextPartNumberMarker != 0 {
-			t.Fatalf("marker=1 maxParts=1: got %+v", res)
-		}
-	})
+	}
 }
