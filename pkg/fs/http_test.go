@@ -18,13 +18,16 @@ package fs
 
 import (
 	"context"
+	"errors"
 	"io"
 	"io/fs"
 	"net/http"
 	"net/http/httptest"
 	_ "net/http/pprof"
 	"os"
+	"slices"
 	"strings"
+	"syscall"
 	"testing"
 
 	"github.com/juicedata/juicefs/pkg/meta"
@@ -92,6 +95,130 @@ func TestWebdav(t *testing.T) {
 	if err = aFile.Close(); err != nil {
 		t.Fatalf("webdavFS close file failed: %s", err)
 	}
+}
+
+func TestWebdavPermissions(t *testing.T) {
+	jfs := createTestFS(t)
+	owner := meta.NewContext(1, 2000, []uint32{2000})
+	user := meta.NewContext(1, 1000, []uint32{1000})
+	dav := &webdavFS{ctx: user, fs: jfs}
+
+	for _, tc := range []struct {
+		name string
+		mode uint16
+		flag int
+		want error
+	}{
+		{"private", 0600, os.O_RDONLY, syscall.EACCES},
+		{"readable", 0644, os.O_RDONLY, nil},
+		{"write-only-read", 0622, os.O_RDONLY, syscall.EACCES},
+		{"write-only-write", 0622, os.O_WRONLY, nil},
+		{"read-only-write", 0644, os.O_WRONLY, syscall.EACCES},
+		{"read-only-readwrite", 0644, os.O_RDWR, syscall.EACCES},
+		{"readwrite", 0666, os.O_RDWR, nil},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			name := "/" + tc.name
+			f, err := jfs.Create(owner, name, tc.mode, 0)
+			if err != 0 {
+				t.Fatal(err)
+			}
+			if err := f.Close(owner); err != 0 {
+				t.Fatal(err)
+			}
+
+			file, openErr := dav.OpenFile(context.Background(), name, tc.flag, 0)
+			if openErr == nil {
+				if err := file.Close(); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if !errors.Is(openErr, tc.want) {
+				t.Fatalf("OpenFile(%s, %d): got %v, want %v", name, tc.flag, openErr, tc.want)
+			}
+		})
+	}
+
+	t.Run("supplementary-group", func(t *testing.T) {
+		name := "/group-readable"
+		f, err := jfs.Create(owner, name, 0640, 0)
+		if err != 0 {
+			t.Fatal(err)
+		}
+		if err := f.Chown(meta.Background(), 2000, 2000); err != 0 {
+			t.Fatal(err)
+		}
+		if err := f.Close(owner); err != 0 {
+			t.Fatal(err)
+		}
+		if _, openErr := dav.OpenFile(context.Background(), name, os.O_RDONLY, 0); !errors.Is(openErr, syscall.EACCES) {
+			t.Fatalf("OpenFile without supplementary group: got %v, want EACCES", openErr)
+		}
+		davSup := &webdavFS{ctx: meta.NewContext(1, 1000, []uint32{1000, 2000}), fs: jfs}
+		file, openErr := davSup.OpenFile(context.Background(), name, os.O_RDONLY, 0)
+		if openErr != nil {
+			t.Fatalf("OpenFile with supplementary group: got %v, want nil", openErr)
+		}
+		if err := file.Close(); err != nil {
+			t.Fatal(err)
+		}
+
+		handler := newWebdavHandler(jfs, WebdavConfig{})
+		h, _ := handler.(*http.ServeMux).Handler(httptest.NewRequest(http.MethodGet, "/", nil))
+		hfs := h.(*indexHandler).Handler.FileSystem.(*webdavFS)
+		gids := hfs.ctx.Gids()
+		primaryGID := uint32(utils.GetCurrentGID())
+		if len(gids) == 0 || gids[0] != primaryGID {
+			t.Fatalf("newWebdavHandler primary gid: got %v, want %d first", gids, primaryGID)
+		}
+		groups, gerr := os.Getgroups()
+		if gerr != nil {
+			return
+		}
+		var supGID uint32
+		var hasSup bool
+		for _, g := range groups {
+			gid := uint32(g)
+			if !slices.Contains(gids, gid) {
+				t.Fatalf("newWebdavHandler gids %v missing supplementary group %d", gids, gid)
+			}
+			if !hasSup && gid != primaryGID {
+				supGID = gid
+				hasSup = true
+			}
+		}
+		if hasSup && utils.GetCurrentUID() != 0 {
+			otherUID := uint32(utils.GetCurrentUID()) + 1
+			if otherUID == 0 {
+				otherUID = 1
+			}
+			other := meta.NewContext(1, otherUID, []uint32{supGID})
+			sf, errno := jfs.Create(other, "/sup-get", 0640, 0)
+			if errno != 0 {
+				t.Fatal(errno)
+			}
+			if errno := sf.Chown(meta.Background(), otherUID, supGID); errno != 0 {
+				t.Fatal(errno)
+			}
+			if _, errno := sf.Write(other, []byte("ok")); errno != 0 {
+				t.Fatal(errno)
+			}
+			if errno := sf.Close(other); errno != 0 {
+				t.Fatal(errno)
+			}
+			ts := httptest.NewServer(handler)
+			defer ts.Close()
+			resp, err := http.Get(ts.URL + "/sup-get")
+			if err != nil {
+				t.Fatal(err)
+			}
+			body, _ := io.ReadAll(resp.Body)
+			_ = resp.Body.Close()
+			if resp.StatusCode != http.StatusOK || string(body) != "ok" {
+				t.Fatalf("GET /sup-get: status=%d body=%q, want 200 \"ok\"", resp.StatusCode, string(body))
+			}
+		}
+	})
 }
 
 func TestWebdavNoPprofExposure(t *testing.T) {
