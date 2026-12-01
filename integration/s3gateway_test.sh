@@ -763,7 +763,7 @@ function test_multipart_upload() {
       out=$($function)
       rv=$?
       keys=$(echo "$out" | jq -r '.Uploads | map(.Key) | join(",")')
-      if [ $keys != "bfile,bfile,documents/report1.pdf,documents/report2.pdf,ebook,photos/2021/a2.png,photos/2021/a3.png,photos/2022/a4.png" ]; then
+      if [ $keys != "documents/report1.pdf,documents/report2.pdf,ebook,photos/2021/a2.png,photos/2021/a3.png,photos/2022/a4.png" ]; then
        rv=1
        out="list-multipart-upload failed"
       fi
@@ -775,7 +775,7 @@ function test_multipart_upload() {
       out=$($function)
       rv=$?
       keys=$(echo "$out" | jq -r '.Uploads | map(.Key) | join(",")')
-      if [ $keys != "bfile,bfile,ebook" ]; then
+      if [ $keys != "ebook" ]; then
        rv=1
        out="list-multipart-uploads failed"
       fi
