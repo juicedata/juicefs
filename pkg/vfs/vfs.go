@@ -84,6 +84,7 @@ type FuseOptions struct {
 	OtherCaps                uint32
 	NoAllocForRead           bool
 	Timeout                  time.Duration
+	IDMappedMount            bool `json:",omitempty"`
 }
 
 func (o FuseOptions) StripOptions() FuseOptions {

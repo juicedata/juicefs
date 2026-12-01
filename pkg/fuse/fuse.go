@@ -513,6 +513,8 @@ func Serve(v *vfs.VFS, options string, xattrs, ioctl bool) error {
 		} else if n == "nonempty" || n == "ro" {
 		} else if n == "debug" {
 			opt.Debug = true
+		} else if n == "idmapped" {
+			opt.IDMappedMount = true
 		} else if n == "writeback_cache" {
 			opt.EnableWriteback = true
 		} else if n == "async_dio" {
@@ -520,6 +522,9 @@ func Serve(v *vfs.VFS, options string, xattrs, ioctl bool) error {
 		} else if strings.TrimSpace(n) != "" {
 			opt.Options = append(opt.Options, strings.TrimSpace(n))
 		}
+	}
+	if opt.IDMappedMount && (runtime.GOOS != "linux" || conf.NonDefaultPermission || conf.RootSquash != nil || conf.AllSquash != nil) {
+		return fmt.Errorf("idmapped mounts require Linux and default permissions without root-squash or all-squash")
 	}
 	if !conf.NonDefaultPermission {
 		opt.Options = append(opt.Options, "default_permissions")
@@ -579,6 +584,8 @@ func GenFuseOpt(name, options string, enableXattr, enableACL bool, maxWrite int,
 			opt.AllowOther = true
 		} else if strings.HasPrefix(n, "fsname=") {
 			opt.FsName = n[len("fsname="):]
+		} else if n == "idmapped" {
+			opt.IDMappedMount = true
 		} else if n == "writeback_cache" {
 			opt.EnableWriteback = true
 		} else if n == "debug" {

@@ -29,6 +29,12 @@ JuiceFS 在挂载时会自动启用该选项，无需显式指定。该选项将
 内核执行的是标准的 Unix 权限检查，基于 mode bits、UID/GID、目录所有权。
 :::
 
+## idmapped（实验性）
+
+使用 `-o idmapped`，允许启用了内核权限检查的 Linux 挂载支持 ID 映射绑定挂载。内核转换 UID 和 GID，不会改变文件原有的属主信息。此选项需要内核支持 FUSE ID 映射挂载，且不能和 `non-default-permission`、`root-squash` 或 `all-squash` 一起使用。
+
+此原型仍有已知的权限兼容问题。通过 ID 映射访问时，文件属主可能无法修改权限位，也可能无法在具有粘滞位的目录中重命名文件。请仅在测试卷中使用。
+
 ## allow_other
 
 FUSE 默认只有挂载文件系统的用户可以访问挂载点中的文件，`allow_other` 选项可以让其他用户也可以访问挂载点上的文件。当 root 用户挂载时，该选项会自动启用（在 [`fuse.go`](https://github.com/juicedata/juicefs/blob/main/pkg/fuse/fuse.go) 搜索 `AllowOther` 字样），无需显式指定。而如果是普通用户挂载，则需要修改 `/etc/fuse.conf`，在该配置文件中开启 `user_allow_other` 配置选项，才能在普通用户挂载时启用 `allow_other`。

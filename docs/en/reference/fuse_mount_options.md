@@ -29,6 +29,12 @@ This option is automatically enabled when JuiceFS is mounted and does not need t
 The kernel performs standard Unix permission checks based on mode bits, UID/GID, and directory entry ownership.
 :::
 
+## idmapped (experimental)
+
+Pass `-o idmapped` to let a Linux mount with kernel permission checking support ID-mapped bind mounts. The kernel applies the UID and GID translation without changing stored ownership. This option requires FUSE ID-mapped mount support and cannot be combined with `non-default-permission`, `root-squash`, or `all-squash`.
+
+This prototype has known permission compatibility gaps. An owner may be unable to change mode bits or rename a file in a sticky directory through the ID-mapped view. Use it only on a test volume.
+
 ## allow_other
 
 By default FUSE only allows access to the user mounting the file system. `allow_other` option overrides this behavior to allow access for other users. When mounting JuiceFS using root, `allow_other` is automatically assumed (search for `AllowOther` in [`fuse.go`](https://github.com/juicedata/juicefs/blob/main/pkg/fuse/fuse.go)). When mounting by non-root users, you'll need to first modify `/etc/fuse.conf` and enable `user_allow_other`, and then add `allow_other` to the mount command.

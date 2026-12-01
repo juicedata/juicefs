@@ -271,6 +271,20 @@ func PosixLock(t *testing.T, mp string) {
 	}
 }
 
+func TestGenFuseOptIDMapped(t *testing.T) {
+	for _, option := range []string{"", "idmapped"} {
+		opt := GenFuseOpt("test", option, false, false, 128*1024, true)
+		if opt.IDMappedMount != (option == "idmapped") {
+			t.Fatalf("GenFuseOpt(%q).IDMappedMount = %v", option, opt.IDMappedMount)
+		}
+		for _, mountOption := range opt.Options {
+			if mountOption == "idmapped" {
+				t.Fatal("idmapped must be negotiated by FUSE, not forwarded as a kernel mount option")
+			}
+		}
+	}
+}
+
 func TestFUSE(t *testing.T) {
 	f, err := os.CreateTemp("", "meta")
 	if err != nil {
