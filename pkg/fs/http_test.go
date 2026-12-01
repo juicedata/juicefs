@@ -298,8 +298,8 @@ func TestWebdavDirPermissions(t *testing.T) {
 		flag int
 		want error
 	}{
-		{"private-read", "/private-dir", os.O_RDONLY, syscall.EACCES},
-		{"exec-only-read", "/exec-only", os.O_RDONLY, syscall.EACCES},
+		{"private-read", "/private-dir", os.O_RDONLY, nil},
+		{"exec-only-read", "/exec-only", os.O_RDONLY, nil},
 		{"readable-read", "/readable-dir", os.O_RDONLY, nil},
 		{"readable-rdwr", "/readable-dir", os.O_RDWR, syscall.EACCES},
 		{"writable-rdwr", "/writable-dir", os.O_RDWR, nil},
@@ -336,6 +336,21 @@ func TestWebdavDirPermissions(t *testing.T) {
 		}
 	})
 
+	// Non-readable directories must still be listed in their parent.
+	t.Run("http-list-parent", func(t *testing.T) {
+		resp, err := http.Get(ts.URL + "/")
+		if err != nil {
+			t.Fatal(err)
+		}
+		body, _ := io.ReadAll(resp.Body)
+		_ = resp.Body.Close()
+		for _, dir := range []string{"private-dir", "exec-only"} {
+			if !strings.Contains(string(body), dir) {
+				t.Fatalf("GET / does not list %q: %s", dir, string(body))
+			}
+		}
+	})
+
 	// Verify HTTP GET (PROPFIND) and COPY do not enumerate or copy non-readable directories.
 	for _, tc := range []struct {
 		dir   string
@@ -369,8 +384,8 @@ func TestWebdavDirPermissions(t *testing.T) {
 			if resp.StatusCode >= 200 && resp.StatusCode < 300 {
 				t.Fatalf("COPY %s -> %s unexpectedly succeeded with %d", tc.dir, tc.dst, resp.StatusCode)
 			}
-			if _, errno := jfs.Stat(owner, tc.dst); errno != syscall.ENOENT {
-				t.Fatalf("COPY %s created %s despite EACCES (stat=%s)", tc.dir, tc.dst, errno)
+			if _, errno := jfs.Stat(user, tc.dst+"/"+tc.child); errno != syscall.ENOENT {
+				t.Fatalf("COPY %s copied %s despite EACCES (stat=%s)", tc.dir, tc.child, errno)
 			}
 		})
 	}
