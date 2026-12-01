@@ -126,8 +126,9 @@ type libjfsBackend struct {
 	h C.int64_t
 }
 
-// javaConf is the configuration of jfs_init.
-type javaConf struct {
+// libjfsInitConfig is the JSON configuration of jfs_init, mirroring javaConf
+// in sdk/java/libjfs/main.go.
+type libjfsInitConfig struct {
 	MetaURL           string `json:"meta"`
 	Bucket            string `json:"bucket"`
 	StorageClass      string `json:"storageClass"`
@@ -176,13 +177,13 @@ type javaConf struct {
 	UsageTag          string `json:"usageTag"`
 }
 
-// javaConf converts c into the strings jfs_init parses: durations by
+// libjfsInitConfig converts c into the strings jfs_init parses: durations by
 // utils.Duration, bytes by utils.ParseBytesStr and Mbps by
 // utils.ParseMbpsStr, which panics on "".
-func (c *Config) javaConf(metaURL string) *javaConf {
+func (c *Config) libjfsInitConfig(metaURL string) *libjfsInitConfig {
 	dur := func(d time.Duration) string { return d.String() }
 	bytes := func(n uint64) string { return strconv.FormatUint(n, 10) + "B" }
-	return &javaConf{
+	return &libjfsInitConfig{
 		MetaURL:           metaURL,
 		Bucket:            c.Bucket,
 		StorageClass:      c.StorageClass,
@@ -237,7 +238,7 @@ func newBackend(name, metaURL string, conf *Config) (backend, error) {
 	if err != nil {
 		return nil, err
 	}
-	js, err := json.Marshal(conf.javaConf(metaURL))
+	js, err := json.Marshal(conf.libjfsInitConfig(metaURL))
 	if err != nil {
 		return nil, err
 	}
