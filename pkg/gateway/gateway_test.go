@@ -1252,7 +1252,7 @@ func TestMultipartListing(t *testing.T) {
 	ctx := context.Background()
 
 	var uploadID string
-	for _, key := range []string{"a/direct", "a/b/c", "a/b/d", "p/sub::1", "other/x"} {
+	for _, key := range []string{"a/b/c", "a/b/d", "a/c/e", "a/direct", "a/direct", "p/sub::1", "p/sub::2", "other/x"} {
 		id, err := jfsObj.NewMultipartUpload(ctx, bucket, key, minio.ObjectOptions{})
 		if err != nil {
 			t.Fatalf("NewMultipartUpload %s: %s", key, err)
@@ -1269,10 +1269,10 @@ func TestMultipartListing(t *testing.T) {
 		wantPrefixes  []string
 		wantTruncated bool
 	}{
-		{"a/", "/", 100, 1, []string{"a/b/"}, false},
-		{"p/", "::", 100, 0, []string{"p/sub::"}, false},
-		{"a/", "", 0, 0, nil, true},
-		{"a/", "", -1, 0, nil, true},
+		{"a/", "/", 100, 2, []string{"a/b/", "a/c/"}, false},
+		{"p/", "::", 1, 0, []string{"p/sub::"}, false},
+		{"a/", "", 0, 0, nil, false},
+		{"a/", "", -1, 0, nil, false},
 	}
 	for _, tc := range uploadCases {
 		res, err := jfsObj.ListMultipartUploads(ctx, bucket, tc.prefix, "", "", tc.delim, tc.maxUploads)
@@ -1283,6 +1283,28 @@ func TestMultipartListing(t *testing.T) {
 			t.Fatalf("ListMultipartUploads(%q, %q, %d) = (uploads=%d, prefixes=%v, truncated=%v), want (%d, %v, %v)",
 				tc.prefix, tc.delim, tc.maxUploads, len(res.Uploads), res.CommonPrefixes, res.IsTruncated, tc.wantUploads, tc.wantPrefixes, tc.wantTruncated)
 		}
+	}
+
+	var gotPrefixes, gotUploads []string
+	for keyMarker, idMarker, page := "", "", 0; ; page++ {
+		if page > 10 {
+			t.Fatalf("pagination did not terminate: prefixes=%v uploads=%v", gotPrefixes, gotUploads)
+		}
+		res, err := jfsObj.ListMultipartUploads(ctx, bucket, "a/", keyMarker, idMarker, "/", 1)
+		if err != nil {
+			t.Fatalf("ListMultipartUploads page %d: %s", page, err)
+		}
+		gotPrefixes = append(gotPrefixes, res.CommonPrefixes...)
+		for _, u := range res.Uploads {
+			gotUploads = append(gotUploads, u.Object)
+		}
+		if !res.IsTruncated {
+			break
+		}
+		keyMarker, idMarker = res.NextKeyMarker, res.NextUploadIDMarker
+	}
+	if !reflect.DeepEqual(gotPrefixes, []string{"a/b/", "a/c/"}) || !reflect.DeepEqual(gotUploads, []string{"a/direct", "a/direct"}) {
+		t.Fatalf("paginated listing got prefixes=%v uploads=%v", gotPrefixes, gotUploads)
 	}
 
 	data := []byte("part")
@@ -1298,8 +1320,8 @@ func TestMultipartListing(t *testing.T) {
 		wantTruncated    bool
 		wantNextMarker   int
 	}{
-		{0, 0, 0, true, 0},
-		{0, -1, 0, true, 0},
+		{0, 0, 0, false, 0},
+		{0, -1, 0, false, 0},
 		{0, 1, 1, true, 1},
 		{1, 1, 1, false, 0},
 	}
