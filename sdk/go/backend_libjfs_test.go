@@ -61,7 +61,7 @@ func libjfsConfKeys(t *testing.T) map[string]bool {
 }
 
 // The values are parsed back as jfs_init does.
-func TestJavaConf(t *testing.T) {
+func TestLibjfsInitConfig(t *testing.T) {
 	conf := DefaultConfig()
 	conf.OpenCache = 1500 * time.Millisecond
 	conf.CacheExpire = 36 * time.Hour
@@ -70,7 +70,7 @@ func TestJavaConf(t *testing.T) {
 	conf.CachePartialOnly = true
 	conf.MaxReadahead = 32 << 20
 	conf.UploadLimit = 100
-	j := conf.javaConf("sqlite3://x.db")
+	j := conf.libjfsInitConfig("sqlite3://x.db")
 
 	data, err := json.Marshal(j)
 	if err != nil {
@@ -128,7 +128,7 @@ func TestJavaConf(t *testing.T) {
 	}
 	if j.MetaURL != "sqlite3://x.db" || !j.AutoCreate || j.CacheFullBlock || j.MaxDownloads != 200 ||
 		j.Caller != 1 || j.UsageTag != "go-sdk" || j.MaxDeletes != conf.MaxDeletes {
-		t.Errorf("javaConf: %+v", j)
+		t.Errorf("libjfsInitConfig: %+v", j)
 	}
 }
 
