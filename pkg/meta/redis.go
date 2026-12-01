@@ -4818,6 +4818,9 @@ func (m *redisMeta) cleanUgUsage(ctx Context, qtype uint32) error {
 	if err != nil {
 		return err
 	}
+	if m.conf.ReadOnly {
+		return syscall.EROFS
+	}
 	return m.hscan(ctx, config.quotaKey, func(keys []string) error {
 		_, err := m.rdb.TxPipelined(ctx, func(pipe redis.Pipeliner) error {
 			for i := 0; i < len(keys); i += 2 {
