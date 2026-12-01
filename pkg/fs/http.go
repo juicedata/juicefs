@@ -96,11 +96,18 @@ func (hfs *webdavFS) Mkdir(ctx context.Context, name string, perm os.FileMode) e
 	return econv(hfs.fs.Mkdir(hfs.ctx, name, uint16(perm), hfs.umask))
 }
 
+type propfindKey struct{}
+
 func (hfs *webdavFS) OpenFile(ctx context.Context, name string, flag int, perm os.FileMode) (webdav.File, error) {
 	var mode int
 	switch flag & (os.O_RDONLY | os.O_WRONLY | os.O_RDWR) {
 	case os.O_RDONLY:
-		mode = vfs.MODE_MASK_R
+		// PROPFIND opens every listed entry read-only only to get its
+		// properties, which needs no read permission, like stat(2).
+		// Read permission of directories is left to Readdir.
+		if ctx.Value(propfindKey{}) == nil {
+			mode = vfs.MODE_MASK_R
+		}
 	case os.O_WRONLY:
 		mode = vfs.MODE_MASK_W
 	default: // O_RDWR, and the invalid mode 3 so that it is still checked
@@ -121,8 +128,6 @@ func (hfs *webdavFS) OpenFile(ctx context.Context, name string, flag int, perm o
 			f, err = hfs.fs.Create(hfs.ctx, name, uint16(perm), hfs.umask)
 		}
 	} else {
-		// webdav also opens every listed entry read-only to get its
-		// properties, so leave read permission of directories to Readdir.
 		if f.info.IsDir() && mode&vfs.MODE_MASK_W != 0 {
 			if errno := hfs.fs.m.Access(hfs.ctx, f.inode, uint8(mode), f.info.attr); errno != 0 {
 				return nil, econv(errno)
@@ -352,6 +357,9 @@ func (h *indexHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	if r.Method == "PROPFIND" {
+		r = r.WithContext(context.WithValue(r.Context(), propfindKey{}, true))
+	}
 	h.Handler.ServeHTTP(w, r)
 }
 

@@ -27,13 +27,38 @@ import (
 	"os"
 	"slices"
 	"strings"
+	"sync/atomic"
 	"syscall"
 	"testing"
+	"time"
 
 	"github.com/juicedata/juicefs/pkg/meta"
 	"github.com/juicedata/juicefs/pkg/utils"
+	"github.com/juicedata/juicefs/pkg/vfs"
 	"golang.org/x/net/webdav"
 )
+
+// countingReader tracks file readers that are opened but not yet closed.
+type countingReader struct {
+	vfs.DataReader
+	opened, open atomic.Int64
+}
+
+func (r *countingReader) Open(inode meta.Ino, length uint64) vfs.FileReader {
+	r.opened.Add(1)
+	r.open.Add(1)
+	return &countingFileReader{r.DataReader.Open(inode, length), r}
+}
+
+type countingFileReader struct {
+	vfs.FileReader
+	r *countingReader
+}
+
+func (f *countingFileReader) Close(ctx meta.Context) {
+	f.r.open.Add(-1)
+	f.FileReader.Close(ctx)
+}
 
 func TestWebdav(t *testing.T) {
 	jfs := createTestFS(t)
@@ -218,6 +243,71 @@ func TestWebdavPermissions(t *testing.T) {
 			if resp.StatusCode != http.StatusOK || string(body) != "ok" {
 				t.Fatalf("GET /sup-get: status=%d body=%q, want 200 \"ok\"", resp.StatusCode, string(body))
 			}
+		}
+	})
+
+	t.Run("http-unreadable-file", func(t *testing.T) {
+		if err := jfs.Mkdir(owner, "/listing", 0755, 0); err != 0 {
+			t.Fatal(err)
+		}
+		f, err := jfs.Create(owner, "/listing/secret", 0600, 0)
+		if err != 0 {
+			t.Fatal(err)
+		}
+		if _, err := f.Write(owner, []byte("secret-data")); err != 0 {
+			t.Fatal(err)
+		}
+		if err := f.Close(owner); err != 0 {
+			t.Fatal(err)
+		}
+		ts := httptest.NewServer(&indexHandler{Handler: &webdav.Handler{FileSystem: dav, LockSystem: webdav.NewMemLS()}})
+		defer ts.Close()
+		do := func(method, path string, header map[string]string) (int, string) {
+			req, err := http.NewRequest(method, ts.URL+path, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			for k, v := range header {
+				req.Header.Set(k, v)
+			}
+			resp, err := http.DefaultClient.Do(req)
+			if err != nil {
+				t.Fatal(err)
+			}
+			body, _ := io.ReadAll(resp.Body)
+			_ = resp.Body.Close()
+			return resp.StatusCode, string(body)
+		}
+
+		cr := &countingReader{DataReader: jfs.reader}
+		jfs.reader = cr
+		defer func() { jfs.reader = cr.DataReader }()
+
+		// Listing needs no read permission on the files, like ls(1).
+		for _, tc := range []struct{ path, depth string }{{"/listing", "1"}, {"/listing/secret", "0"}} {
+			code, body := do("PROPFIND", tc.path, map[string]string{"Depth": tc.depth})
+			if code != http.StatusMultiStatus || !strings.Contains(body, "/listing/secret") {
+				t.Fatalf("PROPFIND %s: status=%d, want 207 listing /listing/secret: %s", tc.path, code, body)
+			}
+		}
+		// Sniffing the content type of an extensionless file must not leak readers.
+		if cr.opened.Load() == 0 {
+			t.Fatal("PROPFIND did not read /listing/secret to sniff its content type")
+		}
+		for deadline := time.Now().Add(5 * time.Second); cr.open.Load() != 0; time.Sleep(100 * time.Millisecond) {
+			if time.Now().After(deadline) {
+				t.Fatalf("PROPFIND leaked %d of %d readers", cr.open.Load(), cr.opened.Load())
+			}
+		}
+		// Reading the content still does.
+		if code, body := do("GET", "/listing/secret", nil); code == http.StatusOK || strings.Contains(body, "secret-data") {
+			t.Fatalf("GET /listing/secret: status=%d body=%q, want denied", code, body)
+		}
+		if code, _ := do("COPY", "/listing/secret", map[string]string{"Destination": ts.URL + "/copied-secret"}); code < 300 {
+			t.Fatalf("COPY /listing/secret: status=%d, want denied", code)
+		}
+		if _, err := jfs.Stat(owner, "/copied-secret"); err != syscall.ENOENT {
+			t.Fatalf("COPY created /copied-secret: stat=%s", err)
 		}
 	})
 }
