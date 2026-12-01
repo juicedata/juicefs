@@ -1220,6 +1220,9 @@ func (n *jfsObjects) ListMultipartUploads(ctx context.Context, bucket string, pr
 		err = jfsToObjectErr(ctx, eno, bucket)
 		return
 	}
+	if maxUploads < 0 {
+		maxUploads = 0
+	}
 	lmi.Prefix = prefix
 	lmi.KeyMarker = keyMarker
 	lmi.UploadIDMarker = uploadIDMarker
@@ -1277,12 +1280,13 @@ func (n *jfsObjects) ListMultipartUploads(ctx context.Context, bucket string, pr
 				lmi.IsTruncated = true
 				break
 			}
-			index := strings.Index(strings.TrimPrefix(info.Object, prefix), delimiter)
+			suffix := strings.TrimPrefix(info.Object, prefix)
+			index := strings.Index(suffix, delimiter)
 			if index == -1 {
 				tmp = append(tmp, info)
 				maxUploads--
 			} else {
-				commPrefix := info.Object[:index+1]
+				commPrefix := prefix + suffix[:index+len(delimiter)]
 				if _, ok := commPrefixSet[commPrefix]; ok {
 					continue
 				}
@@ -1333,6 +1337,9 @@ func (n *jfsObjects) ListObjectParts(ctx context.Context, bucket, object, upload
 		err = jfsToObjectErr(ctx, e, bucket, object, uploadID)
 		return
 	}
+	if maxParts < 0 {
+		maxParts = 0
+	}
 	result.Bucket = bucket
 	result.Object = object
 	result.UploadID = uploadID
@@ -1356,7 +1363,9 @@ func (n *jfsObjects) ListObjectParts(ctx context.Context, bucket, object, upload
 	if len(result.Parts) > maxParts {
 		result.IsTruncated = true
 		result.Parts = result.Parts[:maxParts]
-		result.NextPartNumberMarker = result.Parts[maxParts-1].PartNumber
+		if len(result.Parts) > 0 {
+			result.NextPartNumberMarker = result.Parts[len(result.Parts)-1].PartNumber
+		}
 	}
 	return
 }
