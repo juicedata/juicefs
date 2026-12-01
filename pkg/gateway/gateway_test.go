@@ -1252,7 +1252,7 @@ func TestMultipartListing(t *testing.T) {
 	ctx := context.Background()
 
 	var uploadID string
-	for _, key := range []string{"a/b/c", "a/b/d", "a/c/e", "a/direct", "a/direct", "p/sub::1", "p/sub::2", "other/x"} {
+	for _, key := range []string{"a/b/c", "a/b/d", "a/c/e", "a/direct", "a/direct", "p/sub::1", "p/sub::2", "other/x", ". photos", ". videos"} {
 		id, err := jfsObj.NewMultipartUpload(ctx, bucket, key, minio.ObjectOptions{})
 		if err != nil {
 			t.Fatalf("NewMultipartUpload %s: %s", key, err)
@@ -1306,6 +1306,25 @@ func TestMultipartListing(t *testing.T) {
 	if !reflect.DeepEqual(gotPrefixes, []string{"a/b/", "a/c/"}) || !reflect.DeepEqual(gotUploads, []string{"a/direct", "a/direct"}) {
 		t.Fatalf("paginated listing got prefixes=%v uploads=%v", gotPrefixes, gotUploads)
 	}
+
+	t.Run("SpaceDelimiterPagination", func(t *testing.T) {
+		page, err := jfsObj.ListMultipartUploads(ctx, bucket, "", "", "", " ", 1)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !page.IsTruncated || page.NextKeyMarker != ". photos" || page.NextUploadIDMarker != "" || !reflect.DeepEqual(page.CommonPrefixes, []string{". "}) {
+			t.Fatalf("first page got prefixes=%q, truncated=%v, next key=%q, next upload ID=%q",
+				page.CommonPrefixes, page.IsTruncated, page.NextKeyMarker, page.NextUploadIDMarker)
+		}
+
+		page, err = jfsObj.ListMultipartUploads(ctx, bucket, "", page.NextKeyMarker, page.NextUploadIDMarker, " ", 1)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(page.CommonPrefixes) != 0 || len(page.Uploads) != 1 || page.Uploads[0].Object != "a/b/c" {
+			t.Fatalf("second page got prefixes=%q, uploads=%v, want upload a/b/c", page.CommonPrefixes, page.Uploads)
+		}
+	})
 
 	data := []byte("part")
 	for _, num := range []int{1, 2} {

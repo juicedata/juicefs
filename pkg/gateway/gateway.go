@@ -1305,7 +1305,7 @@ func (n *jfsObjects) ListMultipartUploads(ctx context.Context, bucket string, pr
 					break
 				}
 				commPrefixSet[commPrefix] = struct{}{}
-				lastKey, lastUploadID = commPrefix, ""
+				lastKey, lastUploadID = info.Object, ""
 				maxUploads--
 			}
 		}
