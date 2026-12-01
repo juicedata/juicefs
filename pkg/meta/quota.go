@@ -619,12 +619,16 @@ func (m *baseMeta) HandleQuota(ctx Context, cmd uint8, qkey string, qtype uint32
 			return errors.New("no quota for any trash directory")
 		}
 		key = uint64(inode)
-	} else if (qtype == UserQuotaType || qtype == GroupQuotaType) && cmd != QuotaCheck {
-		id, err := strconv.ParseUint(qkey, 10, 64)
-		if err != nil {
-			return fmt.Errorf("parse quota key %q: %s: %w", qkey, err, syscall.EINVAL)
+	} else if qtype == UserQuotaType || qtype == GroupQuotaType {
+		if cmd == QuotaCheck && (qkey == "" || repair) {
+			qtype = AllQuotaType
+		} else {
+			id, err := strconv.ParseUint(qkey, 10, 64)
+			if err != nil {
+				return fmt.Errorf("parse quota key %q: %s: %w", qkey, err, syscall.EINVAL)
+			}
+			key = id
 		}
-		key = id
 	}
 
 	switch cmd {
@@ -942,8 +946,8 @@ func (m *baseMeta) handleQuotaList(ctx Context, qtype uint32, key uint64, quotas
 }
 
 func (m *baseMeta) handleQuotaCheck(ctx Context, qtype uint32, key uint64, dpath string, strict, repair bool, quotas map[string]*Quota) error {
-	if qtype == UserQuotaType || qtype == GroupQuotaType {
-		return m.checkUGUsage(ctx, repair, quotas)
+	if qtype == AllQuotaType || qtype == UserQuotaType || qtype == GroupQuotaType {
+		return m.checkUGUsage(ctx, qtype, key, repair, quotas)
 	}
 	return m.checkDirUsage(ctx, qtype, key, dpath, strict, repair, quotas)
 }
@@ -994,13 +998,16 @@ func (m *baseMeta) checkDirUsage(ctx Context, qtype uint32, key uint64, dpath st
 	return fmt.Errorf("quota of %s is inconsistent, please repair it with --repair flag", dpath)
 }
 
-func (m *baseMeta) compareUGUsage(usageMap map[uint64]*Summary, quotaMap map[uint64]*Quota, qtype uint32, retQuotas map[string]*Quota) bool {
+func (m *baseMeta) compareUGUsage(usageMap map[uint64]*Summary, quotaMap map[uint64]*Quota, qtype uint32, onlyID *uint64, retQuotas map[string]*Quota) bool {
 	var hasErr bool
 	idType := "uid"
 	if qtype == GroupQuotaType {
 		idType = "gid"
 	}
 	for id, usage := range usageMap {
+		if onlyID != nil && id != *onlyID {
+			continue
+		}
 		usedSpace := int64(usage.Size)
 		usedInodes := int64(usage.Files)
 		q, ok := quotaMap[id]
@@ -1018,9 +1025,12 @@ func (m *baseMeta) compareUGUsage(usageMap map[uint64]*Summary, quotaMap map[uin
 			hasErr = true
 			continue
 		}
-		retQuotas[fmt.Sprintf("%d", id)] = q
+		retQuotas[fmt.Sprintf("%s:%d", idType, id)] = q
 	}
 	for id, q := range quotaMap {
+		if onlyID != nil && id != *onlyID {
+			continue
+		}
 		if _, ok := usageMap[id]; ok {
 			continue
 		}
@@ -1066,7 +1076,7 @@ func (m *baseMeta) repairUgUsage(ctx Context, qtype uint32, usageMap map[uint64]
 	return nil
 }
 
-func (m *baseMeta) checkUGUsage(ctx Context, repair bool, quotas map[string]*Quota) error {
+func (m *baseMeta) checkUGUsage(ctx Context, qtype uint32, key uint64, repair bool, quotas map[string]*Quota) error {
 	if !m.getFormat().UserGroupQuota {
 		return nil
 	}
@@ -1080,8 +1090,17 @@ func (m *baseMeta) checkUGUsage(ctx Context, repair bool, quotas map[string]*Quo
 	if err != nil {
 		return fmt.Errorf("load user/group quotas: %w", err)
 	}
-	hasErr := m.compareUGUsage(userUsage, userQuotas, UserQuotaType, quotas)
-	hasErr = m.compareUGUsage(groupUsage, groupQuotas, GroupQuotaType, quotas) || hasErr
+	var onlyID *uint64
+	if qtype != AllQuotaType {
+		onlyID = &key
+	}
+	var hasErr bool
+	if qtype != GroupQuotaType {
+		hasErr = m.compareUGUsage(userUsage, userQuotas, UserQuotaType, onlyID, quotas)
+	}
+	if qtype != UserQuotaType {
+		hasErr = m.compareUGUsage(groupUsage, groupQuotas, GroupQuotaType, onlyID, quotas) || hasErr
+	}
 
 	if !repair {
 		if hasErr {

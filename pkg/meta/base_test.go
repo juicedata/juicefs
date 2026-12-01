@@ -6872,6 +6872,46 @@ func testBasicQuotaOperations(t *testing.T, m Meta, ctx Context, uid, gid uint32
 	}
 
 	qs = make(map[string]*Quota)
+	if err := m.HandleQuota(ctx, QuotaCheck, "", UserQuotaType, qs, false, false, false); err != nil {
+		t.Fatalf("HandleQuota check: %s", err)
+	}
+	if q := qs[fmt.Sprintf("uid:%d", uid)]; q == nil || q.MaxInodes != 10 {
+		t.Fatalf("HandleQuota check user quota for uid %d: %+v", uid, q)
+	}
+	if q := qs[fmt.Sprintf("gid:%d", gid)]; q == nil || q.MaxInodes != 20 {
+		t.Fatalf("HandleQuota check group quota for gid %d: %+v", gid, q)
+	}
+
+	t.Run("CheckSingleID", func(t *testing.T) {
+		for _, tt := range []struct {
+			qtype uint32
+			id    uint32
+			key   string
+		}{
+			{UserQuotaType, uid, fmt.Sprintf("uid:%d", uid)},
+			{GroupQuotaType, gid, fmt.Sprintf("gid:%d", gid)},
+		} {
+			result := make(map[string]*Quota)
+			require.NoError(t, m.HandleQuota(ctx, QuotaCheck, fmt.Sprint(tt.id), tt.qtype, result, false, false, false))
+			require.Equal(t, map[string]*Quota{tt.key: qs[tt.key]}, result)
+		}
+
+		groupQuota := qs[fmt.Sprintf("gid:%d", gid)]
+		engine := m.getBase().en
+		t.Cleanup(func() {
+			_, err := engine.doSetQuota(ctx, GroupQuotaType, uint64(gid), groupQuota)
+			assert.NoError(t, err)
+		})
+		_, err := engine.doSetQuota(ctx, GroupQuotaType, uint64(gid), &Quota{
+			MaxSpace: -1, MaxInodes: -1, UsedSpace: -1, UsedInodes: groupQuota.UsedInodes + 1,
+		})
+		require.NoError(t, err)
+
+		require.NoError(t, m.HandleQuota(ctx, QuotaCheck, fmt.Sprint(uid), UserQuotaType, make(map[string]*Quota), false, false, false))
+		require.Error(t, m.HandleQuota(ctx, QuotaCheck, fmt.Sprint(gid), GroupQuotaType, make(map[string]*Quota), false, false, false))
+	})
+
+	qs = make(map[string]*Quota)
 	if err := m.HandleQuota(ctx, QuotaList, "", AllQuotaType, qs, false, false, false); err != nil {
 		t.Fatalf("HandleQuota list: %s", err)
 	} else {
@@ -7132,7 +7172,23 @@ func testUserGroupQuota(t *testing.T, m Meta) {
 	gid := uint32(2001)
 
 	t.Run("BasicQuotaOperations", func(t *testing.T) {
-		testBasicQuotaOperations(t, m, ctx, uid, gid)
+		const name = "same-quota-id"
+		var inode Ino
+		var attr Attr
+		if st := m.Mknod(ctx, parent, name, TypeFile, 0644, 0, 0, "", &inode, &attr); st != 0 {
+			t.Fatalf("Mknod %s: %s", name, st)
+		}
+		t.Cleanup(func() {
+			if st := m.Unlink(ctx, parent, name, true); st != 0 {
+				t.Errorf("Unlink %s: %s", name, st)
+			}
+			m.FlushSession()
+		})
+		if st := m.SetAttr(ctx, inode, SetAttrUID|SetAttrGID, 0, &Attr{Uid: uid, Gid: uid}); st != 0 {
+			t.Fatalf("SetAttr UID and GID for %s: %s", name, st)
+		}
+		m.FlushSession()
+		testBasicQuotaOperations(t, m, ctx, uid, uid)
 	})
 
 	t.Run("QuotaFileOperations", func(t *testing.T) {

@@ -1448,10 +1448,8 @@ func (fs *FileSystem) HandleQuota(ctx meta.Context, key string, cmd uint8, capac
 		qkey = key
 	} else {
 		qkey = ""
-		if cmd == meta.QuotaList {
+		if cmd == meta.QuotaList || cmd == meta.QuotaCheck {
 			qtype = meta.AllQuotaType
-		} else if cmd == meta.QuotaCheck {
-			qtype = meta.UserQuotaType
 		} else {
 			return nil, syscall.EINVAL
 		}
