@@ -20,6 +20,7 @@ func FuzzRemovePasswordAndParseID(f *testing.F) {
 	f.Add("postgres", "admin", "p!a#s$s%w^d", "db.internal:5432/jfs", "4294967296")
 	f.Add("mysql", "", "onlypass", "localhost:3306/meta", "-1")
 	f.Add("", "user", "pw", "host", "4294967295")
+	f.Add("0", "0", "****", "0", "0")
 
 	f.Fuzz(func(t *testing.T, scheme, user, secret, hostPath, rawID string) {
 		if len(scheme)+len(user)+len(secret)+len(hostPath)+len(rawID) > 2048 {
@@ -30,12 +31,14 @@ func FuzzRemovePasswordAndParseID(f *testing.F) {
 			_ = RemovePassword(rawID)
 
 			// 2. Structured URI with a non-trivial password (free of URL delimiter
-			// characters ':' and '@') must never retain the plaintext password.
+			// characters ':' and '@' and distinct from the redaction mask "****")
+			// must never retain the plaintext password.
 			if len(secret) >= 4 &&
+				!strings.Contains(":****@", secret) &&
 				!strings.ContainsAny(secret, ":@/") &&
 				!strings.ContainsAny(user, ":@/") &&
 				!strings.ContainsAny(scheme, ":/@") &&
-				len(hostPath) > 0 && !strings.Contains(hostPath, "@") &&
+				len(hostPath) > 0 && !strings.Contains(hostPath, "@") && !strings.Contains(hostPath, "://") &&
 				!strings.Contains(user, secret) && !strings.Contains(hostPath, secret) && !strings.Contains(scheme, secret) {
 
 				var uri string
