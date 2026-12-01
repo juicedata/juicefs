@@ -104,6 +104,7 @@ func (hfs *webdavFS) OpenFile(ctx context.Context, name string, flag int, perm o
 	case os.O_RDONLY:
 		// PROPFIND opens every listed entry read-only only to get its
 		// properties, which needs no read permission, like stat(2).
+		// Read permission of directories is left to Readdir.
 		if ctx.Value(propfindKey{}) == nil {
 			mode = vfs.MODE_MASK_R
 		}
@@ -127,8 +128,6 @@ func (hfs *webdavFS) OpenFile(ctx context.Context, name string, flag int, perm o
 			f, err = hfs.fs.Create(hfs.ctx, name, uint16(perm), hfs.umask)
 		}
 	} else {
-		// webdav also opens every listed entry read-only to get its
-		// properties, so leave read permission of directories to Readdir.
 		if f.info.IsDir() && mode&vfs.MODE_MASK_W != 0 {
 			if errno := hfs.fs.m.Access(hfs.ctx, f.inode, uint8(mode), f.info.attr); errno != 0 {
 				return nil, econv(errno)
