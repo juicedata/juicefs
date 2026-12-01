@@ -938,7 +938,7 @@ func TestLastComponent(t *testing.T) {
 		{`Mkdir(now/.)`, mkdir("/now/."), syscall.EEXIST},
 		{`Rmdir(now/.)`, rmdir("/now/."), syscall.EINVAL},
 		{`Mkdir(now/new)`, mkdir("/now/new"), syscall.EACCES},
-		{`MkdirAll(lnlocked)`, mkdirAll("/lnlocked"), syscall.EACCES},
+		{`MkdirAll(lnlocked)`, mkdirAll("/lnlocked"), syscall.EEXIST},
 		{`Rmr(f/x)`, rmr("/f/x"), syscall.ENOTDIR},
 		{`Rmr(f/..)`, rmr("/f/.."), syscall.ENOTDIR},
 	} {

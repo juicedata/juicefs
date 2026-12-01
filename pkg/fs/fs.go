@@ -578,8 +578,8 @@ func (fs *FileSystem) MkdirAll0(ctx meta.Context, p string, mode uint16, umask u
 	}
 	fi, statErr := fs.Stat(ctx, p)
 	if statErr != 0 {
-		if statErr == syscall.ENOENT {
-			// A dangling symlink still occupies the destination.
+		if statErr == syscall.ENOENT || statErr == syscall.EACCES {
+			// A symlink still occupies the destination if its target is missing or inaccessible.
 			return err
 		}
 		return statErr
