@@ -289,6 +289,7 @@ func TestWebdavDirPermissions(t *testing.T) {
 
 	makeDirWithFile("/private-dir", 0700, "hidden")
 	makeDirWithFile("/exec-only", 0711, "pub")
+	makeDirWithFile("/no-search", 0744, "unsearchable")
 	makeDirWithFile("/readable-dir", 0755, "visible")
 	makeDirWithFile("/writable-dir", 0777, "open")
 
@@ -300,6 +301,7 @@ func TestWebdavDirPermissions(t *testing.T) {
 	}{
 		{"private-read", "/private-dir", os.O_RDONLY, nil},
 		{"exec-only-read", "/exec-only", os.O_RDONLY, nil},
+		{"no-search-read", "/no-search", os.O_RDONLY, nil},
 		{"readable-read", "/readable-dir", os.O_RDONLY, nil},
 		{"readable-rdwr", "/readable-dir", os.O_RDWR, syscall.EACCES},
 		{"writable-rdwr", "/writable-dir", os.O_RDWR, nil},
@@ -344,7 +346,7 @@ func TestWebdavDirPermissions(t *testing.T) {
 		}
 		body, _ := io.ReadAll(resp.Body)
 		_ = resp.Body.Close()
-		for _, dir := range []string{"private-dir", "exec-only"} {
+		for _, dir := range []string{"private-dir", "exec-only", "no-search"} {
 			if !strings.Contains(string(body), dir) {
 				t.Fatalf("GET / does not list %q: %s", dir, string(body))
 			}
@@ -359,6 +361,7 @@ func TestWebdavDirPermissions(t *testing.T) {
 	}{
 		{"/private-dir", "hidden", "/copied-private"},
 		{"/exec-only", "pub", "/copied-exec"},
+		{"/no-search", "unsearchable", "/copied-no-search"},
 	} {
 		t.Run("http"+tc.dir, func(t *testing.T) {
 			resp, err := http.Get(ts.URL + tc.dir)

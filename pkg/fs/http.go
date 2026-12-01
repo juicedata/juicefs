@@ -121,24 +121,11 @@ func (hfs *webdavFS) OpenFile(ctx context.Context, name string, flag int, perm o
 			f, err = hfs.fs.Create(hfs.ctx, name, uint16(perm), hfs.umask)
 		}
 	} else {
-		if f.info.IsDir() {
-			var dirMask uint8
-			switch flag & (os.O_RDONLY | os.O_WRONLY | os.O_RDWR) {
-			case os.O_RDONLY:
-				// webdav also opens every listed entry read-only to get its
-				// properties, so leave read permission to Readdir.
-			case os.O_WRONLY:
-				dirMask = meta.MODE_MASK_W
-			default:
-				dirMask = meta.MODE_MASK_R | meta.MODE_MASK_W
-			}
-			if flag&os.O_APPEND != 0 {
-				dirMask |= meta.MODE_MASK_W
-			}
-			if dirMask != 0 {
-				if errno := hfs.fs.m.Access(hfs.ctx, f.inode, dirMask, f.info.attr); errno != 0 {
-					return nil, econv(errno)
-				}
+		// webdav also opens every listed entry read-only to get its
+		// properties, so leave read permission of directories to Readdir.
+		if f.info.IsDir() && mode&vfs.MODE_MASK_W != 0 {
+			if errno := hfs.fs.m.Access(hfs.ctx, f.inode, uint8(mode), f.info.attr); errno != 0 {
+				return nil, econv(errno)
 			}
 		}
 		if flag&os.O_TRUNC != 0 {
