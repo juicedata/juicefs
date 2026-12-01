@@ -6241,6 +6241,12 @@ func (m *dbMeta) doSetFacl(ctx Context, ino Ino, aclType uint8, rule *aclAPI.Rul
 }
 
 func (m *dbMeta) doGetFacl(ctx Context, ino Ino, aclType uint8, aclId uint32, rule *aclAPI.Rule) syscall.Errno {
+	if aclId != aclAPI.None {
+		if cRule := m.aclCache.Get(aclId); cRule != nil {
+			*rule = *cRule
+			return 0
+		}
+	}
 	return errno(m.roTxn(ctx, func(s *xorm.Session) error {
 		if aclId == aclAPI.None {
 			attr := &Attr{}
