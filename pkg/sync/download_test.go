@@ -18,13 +18,29 @@ package sync
 
 import (
 	"bytes"
+	"context"
 	"io"
 	"os"
+	"sync"
 	"testing"
+	"time"
 
 	"github.com/juicedata/juicefs/pkg/object"
 	"github.com/juicedata/juicefs/pkg/utils"
 )
+
+type blockingGetStorage struct {
+	object.ObjectStorage
+	started chan struct{}
+	unblock chan struct{}
+	once    sync.Once
+}
+
+func (s *blockingGetStorage) Get(ctx context.Context, key string, off, limit int64, getters ...object.AttrGetter) (io.ReadCloser, error) {
+	s.once.Do(func() { close(s.started) })
+	<-s.unblock
+	return s.ObjectStorage.Get(ctx, key, off, limit, getters...)
+}
 
 func TestDownload(t *testing.T) {
 	key := "testDownload"
@@ -165,4 +181,93 @@ func TestDownload(t *testing.T) {
 	if !os.IsNotExist(err) || n != 0 {
 		t.Fatalf("err should be ErrNotExist or n should equal 0, but got %s %d", err, n)
 	}
+
+	t.Run("close releases concurrent tokens", func(t *testing.T) {
+		const bSize = 4096
+		content := make([]byte, bSize*4)
+		utils.RandRead(content)
+		if err := a.Put(ctx, key, bytes.NewReader(content)); err != nil {
+			t.Fatal(err)
+		}
+
+		conc := make(chan int, 2)
+		for i := 0; i < 4; i++ {
+			pr := newParallelDownloader(a, key, int64(len(content)), bSize, conc)
+			buf := make([]byte, 1)
+			readDone := make(chan error, 1)
+			go func() {
+				_, err := pr.Read(buf)
+				readDone <- err
+			}()
+			select {
+			case err := <-readDone:
+				if err != nil {
+					t.Fatalf("iter %d: unexpected read error: %v", i, err)
+				}
+			case <-time.After(2 * time.Second):
+				t.Fatalf("iter %d: Read timed out (concurrent tokens leaked)", i)
+			}
+			pr.Close()
+			pr.Close() // idempotent
+		}
+
+		deadline := time.Now().Add(2 * time.Second)
+		for len(conc) > 0 && time.Now().Before(deadline) {
+			time.Sleep(10 * time.Millisecond)
+		}
+		if len(conc) != 0 {
+			t.Fatalf("expected 0 tokens held in concurrent channel, got %d", len(conc))
+		}
+	})
+
+	t.Run("close wakes blocked read", func(t *testing.T) {
+		const bSize = 4096
+		content := make([]byte, bSize*2)
+		utils.RandRead(content)
+		if err := a.Put(ctx, key, bytes.NewReader(content)); err != nil {
+			t.Fatal(err)
+		}
+
+		bs := &blockingGetStorage{
+			ObjectStorage: a,
+			started:       make(chan struct{}),
+			unblock:       make(chan struct{}),
+		}
+		conc := make(chan int, 2)
+		pr := newParallelDownloader(bs, key, int64(len(content)), bSize, conc)
+
+		readErr := make(chan error, 1)
+		go func() {
+			buf := make([]byte, 16)
+			_, err := pr.Read(buf)
+			readErr <- err
+		}()
+
+		select {
+		case <-bs.started:
+		case <-time.After(2 * time.Second):
+			t.Fatal("timed out waiting for Get to start")
+		}
+		time.Sleep(20 * time.Millisecond)
+		pr.Close()
+
+		select {
+		case err := <-readErr:
+			if err == nil {
+				t.Fatal("expected error from Read after Close")
+			}
+		case <-time.After(2 * time.Second):
+			close(bs.unblock)
+			t.Fatal("Read remained blocked after Close")
+		}
+
+		close(bs.unblock)
+		deadline := time.Now().Add(2 * time.Second)
+		for len(conc) > 0 && time.Now().Before(deadline) {
+			time.Sleep(10 * time.Millisecond)
+		}
+		if len(conc) != 0 {
+			t.Fatalf("expected 0 tokens held in concurrent channel, got %d", len(conc))
+		}
+	})
 }

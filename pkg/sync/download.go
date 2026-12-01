@@ -36,6 +36,7 @@ type parallelDownloader struct {
 	buffers    map[int64]*[]byte
 	off        int64
 	err        error
+	done       chan struct{}
 }
 
 func (r *parallelDownloader) hasErr() bool {
@@ -46,8 +47,16 @@ func (r *parallelDownloader) hasErr() bool {
 
 func (r *parallelDownloader) setErr(err error) {
 	r.Lock()
-	defer r.Unlock()
-	r.err = err
+	r.setErrLocked(err)
+	r.Unlock()
+}
+
+func (r *parallelDownloader) setErrLocked(err error) {
+	if r.err == nil && err != nil {
+		r.err = err
+		close(r.done)
+	}
+	r.notify.Broadcast()
 }
 
 const downloadBufSize = 10 << 20
@@ -61,7 +70,15 @@ var downloadBufPool = sync.Pool{
 
 func (r *parallelDownloader) download() {
 	for off := int64(0); off < r.fsize; off += r.blockSize {
-		r.concurrent <- 1
+		select {
+		case r.concurrent <- 1:
+		case <-r.done:
+			return
+		}
+		if r.hasErr() {
+			<-r.concurrent
+			return
+		}
 		go func(off int64) {
 			var size = r.blockSize
 			if off+r.blockSize > r.fsize {
@@ -90,9 +107,10 @@ func (r *parallelDownloader) download() {
 						downloadBufPool.Put(p)
 					} else {
 						r.Lock()
-						if r.buffers != nil {
+						if r.buffers != nil && r.err == nil {
 							r.buffers[off] = p
 							saved = true
+							r.notify.Signal()
 						} else {
 							downloadBufPool.Put(p)
 						}
@@ -103,7 +121,6 @@ func (r *parallelDownloader) download() {
 			if !saved {
 				<-r.concurrent
 			}
-			r.notify.Signal()
 		}(off)
 	}
 }
@@ -112,26 +129,31 @@ func (r *parallelDownloader) Read(b []byte) (int, error) {
 	if len(b) == 0 {
 		return 0, nil
 	}
+	r.Lock()
 	if r.off >= r.fsize {
+		r.Unlock()
 		return 0, io.EOF
 	}
 	off := r.off / r.blockSize * r.blockSize
-	r.Lock()
 	for r.err == nil && r.buffers[off] == nil {
 		r.notify.Wait()
 	}
 	p := r.buffers[off]
-	r.Unlock()
 	if p == nil {
-		return 0, r.err
+		err := r.err
+		r.Unlock()
+		return 0, err
 	}
 	n := copy(b, (*p)[r.off-off:])
 	r.off += int64(n)
+	var released bool
 	if r.off == off+int64(len(*p)) {
 		downloadBufPool.Put(p)
-		r.Lock()
 		delete(r.buffers, off)
-		r.Unlock()
+		released = true
+	}
+	r.Unlock()
+	if released {
 		<-r.concurrent
 	}
 	if copiedBytes != nil {
@@ -142,13 +164,15 @@ func (r *parallelDownloader) Read(b []byte) (int, error) {
 
 func (r *parallelDownloader) Close() {
 	r.Lock()
-	defer r.Unlock()
+	released := len(r.buffers)
 	for _, p := range r.buffers {
 		downloadBufPool.Put(p)
 	}
 	r.buffers = nil
-	if r.err == nil {
-		r.err = errors.New("closed")
+	r.setErrLocked(errors.New("closed"))
+	r.Unlock()
+	for i := 0; i < released; i++ {
+		<-r.concurrent
 	}
 }
 
@@ -163,6 +187,7 @@ func newParallelDownloader(store object.ObjectStorage, key string, size int64, b
 		blockSize:  bSize,
 		concurrent: concurrent,
 		buffers:    make(map[int64]*[]byte),
+		done:       make(chan struct{}),
 	}
 	down.notify = sync.NewCond(down)
 	go down.download()
