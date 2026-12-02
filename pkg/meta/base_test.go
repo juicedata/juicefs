@@ -805,13 +805,12 @@ func testACL(t *testing.T, m Meta) {
 		require.Zero(t, m.Mknod(ctx, dir, "inherit", TypeFile, 0640, 0, 0, "", &inheritFile, &Attr{}))
 		defer m.Unlink(ctx, dir, "inherit")
 
-		// Non-owners (including squashed root and ACL rwx grantees) cannot chmod ACL or plain nodes,
-		// including same-mode no-op chmod and clearing SGID on directories.
-		for _, ino := range []Ino{aclFile, inheritFile, plainFile, dir} {
+		// Non-owners (including squashed root and ACL rwx grantees) cannot alter permissions on ACL or plain nodes.
+		for _, ino := range []Ino{aclFile, inheritFile, plainFile} {
 			var before Attr
 			require.Zero(t, m.GetAttr(ctx, ino, &before))
 			for _, caller := range []Context{squashed, grantee} {
-				for _, targetMode := range []uint16{0777, 04777, before.Mode, before.Mode & 01777} {
+				for _, targetMode := range []uint16{0777, 04777, before.Mode ^ 0007, before.Mode | 04000, before.Mode | 02000} {
 					assert.Equal(t, syscall.EPERM, m.CheckSetAttr(caller, ino, SetAttrMode, Attr{Mode: targetMode}))
 					assert.Equal(t, syscall.EPERM, m.SetAttr(caller, ino, SetAttrMode, 0, &Attr{Mode: targetMode}))
 				}
@@ -821,12 +820,28 @@ func testACL(t *testing.T, m Meta) {
 			assert.Equal(t, before.Mode, after.Mode)
 			assert.Equal(t, before.AccessACL, after.AccessACL)
 		}
-		assert.Equal(t, syscall.EPERM, m.SetAttr(squashed, sgidFile, SetAttrMode, 0, &Attr{Mode: 02600}))
+
+		// Directories reject all non-owner SetAttrMode calls, including same-mode and SGID clearing.
+		var dirBefore Attr
+		require.Zero(t, m.GetAttr(ctx, dir, &dirBefore))
+		for _, caller := range []Context{squashed, grantee} {
+			for _, targetMode := range []uint16{0777, 04777, dirBefore.Mode, dirBefore.Mode & 01777} {
+				assert.Equal(t, syscall.EPERM, m.CheckSetAttr(caller, dir, SetAttrMode, Attr{Mode: targetMode}))
+				assert.Equal(t, syscall.EPERM, m.SetAttr(caller, dir, SetAttrMode, 0, &Attr{Mode: targetMode}))
+			}
+		}
+		var dirAfter Attr
+		require.Zero(t, m.GetAttr(ctx, dir, &dirAfter))
+		assert.Equal(t, dirBefore.Mode, dirAfter.Mode)
+
+		// Idempotent same-mode request on an SGID regular file does not strip SGID.
+		require.Zero(t, m.SetAttr(squashed, sgidFile, SetAttrMode, 0, &Attr{Mode: 02600}))
 		var sgidFileAttr Attr
 		require.Zero(t, m.GetAttr(ctx, sgidFile, &sgidFileAttr))
 		assert.Equal(t, uint16(02600), sgidFileAttr.Mode)
 
-		// Kernel write path clearing SUID/SGID on a regular file with ACL still succeeds and preserves ACL entries.
+		// Kernel write path clearing SUID/SGID on a regular file (with or without ACL) succeeds,
+		// preserves ACL entries, and remains idempotent across repeated clears from multiple clients.
 		require.Zero(t, m.Mknod(ctx, RootInode, "acl_chmod_suid", TypeFile, 0755, 0, 0, "", &suidFile, &Attr{}))
 		defer m.Unlink(ctx, RootInode, "acl_chmod_suid")
 		suidRule := &aclAPI.Rule{
@@ -845,6 +860,25 @@ func testACL(t *testing.T, m Meta) {
 		var gotRule aclAPI.Rule
 		require.Zero(t, m.GetFacl(ctx, suidFile, aclAPI.TypeAccess, &gotRule))
 		assert.True(t, suidRule.IsEqual(&gotRule))
+
+		// Second client with stale cached 06775 sends another clear to 0775: must succeed as a no-op.
+		require.Zero(t, m.CheckSetAttr(squashed, suidFile, SetAttrMode, Attr{Mode: 0775}))
+		require.Zero(t, m.SetAttr(squashed, suidFile, SetAttrMode, 0, &Attr{Mode: 0775}))
+		var suidAttr2 Attr
+		require.Zero(t, m.GetAttr(ctx, suidFile, &suidAttr2))
+		assert.Equal(t, uint16(0775), suidAttr2.Mode)
+		assert.Equal(t, suidAttr.Ctime, suidAttr2.Ctime)
+		assert.Equal(t, suidAttr.Ctimensec, suidAttr2.Ctimensec)
+		require.Zero(t, m.GetFacl(ctx, suidFile, aclAPI.TypeAccess, &gotRule))
+		assert.True(t, suidRule.IsEqual(&gotRule))
+
+		// Plain regular file repeated SUID/SGID clear is also idempotent.
+		require.Zero(t, m.SetAttr(ctx, plainFile, SetAttrMode, 0, &Attr{Mode: 06777}))
+		require.Zero(t, m.SetAttr(grantee, plainFile, SetAttrMode, 0, &Attr{Mode: 0777}))
+		require.Zero(t, m.SetAttr(squashed, plainFile, SetAttrMode, 0, &Attr{Mode: 0777}))
+		var plainAttr Attr
+		require.Zero(t, m.GetAttr(ctx, plainFile, &plainAttr))
+		assert.Equal(t, uint16(0777), plainAttr.Mode)
 
 		// Owner chmod updates ACL mask and strips SGID when not in file's group.
 		require.Zero(t, m.SetAttr(ctx, aclFile, SetAttrUID, 0, &Attr{Uid: 1001}))

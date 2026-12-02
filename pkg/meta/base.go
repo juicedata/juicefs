@@ -3748,22 +3748,25 @@ func (m *baseMeta) mergeAttr(ctx Context, inode Ino, set uint16, cur, attr *Attr
 		}
 	}
 	if set&SetAttrMode != 0 {
-		// Allow non-owner only when kernel write clears SUID/SGID on a regular file.
+		// Allow non-owner only when kernel write clears SUID/SGID on a regular file (including idempotent retries).
 		if ctx.Uid() != 0 && ctx.Uid() != cur.Uid &&
-			(cur.Typ != TypeFile || cur.Mode&01777 != attr.Mode&01777 || attr.Mode&^cur.Mode != 0 ||
-				m.checkPermission(ctx) && cur.Mode == attr.Mode) {
+			(cur.Typ != TypeFile || cur.Mode&01777 != attr.Mode&01777 || attr.Mode&^cur.Mode != 0) {
 			return nil, syscall.EPERM
 		}
-		if m.checkPermission(ctx) && ctx.Uid() != 0 && (attr.Mode&02000) != 0 {
+		if m.checkPermission(ctx) && ctx.Uid() == cur.Uid && ctx.Uid() != 0 && (attr.Mode&02000) != 0 {
 			if !containsGid(ctx, cur.Gid) {
 				attr.Mode &= 05777
 			}
 		}
 
 		if rule != nil {
+			oldRule := *rule
 			rule.SetMode(attr.Mode)
-			dirtyAttr.Mode = attr.Mode&07000 | rule.GetMode()
-			changed = true
+			newMode := attr.Mode&07000 | rule.GetMode()
+			if newMode != cur.Mode || !rule.IsEqual(&oldRule) {
+				dirtyAttr.Mode = newMode
+				changed = true
+			}
 		} else if attr.Mode != cur.Mode {
 			dirtyAttr.Mode = attr.Mode
 			changed = true
