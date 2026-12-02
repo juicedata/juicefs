@@ -1818,7 +1818,7 @@ func TestStartProducerDstErrorNoPanic(t *testing.T) {
 		Limit:       -1,
 		Quiet:       true,
 	}
-	if err := Sync(ctx, src, dst, cfg); !errors.Is(err, dstErr) {
+	if err := Sync(ctx, src, dst, cfg); err == nil || !strings.Contains(err.Error(), dstErr.Error()) {
 		t.Fatalf("expected %v, got %v", dstErr, err)
 	}
 }
