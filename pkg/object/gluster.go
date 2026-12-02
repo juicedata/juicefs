@@ -255,10 +255,6 @@ func (g *gluster) List(ctx context.Context, prefix, marker, token, delimiter str
 	}
 	entries, err := g.readDirSorted(dir, followLink)
 	if err != nil {
-		if os.IsPermission(err) {
-			logger.Warnf("skip %s: %s", dir, err)
-			return nil, false, "", nil
-		}
 		if os.IsNotExist(err) {
 			return nil, false, "", nil
 		}
