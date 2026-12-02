@@ -21,6 +21,7 @@ import io.juicefs.utils.AclTransformation;
 import junit.framework.TestCase;
 import org.apache.commons.io.IOUtils;
 import org.apache.flink.runtime.fs.hdfs.HadoopRecoverableWriter;
+import org.apache.hadoop.HadoopIllegalArgumentException;
 import org.apache.hadoop.conf.Configuration;
 import org.apache.hadoop.fs.*;
 import org.apache.hadoop.fs.permission.*;
@@ -615,7 +616,7 @@ public class JuiceFileSystemTest extends TestCase {
       try {
         fs.concat(trg, sources);
         fail("concat should reject " + Arrays.toString(sources));
-      } catch (PathOperationException expected) {
+      } catch (HadoopIllegalArgumentException expected) {
         assertEquals(5, fs.getFileStatus(trg).getLen());
         assertEquals(5, fs.getFileStatus(src1).getLen());
       }

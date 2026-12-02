@@ -1807,7 +1807,7 @@ func jfs_concat(pid int64, h int64, _dst *C.char, buf uintptr, bufsize int32) in
 		}
 		inode := fi.Inode()
 		if _, seen := inodes[inode]; seen {
-			return ENOTSUP
+			return EINVAL
 		}
 		inodes[inode] = struct{}{}
 	}
