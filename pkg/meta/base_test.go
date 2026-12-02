@@ -861,14 +861,12 @@ func testACL(t *testing.T, m Meta) {
 		require.Zero(t, m.GetFacl(ctx, suidFile, aclAPI.TypeAccess, &gotRule))
 		assert.True(t, suidRule.IsEqual(&gotRule))
 
-		// Second client with stale cached 06775 sends another clear to 0775: must succeed as a no-op.
+		// Second client with stale cached 06775 sends another clear to 0775: must succeed.
 		require.Zero(t, m.CheckSetAttr(squashed, suidFile, SetAttrMode, Attr{Mode: 0775}))
 		require.Zero(t, m.SetAttr(squashed, suidFile, SetAttrMode, 0, &Attr{Mode: 0775}))
 		var suidAttr2 Attr
 		require.Zero(t, m.GetAttr(ctx, suidFile, &suidAttr2))
 		assert.Equal(t, uint16(0775), suidAttr2.Mode)
-		assert.Equal(t, suidAttr.Ctime, suidAttr2.Ctime)
-		assert.Equal(t, suidAttr.Ctimensec, suidAttr2.Ctimensec)
 		require.Zero(t, m.GetFacl(ctx, suidFile, aclAPI.TypeAccess, &gotRule))
 		assert.True(t, suidRule.IsEqual(&gotRule))
 
@@ -880,7 +878,8 @@ func testACL(t *testing.T, m Meta) {
 		require.Zero(t, m.GetAttr(ctx, plainFile, &plainAttr))
 		assert.Equal(t, uint16(0777), plainAttr.Mode)
 
-		// Owner chmod updates ACL mask and strips SGID when not in file's group.
+		// Owner chmod updates ACL mask and strips SGID when not in file's group,
+		// and same-mode chmod by owner/root still updates ctime on ACL nodes.
 		require.Zero(t, m.SetAttr(ctx, aclFile, SetAttrUID, 0, &Attr{Uid: 1001}))
 		require.Zero(t, m.SetAttr(grantee, aclFile, SetAttrMode, 0, &Attr{Mode: 02750}))
 		var ownedAttr Attr
@@ -890,6 +889,13 @@ func testACL(t *testing.T, m Meta) {
 		assert.Equal(t, uint16(7), gotRule.Owner)
 		assert.Equal(t, uint16(5), gotRule.Mask)
 		assert.Equal(t, uint16(0), gotRule.Other)
+
+		time.Sleep(time.Millisecond)
+		require.Zero(t, m.SetAttr(grantee, aclFile, SetAttrMode, 0, &Attr{Mode: 0750}))
+		var ownedAttr2 Attr
+		require.Zero(t, m.GetAttr(ctx, aclFile, &ownedAttr2))
+		assert.True(t, ownedAttr2.Ctime > ownedAttr.Ctime ||
+			(ownedAttr2.Ctime == ownedAttr.Ctime && ownedAttr2.Ctimensec > ownedAttr.Ctimensec))
 	})
 
 	// test cache all

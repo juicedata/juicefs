@@ -3760,13 +3760,9 @@ func (m *baseMeta) mergeAttr(ctx Context, inode Ino, set uint16, cur, attr *Attr
 		}
 
 		if rule != nil {
-			oldRule := *rule
 			rule.SetMode(attr.Mode)
-			newMode := attr.Mode&07000 | rule.GetMode()
-			if newMode != cur.Mode || !rule.IsEqual(&oldRule) {
-				dirtyAttr.Mode = newMode
-				changed = true
-			}
+			dirtyAttr.Mode = attr.Mode&07000 | rule.GetMode()
+			changed = true
 		} else if attr.Mode != cur.Mode {
 			dirtyAttr.Mode = attr.Mode
 			changed = true
