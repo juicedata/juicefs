@@ -602,16 +602,18 @@ class _File(object):
                 return got
 
     def write(self, data):
-        """Write the string data to the file."""
+        """Write a bytes-like object to the file."""
         self._check_closed()
+        if isinstance(data, six.binary_type):
+            return self._write(data)
+        with memoryview(data) as view:
+            if view.c_contiguous and view.nbytes > 4 << 20:
+                with view.cast('B') as byte_view:
+                    return self._write(byte_view)
+            return self._write(view.tobytes())
+
+    def _write(self, data):
         chunk_size = 4 << 20
-        if isinstance(data, memoryview):
-            if data.c_contiguous and data.nbytes > chunk_size:
-                data = data.cast('B')
-            else:
-                data = data.tobytes()
-        elif not isinstance(data, six.binary_type):
-            raise TypeError(f"a bytes-like object is required, not '{type(data).__name__}'")
         if not self.writable():
             raise io.UnsupportedOperation('not writable')
 
