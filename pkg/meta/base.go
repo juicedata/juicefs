@@ -3750,8 +3750,8 @@ func (m *baseMeta) mergeAttr(ctx Context, inode Ino, set uint16, cur, attr *Attr
 	if set&SetAttrMode != 0 {
 		// Allow non-owner only when kernel write clears SUID/SGID on a regular file.
 		if ctx.Uid() != 0 && ctx.Uid() != cur.Uid &&
-			(cur.Mode&01777 != attr.Mode&01777 || attr.Mode&02000 > cur.Mode&02000 || attr.Mode&04000 > cur.Mode&04000 ||
-				m.checkPermission(ctx) && (cur.Typ != TypeFile || cur.Mode == attr.Mode)) {
+			(cur.Typ != TypeFile || cur.Mode&01777 != attr.Mode&01777 || attr.Mode&^cur.Mode != 0 ||
+				m.checkPermission(ctx) && cur.Mode == attr.Mode) {
 			return nil, syscall.EPERM
 		}
 		if m.checkPermission(ctx) && ctx.Uid() != 0 && (attr.Mode&02000) != 0 {

@@ -1894,8 +1894,8 @@ func (m *fsMachine) chmod(inode Ino, mode uint16) syscall.Errno {
 		return syscall.ENOENT
 	}
 	if m.ctx.Uid() != 0 && m.ctx.Uid() != n.uid &&
-		(n.mode&01777 != mode&01777 || mode&02000 > n.mode&02000 || mode&04000 > n.mode&04000 ||
-			m.ctx.CheckPermission() && (n._type != TypeFile || n.mode == mode)) {
+		(n._type != TypeFile || n.mode&01777 != mode&01777 || mode&^n.mode != 0 ||
+			m.ctx.CheckPermission() && n.mode == mode) {
 		return syscall.EPERM
 	}
 	if m.ctx.CheckPermission() && m.ctx.Uid() != 0 && (mode&02000) != 0 {
