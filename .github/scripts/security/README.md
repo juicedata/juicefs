@@ -9,7 +9,7 @@ using the `security-extended` query suite.
 | Job | What it does | Fails on |
 |-----|--------------|----------|
 | govulncheck | Known CVEs reachable from our code | Findings missing from `govulncheck-baseline.txt` |
-| gosec | High-signal rules only (see `GOSEC_RULES`) | Findings missing from `gosec-baseline.txt` |
+| gosec | High-signal rules only (see `GOSEC_RULES`) | Findings exceeding per-`(rule, file)` counts in `gosec-baseline.txt` |
 | regression | `TestSecurity*` tests and checked-in fuzz corpora | Any failure |
 | fuzz | Every `Fuzz*` target, corpus cached across runs | Any invariant violation or panic |
 

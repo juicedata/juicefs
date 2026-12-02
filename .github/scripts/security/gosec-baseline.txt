@@ -1,27 +1,23 @@
-# Known gosec findings; regenerate with check_baseline.py --update.
-# Remove entries once fixed; new findings fail the security workflow.
-G108 cmd/format.go _ "net/http/pprof"
-G108 cmd/gateway.go _ "net/http/pprof"
-G108 cmd/main.go _ "net/http/pprof"
-G108 cmd/mdtest.go _ "net/http/pprof"
-G108 cmd/mount.go _ "net/http/pprof"
-G108 cmd/sync.go _ "net/http/pprof"
-G112 pkg/sync/cluster.go srv := &http.Server{Handler: mux}
-G112 sdk/go/examples/http/main.go srv := &http.Server{Addr: addr, Handler: http.FileServerFS(fsys)}
-G114 cmd/main.go _ = http.ListenAndServe(debugAgent, nil)
-G114 cmd/mount.go if err := http.Serve(ln, mux); err != nil {
-G114 pkg/fs/http.go err = http.ListenAndServe(config.Addr, handler)
-G114 pkg/fs/http.go err = http.ListenAndServeTLS(config.Addr, config.CertFile, config.KeyFile, handler)
-G402 pkg/meta/redis.go opt.TLSConfig.InsecureSkipVerify = skipVerify != ""
-G402 pkg/object/object_storage.go GetHttpClient().Transport.(*http.Transport).TLSClientConfig.InsecureSkipVerify = tlsSkipVerify
-G702 cmd/mount_unix.go cmd := exec.Command(path, os.Args[1:]...)
-G703 pkg/meta/interface.go content, err := os.ReadFile(filePath)
-G703 pkg/object/sftp.go key, err := os.ReadFile(filepath.Join(home, "id_"+a))
-G703 pkg/object/sftp.go key, err := os.ReadFile(privateKeyPath)
-G703 pkg/object/sftp.go key, err = os.ReadFile(filepath.Join(home, "id_"+a+"-cert"))
-G703 pkg/sync/cluster.go if _, err := os.Stat(p); err == nil {
-G703 pkg/vfs/handle.go f, err := os.Open(path)
-G703 pkg/vfs/vfs.go _ = os.Rename(statePath, statePath+".bak")
-G704 pkg/object/qiniu.go req, err := http.NewRequestWithContext(ctx, "GET", url, nil)
-G704 pkg/object/qiniu.go resp, err := httpClient.Do(req)
-G704 pkg/object/sftp.go conn, err := net.Dial("unix", socket)
+# Known gosec findings (rule, file, count); regenerate with check_baseline.py --update.
+# Update or remove entries once fixed; new or increased findings fail the security workflow.
+G108 cmd/format.go 1
+G108 cmd/gateway.go 1
+G108 cmd/main.go 1
+G108 cmd/mdtest.go 1
+G108 cmd/mount.go 1
+G108 cmd/sync.go 1
+G112 pkg/sync/cluster.go 1
+G112 sdk/go/examples/http/main.go 1
+G114 cmd/main.go 1
+G114 cmd/mount.go 1
+G114 pkg/fs/http.go 2
+G402 pkg/meta/redis.go 1
+G402 pkg/object/object_storage.go 1
+G702 cmd/mount_unix.go 1
+G703 pkg/meta/interface.go 1
+G703 pkg/object/sftp.go 3
+G703 pkg/sync/cluster.go 1
+G703 pkg/vfs/handle.go 1
+G703 pkg/vfs/vfs.go 1
+G704 pkg/object/qiniu.go 2
+G704 pkg/object/sftp.go 1

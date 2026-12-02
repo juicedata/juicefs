@@ -45,7 +45,7 @@ def govulncheck_findings(path):
 
 
 def gosec_findings(path, root):
-    """Fingerprint = rule + file + source line text, so line shifts do not matter."""
+    """Group findings by (rule_id, file) so refactoring a baselined line does not break CI."""
     with open(path) as f:
         data = json.load(f)
     found = {}
@@ -53,16 +53,16 @@ def gosec_findings(path, root):
         fpath = os.path.realpath(issue["file"])
         if not fpath.startswith(root + os.sep):
             continue  # cgo-generated files in the build cache
-        rel = os.path.relpath(fpath, root)
-        line = str(issue["line"]).split("-")[0]
-        text = ""
-        for code_line in issue.get("code", "").splitlines():
-            num, _, rest = code_line.partition(":")
-            if num.strip() == line:
-                text = " ".join(rest.split())
-                break
-        key = "%s %s %s" % (issue["rule_id"], rel, text)
-        found.setdefault(key, "%s:%s %s" % (rel, issue["line"], issue["details"]))
+        rel = os.path.relpath(fpath, root).replace(os.sep, "/")
+        key = "%s %s" % (issue["rule_id"], rel)
+        line_str = str(issue.get("line", ""))
+        try:
+            line_num = int(line_str.split("-")[0])
+        except ValueError:
+            line_num = 0
+        found.setdefault(key, []).append((line_num, line_str, issue.get("details", "")))
+    for k in found:
+        found[k].sort(key=lambda item: (item[0], item[1], item[2]))
     return found
 
 
@@ -72,6 +72,27 @@ def load_baseline(path):
     with open(path) as f:
         # "  # ..." is a trailing note; keys never contain two spaces (whitespace is collapsed).
         return {l.rstrip("\n").split("  #")[0] for l in f if l.strip() and not l.startswith("#")}
+
+
+def load_gosec_baseline(path):
+    counts = {}
+    if not os.path.exists(path):
+        return counts
+    with open(path) as f:
+        for raw in f:
+            line = raw.rstrip("\n").split("  #")[0].strip()
+            if not line or line.startswith("#"):
+                continue
+            parts = line.split()
+            if len(parts) < 2:
+                continue
+            key = "%s %s" % (parts[0], parts[1])
+            if len(parts) == 3 and parts[2].isdigit():
+                counts[key] = counts.get(key, 0) + int(parts[2])
+            else:
+                # Backwards compatibility with legacy "<rule> <file> <source line>" entries.
+                counts[key] = counts.get(key, 0) + 1
+    return counts
 
 
 def summary(lines):
@@ -92,30 +113,68 @@ def main():
 
     if args.tool == "govulncheck":
         found = govulncheck_findings(args.report)
-    else:
-        found = gosec_findings(args.report, os.path.realpath(args.root))
+        if args.update:
+            with open(args.baseline, "w") as f:
+                f.write("# Known govulncheck findings; regenerate with check_baseline.py --update.\n")
+                f.write("# Remove entries once fixed; new findings fail the security workflow.\n")
+                for k in sorted(found):
+                    f.write("%s  # %s\n" % (k, found[k]))
+            print("wrote %d entries to %s" % (len(found), args.baseline))
+            return 0
 
+        baseline = load_baseline(args.baseline)
+        new = sorted(set(found) - baseline)
+        fixed = sorted(baseline - set(found))
+        lines = ["### govulncheck: %d findings, %d new, %d no longer reported" % (
+            len(found), len(new), len(fixed))]
+        for k in new:
+            lines.append("- NEW `%s` %s" % (k, found[k]))
+        for k in fixed:
+            lines.append("- fixed (remove from baseline) `%s`" % k)
+        print("\n".join(lines))
+        summary(lines)
+        return 1 if new else 0
+
+    found = gosec_findings(args.report, os.path.realpath(args.root))
     if args.update:
         with open(args.baseline, "w") as f:
-            f.write("# Known %s findings; regenerate with check_baseline.py --update.\n" % args.tool)
-            f.write("# Remove entries once fixed; new findings fail the security workflow.\n")
+            f.write("# Known gosec findings (rule, file, count); regenerate with check_baseline.py --update.\n")
+            f.write("# Update or remove entries once fixed; new or increased findings fail the security workflow.\n")
             for k in sorted(found):
-                f.write("%s  # %s\n" % (k, found[k]) if args.tool == "govulncheck" else k + "\n")
-        print("wrote %d entries to %s" % (len(found), args.baseline))
+                f.write("%s %d\n" % (k, len(found[k])))
+        print("wrote %d entries (%d findings) to %s" % (
+            len(found), sum(len(v) for v in found.values()), args.baseline))
         return 0
 
-    baseline = load_baseline(args.baseline)
-    new = sorted(set(found) - baseline)
-    fixed = sorted(baseline - set(found))
-    lines = ["### %s: %d findings, %d new, %d no longer reported" % (
-        args.tool, len(found), len(new), len(fixed))]
-    for k in new:
-        lines.append("- NEW `%s` %s" % (k, found[k]))
-    for k in fixed:
-        lines.append("- fixed (remove from baseline) `%s`" % k)
+    baseline = load_gosec_baseline(args.baseline)
+    total_found = sum(len(v) for v in found.values())
+    new_items = []
+    fixed_items = []
+    new_count = 0
+    fixed_count = 0
+    for k in sorted(set(found) | set(baseline)):
+        cur_list = found.get(k, [])
+        cur = len(cur_list)
+        base = baseline.get(k, 0)
+        if cur > base:
+            new_count += cur - base
+            locs = ", ".join("%s:%s" % (k.split(" ", 1)[1], item[1]) for item in cur_list)
+            details = "; ".join(dict.fromkeys(item[2] for item in cur_list if item[2]))
+            new_items.append("- NEW `%s` (baseline %d, found %d) %s %s" % (k, base, cur, locs, details))
+        elif cur < base:
+            fixed_count += base - cur
+            if cur == 0:
+                fixed_items.append("- fixed (remove from baseline) `%s`" % k)
+            else:
+                fixed_items.append("- fixed (reduce baseline %d -> %d) `%s`" % (base, cur, k))
+
+    lines = ["### gosec: %d findings, %d new, %d no longer reported" % (
+        total_found, new_count, fixed_count)]
+    lines.extend(new_items)
+    lines.extend(fixed_items)
     print("\n".join(lines))
     summary(lines)
-    return 1 if new else 0
+    return 1 if new_items else 0
 
 
 if __name__ == "__main__":
