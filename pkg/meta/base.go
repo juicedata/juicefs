@@ -3717,6 +3717,26 @@ func (m *baseMeta) cloneEntry(ctx Context, srcIno Ino, parent Ino, name string, 
 }
 
 func (m *baseMeta) mergeAttr(ctx Context, inode Ino, set uint16, cur, attr *Attr, now time.Time, rule *aclAPI.Rule) (*Attr, syscall.Errno) {
+	if m.replay.Load() == nil && cur.Flags&(FlagImmutable|FlagAppend) != 0 {
+		const immutableAttrMask = SetAttrMode | SetAttrUID | SetAttrGID |
+			SetAttrAtime | SetAttrMtime | SetAttrAtimeNow | SetAttrMtimeNow
+		if cur.Flags&FlagImmutable != 0 {
+			if set&immutableAttrMask != 0 {
+				return nil, syscall.EPERM
+			}
+		} else {
+			if set&(SetAttrMode|SetAttrUID|SetAttrGID) != 0 {
+				return nil, syscall.EPERM
+			}
+			if set&(SetAttrAtime|SetAttrMtime|SetAttrAtimeNow|SetAttrMtimeNow) != 0 {
+				atimeNow := set&SetAttrAtimeNow != 0 || (set&SetAttrAtime != 0 && attr.Atime < 0)
+				mtimeNow := set&SetAttrMtimeNow != 0 || (set&SetAttrMtime != 0 && attr.Mtime < 0)
+				if !(atimeNow && mtimeNow) {
+					return nil, syscall.EPERM
+				}
+			}
+		}
+	}
 	dirtyAttr := *cur
 	if (set&(SetAttrUID|SetAttrGID)) != 0 && (set&SetAttrMode) != 0 {
 		attr.Mode |= (cur.Mode & 06000)

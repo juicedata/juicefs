@@ -225,3 +225,40 @@ func TestReplayCompactChunkBounds(t *testing.T) {
 		t.Fatalf("applyCompactChunk overflow: got %v, want EINVAL", st)
 	}
 }
+
+func TestReplaySetAttrOnImmutableAndAppendOnly(t *testing.T) {
+	r, dst := newTestReplayer(t)
+	ctx := Background()
+	replayEntry(t, r, "CREATE(1,f,0,0,1,420,18,,Keep,true,0,420):5000")
+
+	for _, tc := range []struct {
+		name  string
+		flags uint8
+		uid   uint32
+		gid   uint32
+		mode  uint16
+		atime int64
+		mtime int64
+	}{
+		{"immutable", FlagImmutable, 1001, 1002, 0600, 1111, 2222},
+		{"append", FlagAppend, 1003, 1004, 0640, 3333, 4444},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			flagAttr := Attr{Flags: tc.flags}
+			replayEntry(t, r, fmt.Sprintf("SETATTR(5000,%d,0,%s)", SetAttrFlag, flagAttr.logFields()))
+
+			change := Attr{Uid: tc.uid, Gid: tc.gid, Mode: tc.mode, Atime: tc.atime, Mtime: tc.mtime}
+			set := uint16(SetAttrMode | SetAttrUID | SetAttrGID | SetAttrAtime | SetAttrMtime)
+			replayEntry(t, r, fmt.Sprintf("SETATTR(5000,%d,0,%s)", set, change.logFields()))
+
+			var got Attr
+			if st := dst.GetAttr(ctx, 5000, &got); st != 0 {
+				t.Fatalf("getattr: %s", st)
+			}
+			if got.Flags != tc.flags || got.Uid != tc.uid || got.Gid != tc.gid || got.Mode != tc.mode || got.Atime != tc.atime || got.Mtime != tc.mtime {
+				t.Fatalf("replayed attrs = %+v, want flags=%d uid=%d gid=%d mode=%o atime=%d mtime=%d",
+					got, tc.flags, tc.uid, tc.gid, tc.mode, tc.atime, tc.mtime)
+			}
+		})
+	}
+}
