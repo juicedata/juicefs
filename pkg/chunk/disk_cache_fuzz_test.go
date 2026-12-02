@@ -49,7 +49,7 @@ func FuzzCacheKeyCanonicalPathConfined(f *testing.F) {
 	})
 }
 
-func countChunkSelfFDs(tb testing.TB) int {
+func countOpenFDsForPath(tb testing.TB, target string) int {
 	tb.Helper()
 	if runtime.GOOS != "linux" {
 		return 0
@@ -58,7 +58,18 @@ func countChunkSelfFDs(tb testing.TB) int {
 	if err != nil {
 		tb.Fatalf("read /proc/self/fd: %v", err)
 	}
-	return len(entries)
+	deleted := target + " (deleted)"
+	count := 0
+	for _, e := range entries {
+		link, err := os.Readlink(filepath.Join("/proc/self/fd", e.Name()))
+		if err != nil {
+			continue
+		}
+		if link == target || link == deleted {
+			count++
+		}
+	}
+	return count
 }
 
 // FuzzOpenAndReadCacheFile fuzzes disk cache file header/footer parsing and
@@ -71,6 +82,9 @@ func FuzzOpenAndReadCacheFile(f *testing.F) {
 
 	levels := []string{CsNone, CsFull, CsShrink, CsExtend}
 	dir := f.TempDir()
+	if resolved, err := filepath.EvalSymlinks(dir); err == nil {
+		dir = resolved
+	}
 
 	f.Fuzz(func(t *testing.T, content []byte, dataLen uint16, levelIdx uint8, readOff, readLen uint16) {
 		if len(content) > 256<<10 {
@@ -83,7 +97,6 @@ func FuzzOpenAndReadCacheFile(f *testing.F) {
 			t.Fatalf("write cache file: %v", err)
 		}
 
-		beforeFDs := countChunkSelfFDs(t)
 		securitytest.Run(t, diskCacheKnownIssues, func() {
 			cf, err := openCacheFile(name, length, level)
 			if err != nil {
@@ -102,10 +115,8 @@ func FuzzOpenAndReadCacheFile(f *testing.F) {
 			buf := make([]byte, bufSize)
 			_, _ = cf.ReadAt(buf, int64(readOff))
 		})
-		if runtime.GOOS == "linux" {
-			if afterFDs := countChunkSelfFDs(t); afterFDs != beforeFDs {
-				t.Fatalf("openCacheFile leaked FDs: before=%d after=%d", beforeFDs, afterFDs)
-			}
+		if leaked := countOpenFDsForPath(t, name); leaked > 0 {
+			t.Fatalf("openCacheFile leaked %d FD(s) for %s", leaked, name)
 		}
 	})
 }

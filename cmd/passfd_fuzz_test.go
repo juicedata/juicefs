@@ -3,8 +3,10 @@
 package cmd
 
 import (
+	"fmt"
 	"net"
 	"os"
+	"path/filepath"
 	"runtime"
 	"syscall"
 	"testing"
@@ -37,23 +39,46 @@ func saveAndResetPassFDGlobals(tb testing.TB) {
 	})
 }
 
-func countLinuxSelfFDs(tb testing.TB) int {
+func recordLinuxFDTarget(tracked map[string]struct{}, fd int) {
+	if runtime.GOOS != "linux" || fd < 0 {
+		return
+	}
+	if link, err := os.Readlink(fmt.Sprintf("/proc/self/fd/%d", fd)); err == nil && link != "" {
+		tracked[link] = struct{}{}
+	}
+}
+
+func leakedLinuxFDTargets(tb testing.TB, tracked map[string]struct{}) []string {
 	tb.Helper()
-	if runtime.GOOS != "linux" {
-		return 0
+	if runtime.GOOS != "linux" || len(tracked) == 0 {
+		return nil
 	}
 	entries, err := os.ReadDir("/proc/self/fd")
 	if err != nil {
 		tb.Fatalf("read /proc/self/fd: %v", err)
 	}
-	return len(entries)
+	var leaked []string
+	for _, e := range entries {
+		link, err := os.Readlink(filepath.Join("/proc/self/fd", e.Name()))
+		if err != nil {
+			continue
+		}
+		if _, ok := tracked[link]; ok {
+			leaked = append(leaked, e.Name()+"->"+link)
+		}
+	}
+	return leaked
 }
 
-func makeUnixConnPair(tb testing.TB) (*net.UnixConn, int) {
+func makeUnixConnPair(tb testing.TB, tracked map[string]struct{}) (*net.UnixConn, int) {
 	tb.Helper()
 	sp, err := syscall.Socketpair(syscall.AF_UNIX, syscall.SOCK_STREAM, 0)
 	if err != nil {
 		tb.Fatalf("socketpair: %v", err)
+	}
+	if tracked != nil {
+		recordLinuxFDTarget(tracked, sp[0])
+		recordLinuxFDTarget(tracked, sp[1])
 	}
 	f := os.NewFile(uintptr(sp[0]), "passfd-srv")
 	c, err := net.FileConn(f)
@@ -83,7 +108,7 @@ func FuzzPassFDHandleRequest(f *testing.F) {
 	f.Add(false, []byte("FUSE"), uint8(5), true)
 	f.Add(false, make([]byte, 256), uint8(1), true)
 
-	warmSrv, warmCli := makeUnixConnPair(f)
+	warmSrv, warmCli := makeUnixConnPair(f, nil)
 	_ = warmSrv.Close()
 	_ = syscall.Close(warmCli)
 
@@ -94,7 +119,7 @@ func FuzzPassFDHandleRequest(f *testing.F) {
 		nFDs := int(numFDs % 7)
 
 		saveAndResetPassFDGlobals(t)
-		beforeFDs := countLinuxSelfFDs(t)
+		trackedFDs := make(map[string]struct{})
 
 		securitytest.Run(t, passfdKnownIssues, func() {
 			if hasInitialFD {
@@ -109,13 +134,14 @@ func FuzzPassFDHandleRequest(f *testing.F) {
 					t.Fatalf("dup initial fd: %v", err)
 				}
 				syscall.CloseOnExec(dupFD)
+				recordLinuxFDTarget(trackedFDs, dupFD)
 				fuseMu.Lock()
 				fuseFd = dupFD
 				fuseSetting = []byte("FUSE_OLD")
 				fuseMu.Unlock()
 			}
 
-			srvConn, cliFD := makeUnixConnPair(t)
+			srvConn, cliFD := makeUnixConnPair(t, trackedFDs)
 			done := make(chan struct{})
 			go func() {
 				handleFDRequest(srvConn)
@@ -151,7 +177,9 @@ func FuzzPassFDHandleRequest(f *testing.F) {
 						}
 						_ = pw.Close()
 						tempPipes = append(tempPipes, pr)
-						fds = append(fds, int(pr.Fd()))
+						fd := int(pr.Fd())
+						recordLinuxFDTarget(trackedFDs, fd)
+						fds = append(fds, fd)
 					}
 					if len(fds) > 0 {
 						rights = syscall.UnixRights(fds...)
@@ -184,13 +212,10 @@ func FuzzPassFDHandleRequest(f *testing.F) {
 				_ = syscall.Close(retained)
 			}
 
-			if runtime.GOOS == "linux" {
-				afterFDs := countLinuxSelfFDs(t)
-				if afterFDs != beforeFDs {
-					securitytest.Violatef(
-						"passfd handleFDRequest leaked file descriptors: before=%d after=%d (hasInitialFD=%v nFDs=%d sendReply=%v)",
-						beforeFDs, afterFDs, hasInitialFD, nFDs, sendReply)
-				}
+			if leaked := leakedLinuxFDTargets(t, trackedFDs); len(leaked) > 0 {
+				securitytest.Violatef(
+					"passfd handleFDRequest leaked file descriptors %v (hasInitialFD=%v nFDs=%d sendReply=%v)",
+					leaked, hasInitialFD, nFDs, sendReply)
 			}
 		})
 	})
