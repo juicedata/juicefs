@@ -696,6 +696,10 @@ func testACL(t *testing.T, m Meta) {
 	assert.Equal(t, ENOATTR, st)
 
 	t.Run("resolve", func(t *testing.T) {
+		conf := m.getBase().conf
+		caseInsensi := conf.CaseInsensi
+		conf.CaseInsensi = false
+		defer func() { conf.CaseInsensi = caseInsensi }()
 		owner := NewContext(0, 100, []uint32{100})
 		var dir, file Ino
 		require.Zero(t, m.Mkdir(owner, RootInode, "acl_resolve", 0755, 0, 0, &dir, &Attr{}))
