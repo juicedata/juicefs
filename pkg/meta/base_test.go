@@ -695,6 +695,77 @@ func testACL(t *testing.T, m Meta) {
 	st = m.GetFacl(ctx, subDirIno2, aclAPI.TypeAccess, rule3)
 	assert.Equal(t, ENOATTR, st)
 
+	t.Run("resolve", func(t *testing.T) {
+		conf := m.getBase().conf
+		caseInsensi := conf.CaseInsensi
+		conf.CaseInsensi = false
+		defer func() { conf.CaseInsensi = caseInsensi }()
+		owner := NewContext(0, 100, []uint32{100})
+		var dir, file Ino
+		require.Zero(t, m.Mkdir(owner, RootInode, "acl_resolve", 0755, 0, 0, &dir, &Attr{}))
+		defer m.Rmdir(owner, RootInode, "acl_resolve")
+		require.Zero(t, m.SetAttr(ctx, dir, SetAttrGID, 0, &Attr{Gid: 100}))
+		require.Zero(t, m.Create(owner, dir, "f", 0644, 0, 0, &file, &Attr{}))
+		defer m.Unlink(owner, dir, "f")
+
+		type access struct {
+			uid  uint32
+			gids []uint32
+			want syscall.Errno
+		}
+		for _, c := range []struct {
+			mask, other uint16
+			list        []access
+		}{
+			{7, 0, []access{ // granted only by ACL entries
+				{1001, []uint32{3000}, 0},
+				{1003, []uint32{2001}, 0},
+				{1003, []uint32{3000}, syscall.EACCES},
+			}},
+			{7, 1, []access{
+				{100, []uint32{3000}, 0},
+				{1001, []uint32{3000}, 0},
+				{1002, []uint32{3000}, syscall.EACCES}, // named user wins over other
+				{1003, []uint32{2001}, 0},
+				{1003, []uint32{2002}, syscall.EACCES},
+				{1003, []uint32{100}, syscall.EACCES},
+				{1003, []uint32{100, 2001}, 0},
+				{1003, []uint32{3000}, 0},
+			}},
+			{6, 1, []access{
+				{100, []uint32{3000}, 0},
+				{1001, []uint32{3000}, syscall.EACCES},
+				{1003, []uint32{2001}, syscall.EACCES},
+				{1003, []uint32{3000}, 0},
+			}},
+			{0, 1, []access{ // empty mask falls back to mode bits
+				{1002, []uint32{3000}, 0},
+				{1003, []uint32{100}, syscall.EACCES},
+			}},
+		} {
+			rule := &aclAPI.Rule{
+				Owner:       7,
+				Group:       6,
+				Mask:        c.mask,
+				Other:       c.other,
+				NamedUsers:  aclAPI.Entries{{Id: 1001, Perm: 1}, {Id: 1002, Perm: 6}},
+				NamedGroups: aclAPI.Entries{{Id: 2001, Perm: 1}, {Id: 2002, Perm: 6}},
+			}
+			require.Zero(t, m.SetFacl(ctx, dir, aclAPI.TypeAccess, rule))
+			for _, a := range c.list {
+				actx := NewContext(0, a.uid, a.gids)
+				assert.Equal(t, a.want, m.Access(actx, dir, MODE_MASK_X, nil), "access mask %o other %o uid %d gids %v", c.mask, c.other, a.uid, a.gids)
+				var inode Ino
+				if st := m.Resolve(actx, RootInode, "/acl_resolve/f", &inode, &Attr{}, false); st != syscall.ENOTSUP {
+					assert.Equal(t, a.want, st, "resolve mask %o other %o uid %d gids %v", c.mask, c.other, a.uid, a.gids)
+					if st == 0 {
+						assert.Equal(t, file, inode)
+					}
+				}
+			}
+		}
+	})
+
 	// test cache all
 	sz := m.getBase().aclCache.Size()
 	err := m.getBase().en.cacheACLs(ctx)
