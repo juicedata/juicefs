@@ -1799,6 +1799,18 @@ func jfs_concat(pid int64, h int64, _dst *C.char, buf uintptr, bufsize int32) in
 	}
 	defer df.Close(ctx)
 	srcs := strings.Split(string(toBuf(buf, bufsize-1)), "\000")
+	inodes := map[meta.Ino]struct{}{df.Inode(): {}}
+	for _, src := range srcs {
+		fi, err := w.Stat(ctx, src)
+		if err != 0 {
+			return errno(err)
+		}
+		inode := fi.Inode()
+		if _, seen := inodes[inode]; seen {
+			return EINVAL
+		}
+		inodes[inode] = struct{}{}
+	}
 	var tmp string
 	if len(srcs) > 1 {
 		tmp = filepath.Join(filepath.Dir(dst), "."+filepath.Base(dst)+".merging")
@@ -1820,8 +1832,14 @@ func jfs_concat(pid int64, h int64, _dst *C.char, buf uintptr, bufsize int32) in
 		tmp = srcs[0]
 	}
 
-	dfi, _ := df.Stat()
-	_, err = w.CopyFileRange(ctx, tmp, 0, dst, uint64(dfi.Size()), 1<<63)
+	if err = w.FlushFile(ctx, df.Inode()); err != 0 {
+		return errno(err)
+	}
+	var dstAttr meta.Attr
+	if err = w.Meta().GetAttr(ctx, df.Inode(), &dstAttr); err != 0 {
+		return errno(err)
+	}
+	_, err = w.CopyFileRange(ctx, tmp, 0, dst, dstAttr.Length, 1<<63)
 	r := errno(err)
 	if r == 0 {
 		var wg sync.WaitGroup
