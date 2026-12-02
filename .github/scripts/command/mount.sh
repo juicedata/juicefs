@@ -160,8 +160,18 @@ test_capabilities()
 test_all_squash()
 {
     prepare_test
-   ./juicefs format $META_URL myjfs
-   ./juicefs mount -d $META_URL /jfs --all-squash 1101:1101
+    ./juicefs format $META_URL myjfs
+    mkdir -p /jfs2
+    ./juicefs mount -d $META_URL /jfs2
+    echo "secret" > /jfs2/root_file
+    chown 0:0 /jfs2/root_file
+    chmod 0660 /jfs2/root_file
+    mkdir -p /jfs2/root_dir
+    chown 0:0 /jfs2/root_dir
+    chmod 0770 /jfs2/root_dir
+    umount_jfs /jfs2 "$META_URL"
+
+    ./juicefs mount -d $META_URL /jfs --all-squash 1101:1101
     mkdir -p /jfs/test_dir
     touch /jfs/test_dir/test_file
     uid1=$(stat -c %u /jfs/test_dir)
@@ -172,6 +182,32 @@ test_all_squash()
         echo >&2 "<FATAL>: uid/gid does not same as squash: uid1: $uid1, uid2: $uid2, gid1: $gid1, gid2: $gid2"
         exit 1
     fi
+
+    check_squash_group_isolation() {
+        python3 -c '
+import errno, os
+
+os.setgroups([0])
+for fn in (
+    lambda: open("/jfs/root_file", "r"),
+    lambda: open("/jfs/root_file", "w"),
+    lambda: os.listdir("/jfs/root_dir"),
+    lambda: open("/jfs/root_dir/evil", "w"),
+):
+    try:
+        fn()
+    except PermissionError as e:
+        assert e.errno == errno.EACCES, e
+    else:
+        raise AssertionError("expected PermissionError for squashed root with supplementary gid 0")
+'
+    }
+
+    check_squash_group_isolation
+
+    umount_jfs /jfs "$META_URL"
+    ./juicefs mount -d $META_URL /jfs --root-squash 65534:65534
+    check_squash_group_isolation
 }
 
 test_umask()
