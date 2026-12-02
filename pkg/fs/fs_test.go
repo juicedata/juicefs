@@ -312,6 +312,38 @@ func TestFileSystem(t *testing.T) {
 	}
 }
 
+func TestCopyFileRangeFlushesBufferedWrites(t *testing.T) {
+	fs := createTestFS(t)
+	ctx := meta.NewContext(1, 1, []uint32{2})
+	for _, file := range []struct{ path, data string }{
+		{"/src", "SRC"},
+		{"/dst", "abcde"},
+	} {
+		f, err := fs.Create(ctx, file.path, 0644, 0)
+		if err != 0 {
+			t.Fatalf("create %s: %s", file.path, err)
+		}
+		t.Cleanup(func() { _ = f.Close(ctx) })
+		if n, err := f.Write(ctx, []byte(file.data)); n != len(file.data) || err != 0 {
+			t.Fatalf("write %s: %d, %s", file.path, n, err)
+		}
+	}
+
+	if n, err := fs.CopyFileRange(ctx, "/src", 0, "/dst", 1, 3); n != 3 || err != 0 {
+		t.Fatalf("copy: got %d, %s, want 3 bytes and success", n, err)
+	}
+	dst, err := fs.Open(ctx, "/dst", meta.MODE_MASK_R)
+	if err != 0 {
+		t.Fatalf("open /dst: %s", err)
+	}
+	t.Cleanup(func() { _ = dst.Close(ctx) })
+	want := "aSRCe"
+	buf := make([]byte, len(want))
+	if n, err := dst.Read(ctx, buf); n != len(buf) || err != nil || string(buf) != want {
+		t.Fatalf("read /dst: got %q (%d bytes), %v, want %q", buf, n, err, want)
+	}
+}
+
 func TestHandleQuota(t *testing.T) {
 	fs := createTestFS(t)
 	ctx := meta.NewContext(1, 0, []uint32{0})

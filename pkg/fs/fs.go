@@ -907,7 +907,17 @@ func (fs *FileSystem) CopyFileRange(ctx meta.Context, src string, soff uint64, d
 	if err != 0 {
 		return
 	}
+	if err = fs.FlushFile(ctx, sfi.inode); err != 0 {
+		return
+	}
+	if err = fs.FlushFile(ctx, dfi.inode); err != 0 {
+		return
+	}
 	err = fs.m.CopyFileRange(ctx, sfi.inode, soff, dfi.inode, doff, size, 0, &written, nil)
+	if err == 0 && written > 0 {
+		fs.reader.Invalidate(dfi.inode, doff, written)
+		fs.InvalidateAttr(dfi.inode)
+	}
 	return
 }
 
@@ -1353,6 +1363,11 @@ func (fs *FileSystem) Create(ctx meta.Context, p string, mode uint16, umask uint
 	}
 	fs.InvalidateEntry(nd.dir.inode, nd.name)
 	return
+}
+
+// FlushFile commits writes buffered by this filesystem for inode.
+func (fs *FileSystem) FlushFile(ctx meta.Context, inode Ino) syscall.Errno {
+	return fs.writer.Flush(ctx, inode)
 }
 
 func (fs *FileSystem) Flush() error {
