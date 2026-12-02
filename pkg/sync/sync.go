@@ -2432,6 +2432,9 @@ func Sync(ctx context.Context, src, dst object.ObjectStorage, config *Config) er
 					checkpointMgr.Reset(config)
 				}
 			} else {
+				if ctx.Err() != nil {
+					return ctx.Err()
+				}
 				if !errors.Is(err, os.ErrNotExist) {
 					logger.Warnf("Failed to load checkpoint: %v", err)
 				} else {
