@@ -17,9 +17,48 @@
 package main
 
 import (
+	"slices"
 	"testing"
 	"unsafe"
+
+	"github.com/juicedata/juicefs/pkg/fs"
 )
+
+func TestHandleGroupIsolation(t *testing.T) {
+	name := t.Name()
+	key := fsKey{name: name}
+	m := newMapping(name)
+	// Seed the shared filesystem so initialization needs no storage or metadata service.
+	activefs[key] = []*wrapper{{FileSystem: &fs.FileSystem{}, volname: name, m: m}}
+	t.Cleanup(func() {
+		delete(activefs, key)
+		delete(userGroupCache, name)
+	})
+
+	newHandle := func(user, groups string) *wrapper {
+		h := getOrCreate(name, user, groups, "hdfs", "supergroup", javaConf{}, nil)
+		t.Cleanup(func() { delete(handlers, h) })
+		return handlers[h]
+	}
+	checkGroup := func(w *wrapper, group string) {
+		t.Helper()
+		want := []uint32{w.lookupGid(group)}
+		if got := w.ctx.Gids(); !slices.Equal(got, want) {
+			t.Errorf("groups for %s = %v, want %v (%s)", w.user, got, want, group)
+		}
+	}
+
+	first := newHandle("test-user-a", "test-group-a")
+	activefs[key] = activefs[key][1:]
+	second := newHandle("test-user-b", "test-group-b")
+	checkGroup(first, "test-group-a")
+	checkGroup(second, "test-group-b")
+
+	userGroupCache[name] = map[string][]string{first.user: {"test-group-a-mapped"}}
+	updateAllCtx(name)
+	checkGroup(first, "test-group-a-mapped")
+	checkGroup(second, "test-group-b")
+}
 
 func TestToBufLargerThan1GiB(t *testing.T) {
 	data := make([]byte, 1<<30+1)

@@ -198,6 +198,7 @@ type wrapper struct {
 	ctx        meta.Context
 	m          *mapping
 	user       string
+	initGroups []string
 	superuser  string
 	supergroup string
 	conf       javaConf
@@ -437,25 +438,25 @@ func getOrCreate(name, user, groups, superuser, supergroup string, conf javaConf
 	if conf.RootGroup == "" {
 		conf.RootGroup = supergroup
 	}
-	w := &wrapper{jfs, name, nil, m, user, superuser, supergroup, conf}
+	w := &wrapper{jfs, name, nil, m, user, strings.Split(groups, ","), superuser, supergroup, conf}
 	if formats[name] != nil && formats[name].KerbConf != "" {
 		if _, ok := superuserChangedCb[name]; !ok {
 			jfs.Meta().OnReload(func(format *meta.Format) error {
 				kerb.loadConf(name, format.KerbConf, jfs)
-				updateAllCtx(name, user, groups)
+				updateAllCtx(name)
 				return nil
 			})
 			superuserChangedCb[name] = struct{}{}
 		}
 	}
 	activefs[key] = append(ws, w)
-	updateAllCtx(name, user, groups)
+	updateAllCtx(name)
 	nextFsHandle = nextFsHandle + 1
 	handlers[nextFsHandle] = w
 	return nextFsHandle
 }
 
-func updateAllCtx(name string, user, groups string) {
+func updateAllCtx(name string) {
 	var ws []*wrapper
 	for k, v := range activefs {
 		if k.name == name {
@@ -464,14 +465,11 @@ func updateAllCtx(name string, user, groups string) {
 	}
 	if len(ws) > 0 {
 		for _, w := range ws {
-			var gs []string
-			if userGroupCache[name] != nil {
-				gs = userGroupCache[name][user]
-			}
+			gs := userGroupCache[name][w.user]
 			if gs == nil {
-				gs = strings.Split(groups, ",")
+				gs = w.initGroups
 			}
-			logger.Debugf("update groups of %s to %s", user, strings.Join(gs, ","))
+			logger.Debugf("update groups of %s to %s", w.user, strings.Join(gs, ","))
 			updateCtx(w, gs)
 		}
 	}
