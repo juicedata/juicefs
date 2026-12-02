@@ -766,6 +766,98 @@ func testACL(t *testing.T, m Meta) {
 		}
 	})
 
+	t.Run("chmod", func(t *testing.T) {
+		squashed := NewContext(0, 65534, []uint32{65534})
+		grantee := NewContext(0, 1001, []uint32{1001})
+
+		var dir, aclFile, plainFile, inheritFile, suidFile Ino
+		require.Zero(t, m.Mkdir(ctx, RootInode, "acl_chmod", 02755, 0, 0, &dir, &Attr{}))
+		defer m.Rmdir(ctx, RootInode, "acl_chmod")
+		defRule := &aclAPI.Rule{
+			Owner:      7,
+			Group:      5,
+			Mask:       7,
+			Other:      0,
+			NamedUsers: aclAPI.Entries{{Id: 1001, Perm: 7}},
+		}
+		require.Zero(t, m.SetFacl(ctx, dir, aclAPI.TypeDefault, defRule))
+		require.Zero(t, m.SetFacl(ctx, dir, aclAPI.TypeAccess, defRule.Dup()))
+		require.Zero(t, m.SetAttr(ctx, dir, SetAttrMode, 0, &Attr{Mode: 02770}))
+
+		require.Zero(t, m.Mknod(ctx, RootInode, "acl_chmod_plain", TypeFile, 0600, 0, 0, "", &plainFile, &Attr{}))
+		defer m.Unlink(ctx, RootInode, "acl_chmod_plain")
+
+		var sgidFile Ino
+		require.Zero(t, m.Mknod(ctx, RootInode, "acl_chmod_sgid", TypeFile, 02600, 0, 0, "", &sgidFile, &Attr{}))
+		defer m.Unlink(ctx, RootInode, "acl_chmod_sgid")
+
+		require.Zero(t, m.Mknod(ctx, RootInode, "acl_chmod_file", TypeFile, 0600, 0, 0, "", &aclFile, &Attr{}))
+		defer m.Unlink(ctx, RootInode, "acl_chmod_file")
+		fileRule := &aclAPI.Rule{
+			Owner:      6,
+			Group:      0,
+			Mask:       7,
+			Other:      0,
+			NamedUsers: aclAPI.Entries{{Id: 1001, Perm: 7}},
+		}
+		require.Zero(t, m.SetFacl(ctx, aclFile, aclAPI.TypeAccess, fileRule))
+
+		require.Zero(t, m.Mknod(ctx, dir, "inherit", TypeFile, 0640, 0, 0, "", &inheritFile, &Attr{}))
+		defer m.Unlink(ctx, dir, "inherit")
+
+		// Non-owners (including squashed root and ACL rwx grantees) cannot chmod ACL or plain nodes,
+		// including same-mode no-op chmod and clearing SGID on directories.
+		for _, ino := range []Ino{aclFile, inheritFile, plainFile, dir} {
+			var before Attr
+			require.Zero(t, m.GetAttr(ctx, ino, &before))
+			for _, caller := range []Context{squashed, grantee} {
+				for _, targetMode := range []uint16{0777, 04777, before.Mode, before.Mode & 01777} {
+					assert.Equal(t, syscall.EPERM, m.CheckSetAttr(caller, ino, SetAttrMode, Attr{Mode: targetMode}))
+					assert.Equal(t, syscall.EPERM, m.SetAttr(caller, ino, SetAttrMode, 0, &Attr{Mode: targetMode}))
+				}
+			}
+			var after Attr
+			require.Zero(t, m.GetAttr(ctx, ino, &after))
+			assert.Equal(t, before.Mode, after.Mode)
+			assert.Equal(t, before.AccessACL, after.AccessACL)
+		}
+		assert.Equal(t, syscall.EPERM, m.SetAttr(squashed, sgidFile, SetAttrMode, 0, &Attr{Mode: 02600}))
+		var sgidFileAttr Attr
+		require.Zero(t, m.GetAttr(ctx, sgidFile, &sgidFileAttr))
+		assert.Equal(t, uint16(02600), sgidFileAttr.Mode)
+
+		// Kernel write path clearing SUID/SGID on a regular file with ACL still succeeds and preserves ACL entries.
+		require.Zero(t, m.Mknod(ctx, RootInode, "acl_chmod_suid", TypeFile, 0755, 0, 0, "", &suidFile, &Attr{}))
+		defer m.Unlink(ctx, RootInode, "acl_chmod_suid")
+		suidRule := &aclAPI.Rule{
+			Owner:      7,
+			Group:      5,
+			Mask:       7,
+			Other:      5,
+			NamedUsers: aclAPI.Entries{{Id: 1001, Perm: 7}},
+		}
+		require.Zero(t, m.SetFacl(ctx, suidFile, aclAPI.TypeAccess, suidRule))
+		require.Zero(t, m.SetAttr(ctx, suidFile, SetAttrMode, 0, &Attr{Mode: 06775}))
+		require.Zero(t, m.SetAttr(grantee, suidFile, SetAttrMode, 0, &Attr{Mode: 0775}))
+		var suidAttr Attr
+		require.Zero(t, m.GetAttr(ctx, suidFile, &suidAttr))
+		assert.Equal(t, uint16(0775), suidAttr.Mode)
+		var gotRule aclAPI.Rule
+		require.Zero(t, m.GetFacl(ctx, suidFile, aclAPI.TypeAccess, &gotRule))
+		assert.True(t, suidRule.IsEqual(&gotRule))
+
+		// Owner chmod updates ACL mask and strips SGID when not in file's group.
+		require.Zero(t, m.SetAttr(ctx, aclFile, SetAttrUID, 0, &Attr{Uid: 1001}))
+		require.Zero(t, m.SetAttr(grantee, aclFile, SetAttrMode, 0, &Attr{Mode: 02750}))
+		var ownedAttr Attr
+		require.Zero(t, m.GetAttr(ctx, aclFile, &ownedAttr))
+		assert.Equal(t, uint16(0750), ownedAttr.Mode)
+		require.Zero(t, m.GetFacl(ctx, aclFile, aclAPI.TypeAccess, &gotRule))
+		assert.Equal(t, uint16(7), gotRule.Owner)
+		assert.Equal(t, uint16(5), gotRule.Mask)
+		assert.Equal(t, uint16(0), gotRule.Other)
+	})
+
 	// test cache all
 	sz := m.getBase().aclCache.Size()
 	err := m.getBase().en.cacheACLs(ctx)

@@ -1021,6 +1021,14 @@ func TestLastComponent(t *testing.T) {
 	if err := fs.Mkdir(other, "/nox/new", 0777, 0); err != 0 {
 		t.Fatalf("mkdir after granting ACL: %s", err)
 	}
+	noxDir, err := fs.Open(other, "/nox", 0)
+	if err != 0 {
+		t.Fatalf("open /nox after granting ACL: %s", err)
+	}
+	defer noxDir.Close(other)
+	if err := noxDir.Chmod(other, 0777); err != syscall.EPERM {
+		t.Fatalf("non-owner chmod on ACL dir: got %s, want %s", err, syscall.EPERM)
+	}
 }
 
 // The source of Clone is looked up as an existing object, and the destination
