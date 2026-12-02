@@ -829,9 +829,6 @@ func trackCheckpointCompletion(key string, err error, mgr *CheckpointManager, co
 	if !config.EnableCheckpoint {
 		return
 	}
-	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
-		return
-	}
 	failed := err != nil
 	if errors.Is(err, os.ErrNotExist) {
 		failed = false

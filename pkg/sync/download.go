@@ -29,7 +29,6 @@ type parallelDownloader struct {
 	sync.Mutex
 	ctx        context.Context
 	cancel     context.CancelFunc
-	stopWatch  func() bool
 	notify     *sync.Cond
 	src        object.ObjectStorage
 	key        string
@@ -44,7 +43,7 @@ type parallelDownloader struct {
 func (r *parallelDownloader) hasErr() bool {
 	r.Lock()
 	defer r.Unlock()
-	return r.err != nil || r.ctx.Err() != nil
+	return r.err != nil
 }
 
 func (r *parallelDownloader) setErr(err error) {
@@ -68,8 +67,6 @@ func (r *parallelDownloader) download() {
 	for off := int64(0); off < r.fsize; off += r.blockSize {
 		select {
 		case <-r.ctx.Done():
-			r.setErr(r.ctx.Err())
-			r.notify.Broadcast()
 			return
 		case r.concurrent <- 1:
 		}
@@ -126,25 +123,18 @@ func (r *parallelDownloader) Read(b []byte) (int, error) {
 	if len(b) == 0 {
 		return 0, nil
 	}
-	if err := r.ctx.Err(); err != nil {
-		return 0, err
-	}
 	if r.off >= r.fsize {
 		return 0, io.EOF
 	}
 	off := r.off / r.blockSize * r.blockSize
 	r.Lock()
-	for r.err == nil && r.ctx.Err() == nil && r.buffers[off] == nil {
+	for r.err == nil && r.buffers[off] == nil {
 		r.notify.Wait()
 	}
 	p := r.buffers[off]
-	err := r.err
-	if err == nil {
-		err = r.ctx.Err()
-	}
 	r.Unlock()
 	if p == nil {
-		return 0, err
+		return 0, r.err
 	}
 	n := copy(b, (*p)[r.off-off:])
 	r.off += int64(n)
@@ -163,9 +153,6 @@ func (r *parallelDownloader) Read(b []byte) (int, error) {
 
 func (r *parallelDownloader) Close() {
 	r.cancel()
-	if r.stopWatch != nil {
-		r.stopWatch()
-	}
 	r.Lock()
 	defer r.Unlock()
 	for _, p := range r.buffers {
@@ -175,7 +162,6 @@ func (r *parallelDownloader) Close() {
 	if r.err == nil {
 		r.err = errors.New("closed")
 	}
-	r.notify.Broadcast()
 }
 
 func newParallelDownloader(ctx context.Context, store object.ObjectStorage, key string, size int64, bSize int64, concurrent chan int) *parallelDownloader {
@@ -194,7 +180,7 @@ func newParallelDownloader(ctx context.Context, store object.ObjectStorage, key 
 		buffers:    make(map[int64]*[]byte),
 	}
 	down.notify = sync.NewCond(down)
-	down.stopWatch = context.AfterFunc(dlCtx, func() {
+	context.AfterFunc(dlCtx, func() {
 		down.Lock()
 		if down.err == nil {
 			down.err = dlCtx.Err()

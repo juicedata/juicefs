@@ -158,9 +158,7 @@ func (l *globalLimit) request(ctx context.Context, ask int64) (granted int64, ex
 			status = http.StatusText(result.StatusCode)
 			_ = result.Body.Close()
 		}
-		if ctx.Err() == nil {
-			logger.Warnf("request traffic control %s failed: %s, http status: %s", l.address, err, status)
-		}
+		logger.Warnf("request traffic control %s failed: %s, http status: %s", l.address, err, status)
 		if err == nil {
 			err = fmt.Errorf("http status: %s", status)
 		}
@@ -469,8 +467,7 @@ var bufPool = sync.Pool{
 }
 
 func shouldRetry(err error) bool {
-	if err == nil || errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) ||
-		errors.Is(err, utils.ErrSkipped) || errors.Is(err, utils.ErrExtlink) || errors.Is(err, utils.ErrUnsafeKey) {
+	if err == nil || errors.Is(err, utils.ErrSkipped) || errors.Is(err, utils.ErrExtlink) || errors.Is(err, utils.ErrUnsafeKey) {
 		return false
 	}
 
@@ -524,7 +521,7 @@ func deleteObjWithLimit(ctx context.Context, storage object.ObjectStorage, key s
 		deleted.Increment()
 		logger.Debugf("Deleted %s from %s in %s", key, storage, time.Since(start))
 		return nil
-	} else if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+	} else if ctx.Err() != nil {
 		return err
 	} else if limit == 0 {
 		logger.Warnf("Deferring deletion of non-empty directory %s from %s; the object limit may have been reached: %s", key, storage, err)
@@ -576,7 +573,7 @@ func calPartChksum(ctx context.Context, objStor object.ObjectStorage, key string
 	}
 	in, err := objStor.Get(ctx, key, offset, length)
 	if err != nil {
-		return 0, fmt.Errorf("dest get: %w", err)
+		return 0, fmt.Errorf("dest get: %s", err)
 	}
 	defer in.Close()
 
@@ -593,7 +590,7 @@ func calPartChksum(ctx context.Context, objStor object.ObjectStorage, key string
 		}
 		*buf = (*buf)[:bs]
 		if _, err = io.ReadFull(in, *buf); err != nil {
-			return 0, fmt.Errorf("dest read: %w", err)
+			return 0, fmt.Errorf("dest read: %s", err)
 		}
 		chksum = crc32.Update(chksum, crcTable, *buf)
 	}
@@ -658,12 +655,12 @@ func compObjPartBinary(ctx context.Context, src, dst object.ObjectStorage, key s
 	}
 	in, err := src.Get(ctx, key, offset, length)
 	if err != nil {
-		return fmt.Errorf("src get: %w", err)
+		return fmt.Errorf("src get: %s", err)
 	}
 	defer in.Close()
 	in2, err := dst.Get(ctx, key, offset, length)
 	if err != nil {
-		return fmt.Errorf("dest get: %w", err)
+		return fmt.Errorf("dest get: %s", err)
 	}
 	defer in2.Close()
 
@@ -682,10 +679,10 @@ func compObjPartBinary(ctx context.Context, src, dst object.ObjectStorage, key s
 		*buf = (*buf)[:bs]
 		*buf2 = (*buf2)[:bs]
 		if _, err = io.ReadFull(in, *buf); err != nil {
-			return fmt.Errorf("src read: %w", err)
+			return fmt.Errorf("src read: %s", err)
 		}
 		if _, err = io.ReadFull(in2, *buf2); err != nil {
-			return fmt.Errorf("dest read: %w", err)
+			return fmt.Errorf("dest read: %s", err)
 		}
 		if !bytes.Equal(*buf, *buf2) {
 			return fmt.Errorf("bytes not equal")
@@ -778,7 +775,7 @@ func checkSum(ctx context.Context, src, dst object.ObjectStorage, key string, sr
 		} else {
 			logger.Warnf("Checked %s OK (but NOT equal) in %s,", key, time.Since(start))
 		}
-	} else if ctx.Err() == nil {
+	} else {
 		logger.Errorf("Failed to check %s in %s: %s", key, time.Since(start), err)
 	}
 	return equal, err
@@ -967,10 +964,8 @@ func doUploadPart(ctx context.Context, src, dst object.ObjectStorage, srckey str
 		return err
 	})
 	if err != nil {
-		if ctx.Err() == nil {
-			logger.Warnf("Failed to copy data of %s part %d: %s", key, num, err)
-		}
-		return nil, 0, fmt.Errorf("part %d: %w", num, err)
+		logger.Warnf("Failed to copy data of %s part %d: %s", key, num, err)
+		return nil, 0, fmt.Errorf("part %d: %s", num, err)
 	}
 	logger.Debugf("Copied data of %s part %d in %s", key, num, time.Since(start))
 	return part, chksum, nil
@@ -1011,7 +1006,7 @@ func doCopyRange(ctx context.Context, src, dst object.ObjectStorage, key string,
 		return err
 	})
 	if err != nil {
-		return nil, 0, fmt.Errorf("range(%d,%d): %w", off, size, err)
+		return nil, 0, fmt.Errorf("range(%d,%d): %s", off, size, err)
 	}
 
 	partSize := choosePartSize(up, size)
@@ -1038,7 +1033,7 @@ func doCopyRange(ctx context.Context, src, dst object.ObjectStorage, key string,
 			cCtx, cCancel := cleanupCtx(ctx)
 			dst.AbortUpload(cCtx, tmpkey, up.UploadID)
 			cCancel()
-			return nil, 0, fmt.Errorf("range(%d,%d): %w", off, size, err)
+			return nil, 0, fmt.Errorf("range(%d,%d): %s", off, size, err)
 		}
 		if calChksum {
 			if first {
@@ -1055,7 +1050,7 @@ func doCopyRange(ctx context.Context, src, dst object.ObjectStorage, key string,
 		cCtx, cCancel := cleanupCtx(ctx)
 		dst.AbortUpload(cCtx, tmpkey, up.UploadID)
 		cCancel()
-		return nil, 0, fmt.Errorf("multipart: %w", err)
+		return nil, 0, fmt.Errorf("multipart: %s", err)
 	}
 	var part *object.Part
 	err = try(ctx, 3, func() error {
@@ -1141,7 +1136,7 @@ func doCopyMultiple(ctx context.Context, src, dst object.ObjectStorage, key stri
 				uploads.FinishMultipartUpload(key)
 			}
 		}
-		return 0, fmt.Errorf("multipart: %w", err)
+		return 0, fmt.Errorf("multipart: %s", err)
 	}
 	if uploads != nil {
 		uploads.FinishMultipartUpload(key)
@@ -1351,7 +1346,7 @@ func worker(ctx context.Context, tasks chan object.Object, src, dst object.Objec
 			var srcChksum uint32
 
 			if config.Links && obj.IsSymlink() {
-				if err = copyLink(ctx, src, dst, key); err != nil && ctx.Err() == nil {
+				if err = copyLink(ctx, src, dst, key); err != nil {
 					logger.Errorf("copy link %s failed: %s", key, err)
 				}
 			} else {
@@ -1384,7 +1379,7 @@ func worker(ctx context.Context, tasks chan object.Object, src, dst object.Objec
 				copied.Increment()
 			} else if errors.Is(err, utils.ErrSkipped) {
 				skipped.Increment()
-			} else if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+			} else if ctx.Err() != nil {
 				taskErr = err
 			} else {
 				failed.Increment()
@@ -1402,8 +1397,8 @@ func worker(ctx context.Context, tasks chan object.Object, src, dst object.Objec
 			}
 		}
 
-		trackCheckpointCompletion(key, taskErr, checkpointMgr, config)
-		if !errors.Is(taskErr, context.Canceled) && !errors.Is(taskErr, context.DeadlineExceeded) {
+		if taskErr == nil || ctx.Err() == nil {
+			trackCheckpointCompletion(key, taskErr, checkpointMgr, config)
 			incrHandled(1)
 		}
 		done()
@@ -1434,12 +1429,12 @@ func checkChange(ctx context.Context, src, dst object.ObjectStorage, obj object.
 			}
 			return nil
 		} else {
-			return fmt.Errorf("check %s in %s: %w", key, dst, err)
+			return fmt.Errorf("check %s in %s: %s", key, dst, err)
 		}
 	} else if errors.Is(err, os.ErrNotExist) {
 		return fmt.Errorf("object %s was removed during sync", key)
 	} else {
-		return fmt.Errorf("check %s in %s: %w", key, src, err)
+		return fmt.Errorf("check %s in %s: %s", key, src, err)
 	}
 }
 
@@ -1604,7 +1599,7 @@ func startSingleProducer(ctx context.Context, tasks chan<- object.Object, src, d
 	defer cancel()
 	srckeys, err := listAll(listCtx, src, prefix, startAfter, end, !config.Links, includeStart, config.ExternalSortDir)
 	if err != nil {
-		return fmt.Errorf("list %s: %w", src, err)
+		return fmt.Errorf("list %s: %s", src, err)
 	}
 
 	var dstkeys <-chan object.Object
@@ -1615,7 +1610,7 @@ func startSingleProducer(ctx context.Context, tasks chan<- object.Object, src, d
 	} else {
 		dstkeys, err = listAll(listCtx, dst, prefix, startAfter, end, !config.Links, includeStart, config.ExternalSortDir)
 		if err != nil {
-			return fmt.Errorf("list %s: %w", dst, err)
+			return fmt.Errorf("list %s: %s", dst, err)
 		}
 	}
 	return produce(ctx, tasks, srckeys, dstkeys, config, checkpointMgr, prefix)
@@ -2225,9 +2220,7 @@ func produceSingleObject(ctx context.Context, tasks chan<- object.Object, src, d
 		logger.Debugf("produce single key %s", key)
 		return produce(ctx, tasks, srckeys, dstkeys, config, checkpointMgr, key)
 	} else {
-		if ctx.Err() == nil {
-			logger.Warnf("head %s from %s: %s", key, dst, e)
-		}
+		logger.Warnf("head %s from %s: %s", key, dst, e)
 		err = e
 	}
 	return err
@@ -2296,7 +2289,7 @@ func startProducer(ctx context.Context, tasks chan<- object.Object, src, dst obj
 	if err == utils.ErrNotSUP {
 		return startSingleProducer(ctx, tasks, src, dst, prefix, config, checkpointMgr)
 	} else if err != nil {
-		return fmt.Errorf("list %s with delimiter: %w", src, err)
+		return fmt.Errorf("list %s with delimiter: %s", src, err)
 	}
 	var dcp chan object.Object
 	if config.DeleteDst {
@@ -2316,7 +2309,7 @@ func startProducer(ctx context.Context, tasks chan<- object.Object, src, dst obj
 			if err == utils.ErrNotSUP {
 				return startSingleProducer(ctx, tasks, src, dst, prefix, config, checkpointMgr)
 			}
-			return fmt.Errorf("list %s with delimiter: %w", dst, err)
+			return fmt.Errorf("list %s with delimiter: %s", dst, err)
 		}
 	}
 
@@ -2636,17 +2629,21 @@ func Sync(ctx context.Context, src, dst object.ObjectStorage, config *Config) er
 				}
 			}
 		} else {
-			cCtx, cCancel := cleanupCtx(ctx)
-			defer cCancel()
-			if sendStats(cCtx, config.Manager, workerUploads) {
-				for len(srcDelayDel) > 0 && cCtx.Err() == nil {
-					if !sendStats(cCtx, config.Manager, workerUploads) {
-						break
-					}
-				}
+			statsCtx := ctx
+			if ctx.Err() != nil {
+				var cCancel context.CancelFunc
+				statsCtx, cCancel = cleanupCtx(ctx)
+				defer cCancel()
+			}
+			ok := sendStats(statsCtx, config.Manager, workerUploads)
+			for ok && len(srcDelayDel) > 0 {
+				ok = sendStats(statsCtx, config.Manager, workerUploads)
 			}
 			if ctx.Err() != nil {
 				return ctx.Err()
+			}
+			if !ok {
+				return fmt.Errorf("failed to send final stats to manager %s", config.Manager)
 			}
 			logger.Infof("This worker process has already completed its tasks")
 		}
