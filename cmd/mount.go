@@ -626,7 +626,7 @@ func mount(c *cli.Context) error {
 
 	if commPath := os.Getenv("_FUSE_FD_COMM"); commPath != "" {
 		vfsConf.CommPath = commPath
-		vfsConf.StatePath = fmt.Sprintf("/tmp/state%d.json", os.Getppid())
+		vfsConf.StatePath = filepath.Join(filepath.Dir(commPath), fmt.Sprintf("state%d.json", os.Getppid()))
 	}
 
 	if st := metaCli.Chroot(meta.Background(), metaConf.Subdir, false); st != 0 {

@@ -21,6 +21,7 @@ package vfs
 
 import (
 	"fmt"
+	"os"
 	"strconv"
 	"strings"
 	"syscall"
@@ -34,6 +35,40 @@ import (
 
 const O_ACCMODE = syscall.O_ACCMODE
 const F_UNLCK = syscall.F_UNLCK
+
+func currentEUID() uint32 {
+	return uint32(os.Geteuid())
+}
+
+func openStateFile(path string, expectedUID uint32) (*os.File, error) {
+	f, err := os.OpenFile(path, os.O_RDONLY|syscall.O_NOFOLLOW, 0)
+	if err != nil {
+		return nil, err
+	}
+	fi, err := f.Stat()
+	if err != nil {
+		_ = f.Close()
+		return nil, err
+	}
+	if !fi.Mode().IsRegular() {
+		_ = f.Close()
+		return nil, fmt.Errorf("state file %s is not a regular file", path)
+	}
+	st, ok := fi.Sys().(*syscall.Stat_t)
+	if !ok {
+		_ = f.Close()
+		return nil, fmt.Errorf("failed to stat state file %s", path)
+	}
+	if st.Uid != expectedUID {
+		_ = f.Close()
+		return nil, fmt.Errorf("state file %s uid %d does not match expected uid %d", path, st.Uid, expectedUID)
+	}
+	if fi.Mode().Perm()&0o022 != 0 {
+		_ = f.Close()
+		return nil, fmt.Errorf("state file %s has unsafe permissions %04o", path, fi.Mode().Perm())
+	}
+	return f, nil
+}
 
 type Statfs struct {
 	Total  uint64
