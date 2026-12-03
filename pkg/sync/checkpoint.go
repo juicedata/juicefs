@@ -168,13 +168,9 @@ func newCheckpoint(config *Config) *Checkpoint {
 // NewCheckpointManager creates a new checkpoint manager
 func NewCheckpointManager(src, dst object.ObjectStorage, config *Config) *CheckpointManager {
 	checkpoint := newCheckpoint(config)
-	ckptDst := dst
-	if config != nil && config.CheckpointStorage != nil {
-		ckptDst = config.CheckpointStorage
-	}
 	return &CheckpointManager{
 		multipartUploadStore: newMultipartUploadStore(checkpoint.MultipartUploads),
-		dst:                  ckptDst,
+		dst:                  object.DirStorage(dst),
 		checkpoint:           checkpoint,
 		checkpointKey:        generateCheckpointKey(src.String(), dst.String(), config),
 		stopChan:             make(chan struct{}),

@@ -23,7 +23,6 @@ import (
 	"strings"
 	"time"
 
-	"github.com/juicedata/juicefs/pkg/object"
 	"github.com/juicedata/juicefs/pkg/utils"
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/spf13/cast"
@@ -79,7 +78,6 @@ type Config struct {
 	EnableCheckpoint     bool
 	CheckpointInterval   time.Duration
 	CheckpointForceReset bool
-	CheckpointStorage    object.ObjectStorage `json:"-"`
 
 	rules          []rule
 	concurrentList chan int              `json:"-"`

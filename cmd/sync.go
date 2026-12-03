@@ -24,7 +24,6 @@ import (
 	_ "net/http/pprof"
 	"net/url"
 	"os"
-	"path"
 	"path/filepath"
 	"regexp"
 	"runtime"
@@ -379,28 +378,7 @@ func extractToken(uri string) (string, string) {
 	return uri, ""
 }
 
-// withPrefixAndDir returns base with prefix, and the storage of the prefix's parent
-// directory (sharing base) used to place the checkpoint of a single-file sync.
-func withPrefixAndDir(base object.ObjectStorage, prefix string) (object.ObjectStorage, object.ObjectStorage) {
-	store := object.WithPrefix(base, prefix)
-	if prefix == "" || strings.HasSuffix(prefix, "/") {
-		return store, store
-	}
-	dir := parentDir(prefix)
-	if dir == "./" {
-		return store, base
-	}
-	return store, object.WithPrefix(base, dir)
-}
-
-// parentDir returns the parent directory of p with a trailing slash.
-func parentDir(p string) string {
-	return strings.TrimRight(path.Dir(p), "/") + "/"
-}
-
-// createSyncStorage returns the storage of uri, and the storage of its parent directory,
-// which is the storage itself if uri denotes a directory.
-func createSyncStorage(uri string, conf *sync.Config) (object.ObjectStorage, object.ObjectStorage, error) {
+func createSyncStorage(uri string, conf *sync.Config) (object.ObjectStorage, error) {
 	// nolint:staticcheck
 	uri = strings.TrimPrefix(uri, "sftp://")
 	if !strings.Contains(uri, "://") {
@@ -431,8 +409,7 @@ func createSyncStorage(uri string, conf *sync.Config) (object.ObjectStorage, obj
 				user = parts[0]
 				pass = parts[1]
 			}
-			store, err := object.CreateStorage("sftp", uri, user, pass, "")
-			return store, store, err
+			return object.CreateStorage("sftp", uri, user, pass, "")
 		}
 	}
 	uri, token := extractToken(uri)
@@ -456,7 +433,7 @@ func createSyncStorage(uri string, conf *sync.Config) (object.ObjectStorage, obj
 	} else if name == "jfs" {
 		endpoint, err = url.PathUnescape(u.Host)
 		if err != nil {
-			return nil, nil, fmt.Errorf("unescape %s: %s", u.Host, err)
+			return nil, fmt.Errorf("unescape %s: %s", u.Host, err)
 		}
 		if os.Getenv(endpoint) != "" {
 			conf.Env[endpoint] = os.Getenv(endpoint)
@@ -482,7 +459,7 @@ func createSyncStorage(uri string, conf *sync.Config) (object.ObjectStorage, obj
 		if pathStyle, _ := strconv.ParseBool(q.Get("path-style")); pathStyle {
 			container, prefix, _ := strings.Cut(strings.TrimPrefix(u.Path, "/"), "/")
 			if container == "" {
-				return nil, nil, fmt.Errorf("path-style swift URL %s has no container", utils.RemovePassword(uri))
+				return nil, fmt.Errorf("path-style swift URL %s has no container", utils.RemovePassword(uri))
 			}
 			endpoint += "/" + url.PathEscape(container)
 			u.Path = "/" + prefix
@@ -494,7 +471,6 @@ func createSyncStorage(uri string, conf *sync.Config) (object.ObjectStorage, obj
 	}
 
 	store, err := object.CreateStorage(name, endpoint, accessKey, secretKey, token)
-	dirStore := store
 	if name == "nfs" && err != nil {
 		p := u.Path
 		for err != nil && strings.Contains(err.Error(), "MNT3ERR_NOENT") {
@@ -502,11 +478,11 @@ func createSyncStorage(uri string, conf *sync.Config) (object.ObjectStorage, obj
 			store, err = object.CreateStorage(name, u.Host+p, accessKey, secretKey, token)
 		}
 		if err == nil {
-			store, dirStore = withPrefixAndDir(store, u.Path[len(p):])
+			store = object.WithPrefix(store, u.Path[len(p):])
 		}
 	}
 	if err != nil {
-		return nil, nil, fmt.Errorf("create %s %s: %s", name, endpoint, err)
+		return nil, fmt.Errorf("create %s %s: %s", name, endpoint, err)
 	}
 
 	if conf.Links {
@@ -523,32 +499,25 @@ func createSyncStorage(uri string, conf *sync.Config) (object.ObjectStorage, obj
 		}
 	}
 	switch name {
-	case "file":
-		if !strings.HasSuffix(endpoint, "/") {
-			dir := parentDir(endpoint)
-			if dirStore, err = object.CreateStorage(name, dir, accessKey, secretKey, token); err != nil {
-				return nil, nil, fmt.Errorf("create %s %s: %s", name, dir, err)
-			}
-		}
-	case "nfs":
+	case "file", "nfs":
 	case "minio":
 		if strings.Count(u.Path, "/") > 1 {
 			// skip bucket name
-			store, dirStore = withPrefixAndDir(store, strings.SplitN(u.Path[1:], "/", 2)[1])
+			store = object.WithPrefix(store, strings.SplitN(u.Path[1:], "/", 2)[1])
 		}
 	case "s3":
 		if isS3PathTypeUrl && strings.Count(u.Path, "/") > 1 {
-			store, dirStore = withPrefixAndDir(store, strings.SplitN(u.Path[1:], "/", 2)[1])
+			store = object.WithPrefix(store, strings.SplitN(u.Path[1:], "/", 2)[1])
 		} else if len(u.Path) > 1 {
-			store, dirStore = withPrefixAndDir(store, u.Path[1:])
+			store = object.WithPrefix(store, u.Path[1:])
 		}
 	default:
 		if len(u.Path) > 1 {
-			store, dirStore = withPrefixAndDir(store, u.Path[1:])
+			store = object.WithPrefix(store, u.Path[1:])
 		}
 	}
 	object.InitStorageTiers(store, object.NewTiers(""))
-	return store, dirStore, nil
+	return store, nil
 }
 
 func isS3PathType(endpoint string) bool {
@@ -633,11 +602,11 @@ func doSync(c *cli.Context) error {
 	if hasTrailingSlash(srcURL) != hasTrailingSlash(dstURL) {
 		logger.Fatalf("SRC and DST should both end with path separator or not!")
 	}
-	src, _, err := createSyncStorage(srcURL, config)
+	src, err := createSyncStorage(srcURL, config)
 	if err != nil {
 		return err
 	}
-	dst, ckptDst, err := createSyncStorage(dstURL, config)
+	dst, err := createSyncStorage(dstURL, config)
 	if err != nil {
 		return err
 	}
@@ -652,16 +621,7 @@ func doSync(c *cli.Context) error {
 	if err != nil {
 		return err
 	}
-	encryptDst := func(s object.ObjectStorage) (object.ObjectStorage, error) {
-		return wrapSyncEncryptedStore(s, c.String("encrypt-rsa-key"), "JFS_ENCRYPT_RSA_PASSPHRASE", "encrypt", c.String("encrypt-algo"))
-	}
-	if config.EnableCheckpoint && config.Manager == "" && ckptDst != dst {
-		// ckptDst shares the underlying storage with dst, so only wrap encryption here.
-		if config.CheckpointStorage, err = encryptDst(ckptDst); err != nil {
-			return err
-		}
-	}
-	dst, err = encryptDst(dst)
+	dst, err = wrapSyncEncryptedStore(dst, c.String("encrypt-rsa-key"), "JFS_ENCRYPT_RSA_PASSPHRASE", "encrypt", c.String("encrypt-algo"))
 	if err != nil {
 		return err
 	}
