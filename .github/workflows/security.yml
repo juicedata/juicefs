@@ -1,7 +1,7 @@
 name: security
 
-# Runs on PRs and pushes touching Go code, dependencies, or security checks (short fuzzing),
-# and nightly via schedule (long fuzzing).
+# Runs deterministic security scans and regression tests on PRs and pushes touching Go code,
+# dependencies, or security checks; runs extended random fuzzing nightly and via workflow_dispatch.
 on:
   push:
     branches:
@@ -154,7 +154,7 @@ jobs:
 
   fuzz:
     needs: regression
-    if: needs.regression.outputs.targets != '[]'
+    if: (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch') && needs.regression.outputs.targets != '[]'
     strategy:
       fail-fast: false
       matrix:
@@ -177,7 +177,7 @@ jobs:
       - name: Fuzz
         run: |
           go test ${{ matrix.pkg }} -tags ${TEST_TAGS} -gcflags=${TEST_GCFLAGS} -run '^$' -fuzz '^${{ matrix.target }}$' \
-            -fuzztime ${{ inputs.fuzztime || ((github.event_name == 'pull_request' || github.event_name == 'push') && '3m') || '15m' }}
+            -fuzztime ${{ inputs.fuzztime || '15m' }}
       - name: Upload failing input
         if: failure()
         uses: actions/upload-artifact@v4
