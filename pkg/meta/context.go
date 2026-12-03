@@ -36,7 +36,7 @@ type Context interface {
 }
 
 func Background() Context {
-	return WrapContext(context.Background())
+	return WrapWithCancel(context.Background(), 0, 0, []uint32{0})
 }
 
 type wrapContext struct {
@@ -52,6 +52,9 @@ func (c *wrapContext) Uid() uint32 {
 }
 
 func (c *wrapContext) Gid() uint32 {
+	if len(c.gids) == 0 {
+		return 0
+	}
 	return c.gids[0]
 }
 
@@ -87,10 +90,6 @@ func NewContext(pid, uid uint32, gids []uint32) Context {
 	return WrapWithCancel(context.Background(), pid, uid, gids)
 }
 
-func WrapContext(ctx context.Context) Context {
-	return WrapWithCancel(ctx, 0, 0, []uint32{0})
-}
-
 func WrapWithCancel(ctx context.Context, pid, uid uint32, gids []uint32) Context {
 	c, cancel := context.WithCancel(ctx)
 	return &wrapContext{c, cancel, pid, uid, gids}
@@ -103,6 +102,37 @@ func WrapWithTimeout(ctx Context, timeout time.Duration) Context {
 
 func WrapWithoutCancel(ctx context.Context, pid, uid uint32, gids []uint32) Context {
 	return &wrapContext{ctx, nil, pid, uid, gids}
+}
+
+type cancelCauseContext struct {
+	Context
+	ctx    context.Context
+	cancel context.CancelCauseFunc
+}
+
+func (c *cancelCauseContext) Done() <-chan struct{} { return c.ctx.Done() }
+func (c *cancelCauseContext) Err() error            { return c.ctx.Err() }
+func (c *cancelCauseContext) Value(key interface{}) interface{} {
+	return c.ctx.Value(key)
+}
+func (c *cancelCauseContext) Cancel() { c.cancel(nil) }
+
+func (c *cancelCauseContext) Canceled() bool {
+	if c.Err() != nil {
+		return true
+	}
+	// FUSE contexts can signal cancellation through Canceled alone.
+	if c.Context.Canceled() {
+		c.Cancel()
+		return true
+	}
+	return false
+}
+
+func (c *cancelCauseContext) WithValue(k, v interface{}) Context {
+	child := *c
+	child.ctx = context.WithValue(c.ctx, k, v)
+	return &child
 }
 
 func containsGid(ctx Context, gid uint32) bool {

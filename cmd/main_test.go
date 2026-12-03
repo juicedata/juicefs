@@ -17,6 +17,8 @@
 package cmd
 
 import (
+	"net/http/httptest"
+	"os"
 	"reflect"
 	"strings"
 	"testing"
@@ -121,5 +123,22 @@ func TestHandleSysMountArgs(t *testing.T) {
 		if c.newArgs != newArgs {
 			t.Fatalf("expect `%v`, but got `%v`", c.newArgs, newArgs)
 		}
+	}
+}
+
+func TestCmdlineHandlerRemovePassword(t *testing.T) {
+	oldArgs := os.Args
+	defer func() { os.Args = oldArgs }()
+	meta := "redis://:secret@127.0.0.1:6379/1"
+	os.Args = []string{"juicefs", "mount", meta, "/jfs", "-d"}
+	removePassword(meta)
+	os.Args[3] = "/mnt/jfs" // os.Args may be modified later, e.g. makeDaemon
+
+	w := httptest.NewRecorder()
+	cmdlineHandler(w, httptest.NewRequest("GET", "/debug/pprof/cmdline", nil))
+	got := w.Body.String()
+	expected := strings.Join([]string{"juicefs", "mount", "redis://:****@127.0.0.1:6379/1", "/mnt/jfs", "-d"}, "\x00")
+	if got != expected {
+		t.Fatalf("expect %q, but got %q", expected, got)
 	}
 }

@@ -16,7 +16,11 @@
 
 package meta
 
-import "github.com/juicedata/juicefs/pkg/utils"
+import (
+	"encoding/binary"
+
+	"github.com/juicedata/juicefs/pkg/utils"
+)
 
 type slice struct {
 	id    uint64
@@ -44,12 +48,11 @@ func newSlice(pos uint32, id uint64, cleng, off, len uint32) *slice {
 }
 
 func (s *slice) read(buf []byte) {
-	rb := utils.ReadBuffer(buf)
-	s.pos = rb.Get32()
-	s.id = rb.Get64()
-	s.size = rb.Get32()
-	s.off = rb.Get32()
-	s.len = rb.Get32()
+	s.pos = binary.BigEndian.Uint32(buf)
+	s.id = binary.BigEndian.Uint64(buf[4:])
+	s.size = binary.BigEndian.Uint32(buf[12:])
+	s.off = binary.BigEndian.Uint32(buf[16:])
+	s.len = binary.BigEndian.Uint32(buf[20:])
 }
 
 func (s *slice) cut(pos uint32) (left, right *slice) {

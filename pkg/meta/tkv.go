@@ -1434,19 +1434,22 @@ func (m *kvMeta) doFallocate(ctx Context, inode Ino, mode uint8, off uint64, siz
 		tx.set(m.inodeKey(inode), m.marshal(&t))
 		if mode&(fallocZeroRange|fallocPunchHole) != 0 && off < old {
 			off, size := off, size
-			if off+size > old {
+			if size > old-off {
 				size = old - off
 			}
 			for size > 0 {
 				indx := uint32(off / ChunkSize)
-				coff := off % ChunkSize
-				l := size
-				if coff+size > ChunkSize {
+				coff := uint32(off % ChunkSize)
+				l := uint32(ChunkSize)
+				if size < ChunkSize {
+					l = uint32(size)
+				}
+				if l > ChunkSize-coff {
 					l = ChunkSize - coff
 				}
-				tx.append(m.chunkKey(inode, indx), marshalSlice(uint32(coff), 0, 0, 0, uint32(l)))
-				off += l
-				size -= l
+				tx.append(m.chunkKey(inode, indx), marshalSlice(coff, 0, 0, 0, l))
+				off += uint64(l)
+				size -= uint64(l)
 			}
 		}
 		*attr = t
@@ -4677,7 +4680,9 @@ func (m *kvMeta) doCleanupDetachedNode(ctx Context, ino Ino) syscall.Errno {
 		return errno(err)
 	}
 	rmConcurrent := make(chan int, backgroundDeleteThreads)
-	if eno := m.emptyDir(withIgnoredAttrFlags(ctx), ino, true, nil, rmConcurrent); eno != 0 {
+	rmCtx := WrapWithCancel(ctx, ctx.Pid(), ctx.Uid(), ctx.Gids()) // emptyDir cancels it on failure
+	defer rmCtx.Cancel()
+	if eno := m.emptyDir(withIgnoredAttrFlags(rmCtx), ino, true, nil, rmConcurrent); eno != 0 {
 		return eno
 	}
 	m.updateStats(-align4K(0), -1)
@@ -4978,6 +4983,12 @@ func (m *kvMeta) doSetFacl(ctx Context, ino Ino, aclType uint8, rule *aclAPI.Rul
 }
 
 func (m *kvMeta) doGetFacl(ctx Context, ino Ino, aclType uint8, aclId uint32, rule *aclAPI.Rule) syscall.Errno {
+	if aclId != aclAPI.None {
+		if cRule := m.aclCache.Get(aclId); cRule != nil {
+			*rule = *cRule
+			return 0
+		}
+	}
 	return errno(m.client.txn(ctx, func(tx *kvTxn) error {
 		if aclId == aclAPI.None {
 			val := tx.get(m.inodeKey(ino))

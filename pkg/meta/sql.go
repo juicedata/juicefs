@@ -27,6 +27,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"net"
 	"net/url"
 	"os"
 	"runtime"
@@ -1310,6 +1311,12 @@ func (m *dbMeta) shouldRetry(err error) bool {
 		logger.Warnf("transaction failed: %s, will retry it. please increase the max number of connections in your database, or use a connection pool.", msg)
 		return true
 	}
+	// The connection to the database could not be established (DNS lookup, refused, timeout),
+	// so no statement of this transaction was sent.
+	var opErr *net.OpError
+	if errors.As(err, &opErr) && opErr.Op == "dial" {
+		return true
+	}
 	switch m.Name() {
 	case "sqlite3":
 		return errors.Is(err, errBusy) || strings.Contains(msg, "database is locked")
@@ -1823,22 +1830,25 @@ func (m *dbMeta) doFallocate(ctx Context, inode Ino, mode uint8, off uint64, siz
 		}
 		if mode&(fallocZeroRange|fallocPunchHole) != 0 && off < old {
 			off, size := off, size
-			if off+size > old {
+			if size > old-off {
 				size = old - off
 			}
 			for size > 0 {
 				indx := uint32(off / ChunkSize)
-				coff := off % ChunkSize
-				l := size
-				if coff+size > ChunkSize {
+				coff := uint32(off % ChunkSize)
+				l := uint32(ChunkSize)
+				if size < ChunkSize {
+					l = uint32(size)
+				}
+				if l > ChunkSize-coff {
 					l = ChunkSize - coff
 				}
-				err = m.appendSlice(s, inode, indx, marshalSlice(uint32(coff), 0, 0, 0, uint32(l)))
+				err = m.appendSlice(s, inode, indx, marshalSlice(coff, 0, 0, 0, l))
 				if err != nil {
 					return err
 				}
-				off += l
-				size -= l
+				off += uint64(l)
+				size -= uint64(l)
 			}
 		}
 		m.parseAttr(&nodeAttr, attr)
@@ -6017,7 +6027,9 @@ func (m *dbMeta) doCleanupDetachedNode(ctx Context, ino Ino) syscall.Errno {
 		return errno(err)
 	}
 	rmConcurrent := make(chan int, backgroundDeleteThreads)
-	if eno := m.emptyDir(withIgnoredAttrFlags(ctx), ino, true, nil, rmConcurrent); eno != 0 {
+	rmCtx := WrapWithCancel(ctx, ctx.Pid(), ctx.Uid(), ctx.Gids()) // emptyDir cancels it on failure
+	defer rmCtx.Cancel()
+	if eno := m.emptyDir(withIgnoredAttrFlags(rmCtx), ino, true, nil, rmConcurrent); eno != 0 {
 		return eno
 	}
 	m.updateStats(-align4K(0), -1)
@@ -6229,6 +6241,12 @@ func (m *dbMeta) doSetFacl(ctx Context, ino Ino, aclType uint8, rule *aclAPI.Rul
 }
 
 func (m *dbMeta) doGetFacl(ctx Context, ino Ino, aclType uint8, aclId uint32, rule *aclAPI.Rule) syscall.Errno {
+	if aclId != aclAPI.None {
+		if cRule := m.aclCache.Get(aclId); cRule != nil {
+			*rule = *cRule
+			return 0
+		}
+	}
 	return errno(m.roTxn(ctx, func(s *xorm.Session) error {
 		if aclId == aclAPI.None {
 			attr := &Attr{}

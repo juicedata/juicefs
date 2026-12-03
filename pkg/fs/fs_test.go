@@ -99,6 +99,15 @@ func TestFileSystem(t *testing.T) {
 	if fi, err := f.Stat(); err != nil || fi.Mode() != 0644 {
 		t.Fatalf("stat: %s %+v", err, fi)
 	}
+	if n, err := f.Pwrite(ctx, []byte("x"), -1); n != 0 || err != syscall.EINVAL {
+		t.Fatalf("pwrite at -1: got (%d, %s), want (0, EINVAL)", n, err)
+	}
+	const limit = int64(meta.ChunkSize) << 31
+	for _, off := range []int64{limit - 1, limit} {
+		if n, err := f.Pwrite(ctx, []byte("x"), off); n != 0 || err != syscall.EFBIG {
+			t.Fatalf("pwrite at %d: got (%d, %s), want (0, EFBIG)", off, n, err)
+		}
+	}
 	if n, err := f.Write(ctx, []byte("world")); err != 0 || n != 5 {
 		t.Fatalf("write 5 bytes: %d %s", n, err)
 	}
@@ -151,8 +160,23 @@ func TestFileSystem(t *testing.T) {
 	} else if fi.Mode() != 0640 || fi.Uid() != 1 || fi.Gid() != 2 || fi.Atime() != 1 || fi.Mtime() != 2 {
 		t.Fatalf("stat /hello: %+v", fi)
 	}
+	f, err = fs.Open(ctx, "/hello", meta.MODE_MASK_W)
+	if err != 0 {
+		t.Fatalf("open /hello: %s", err)
+	}
+	if _, e := f.Pwrite(ctx, []byte("!"), 5); e != 0 {
+		t.Fatalf("pwrite /hello: %s", e)
+	}
 	if e := fs.Truncate(ctx, "/hello", 2); e != 0 {
-		t.Fatalf("truncate : %s", e)
+		t.Fatalf("truncate /hello: %s", e)
+	}
+	if e := f.Close(ctx); e != 0 {
+		t.Fatalf("close /hello after truncate: %s", e)
+	}
+	if fi, e := fs.Stat(ctx, "/hello"); e != 0 {
+		t.Fatalf("stat /hello: %s", e)
+	} else if fi.Size() != 2 {
+		t.Fatalf("size after truncate and close: got %d, want 2", fi.Size())
 	}
 	if n, e := fs.CopyFileRange(ctx, "/hello", 0, "/hello", 5, 5); e != 0 || n != 2 {
 		t.Fatalf("copyfilerange: %s %d", e, n)
@@ -218,6 +242,15 @@ func TestFileSystem(t *testing.T) {
 	if e := fs.Rename(ctx, "/hello", "/d/f", 0); e != 0 {
 		t.Fatalf("rename: %s", e)
 	}
+	if _, err := d.Seek(ctx, 0, io.SeekStart); err != nil {
+		t.Fatalf("seek /: %s", err)
+	}
+	if fis, e := d.Readdir(ctx, 0); e != 0 || len(fis) != 1 || fis[0].Name() != "d" {
+		t.Fatalf("readdir after seek: %s, %+v", e, fis)
+	}
+	if es, e := d.ReaddirPlus(ctx, 0); e != 0 || len(es) != 1 || string(es[0].Name) != "d" {
+		t.Fatalf("readdirplus after seek: %s, %+v", e, es)
+	}
 	if e := fs.Symlink(ctx, "d", "/sd"); e != 0 {
 		t.Fatalf("symlink: %s", e)
 	}
@@ -276,6 +309,38 @@ func TestFileSystem(t *testing.T) {
 	}
 	if _, err := fs.Stat(ctx, "/ttt/"); err != syscall.ENOENT {
 		t.Fatalf("stat /ttt/: %s", err)
+	}
+}
+
+func TestCopyFileRangeFlushesBufferedWrites(t *testing.T) {
+	fs := createTestFS(t)
+	ctx := meta.NewContext(1, 1, []uint32{2})
+	for _, file := range []struct{ path, data string }{
+		{"/src", "SRC"},
+		{"/dst", "abcde"},
+	} {
+		f, err := fs.Create(ctx, file.path, 0644, 0)
+		if err != 0 {
+			t.Fatalf("create %s: %s", file.path, err)
+		}
+		t.Cleanup(func() { _ = f.Close(ctx) })
+		if n, err := f.Write(ctx, []byte(file.data)); n != len(file.data) || err != 0 {
+			t.Fatalf("write %s: %d, %s", file.path, n, err)
+		}
+	}
+
+	if n, err := fs.CopyFileRange(ctx, "/src", 0, "/dst", 1, 3); n != 3 || err != 0 {
+		t.Fatalf("copy: got %d, %s, want 3 bytes and success", n, err)
+	}
+	dst, err := fs.Open(ctx, "/dst", meta.MODE_MASK_R)
+	if err != 0 {
+		t.Fatalf("open /dst: %s", err)
+	}
+	t.Cleanup(func() { _ = dst.Close(ctx) })
+	want := "aSRCe"
+	buf := make([]byte, len(want))
+	if n, err := dst.Read(ctx, buf); n != len(buf) || err != nil || string(buf) != want {
+		t.Fatalf("read /dst: got %q (%d bytes), %v, want %q", buf, n, err, want)
 	}
 }
 
@@ -715,7 +780,9 @@ func TestLastComponent(t *testing.T) {
 		}
 		_ = f.Close(owner)
 	}
-	for link, target := range map[string]string{"/lnd": "d", "/dang": "missing"} {
+	for link, target := range map[string]string{
+		"/lnd": "d", "/lnf": "f", "/dang": "missing", "/lnlocked": "nox/sub",
+	} {
 		if err := fs.Symlink(owner, target, link); err != 0 {
 			t.Fatal(err)
 		}
@@ -800,6 +867,15 @@ func TestLastComponent(t *testing.T) {
 		{`Rename(/, g)`, rename("/", "/g", 0), syscall.EBUSY},
 		{`Rename(f, /)`, rename("/f", "/", 0), syscall.EBUSY},
 		{`Clone(/, g)`, clone("/", "/g"), syscall.EINVAL},
+		// existing target
+		{`MkdirAll(d)`, mkdirAll("/d"), 0},
+		{`MkdirAll(lnd)`, mkdirAll("/lnd"), 0},
+		{`MkdirAll(f)`, mkdirAll("/f"), syscall.ENOTDIR},
+		{`MkdirAll(lnf)`, mkdirAll("/lnf"), syscall.ENOTDIR},
+		{`MkdirAll(dang)`, mkdirAll("/dang"), syscall.EEXIST},
+		{`MkdirAll0(f, existOK=false)`, func(ctx meta.Context) syscall.Errno {
+			return fs.MkdirAll0(ctx, "/f", 0777, 0, false)
+		}, syscall.EEXIST},
 		// "." and ".."
 		{`Rmr(d/.)`, rmr("/d/."), syscall.EINVAL},
 		{`Rmr(d/sub/..)`, rmr("/d/sub/.."), syscall.ENOTEMPTY},
@@ -824,12 +900,15 @@ func TestLastComponent(t *testing.T) {
 		{`Rmdir(f/..)`, rmdir("/f/.."), syscall.ENOTDIR},
 		{`Mkdir(f/.)`, mkdir("/f/."), syscall.ENOTDIR},
 		{`Mkdir(f/..)`, mkdir("/f/.."), syscall.ENOTDIR},
+		{`MkdirAll(f/x)`, mkdirAll("/f/x"), syscall.ENOTDIR},
 		{`Link(f, f/.)`, link("/f", "/f/."), syscall.ENOTDIR},
 		{`Symlink(x, f/.)`, symlink("/f/."), syscall.ENOTDIR},
 		{`Create(f/x/)`, create("/f/x/"), syscall.ENOTDIR},
 		{`Rename(f, f/x)`, rename("/f", "/f/x", 0), syscall.ENOTDIR},
 		{`Rename(f/.., g)`, rename("/f/..", "/g", 0), syscall.ENOTDIR},
 		// trailing slash
+		{`MkdirAll(f/)`, mkdirAll("/f/"), syscall.ENOTDIR},
+		{`MkdirAll(lnd/)`, mkdirAll("/lnd/"), 0},
 		{`Rmr(f/)`, rmr("/f/"), syscall.ENOTDIR},
 		{`Rmr(lnd/)`, rmr("/lnd/"), syscall.ENOTDIR},
 		{`Rename(f/, g)`, rename("/f/", "/g", 0), syscall.ENOTDIR},
@@ -891,6 +970,7 @@ func TestLastComponent(t *testing.T) {
 		{`Mkdir(now/.)`, mkdir("/now/."), syscall.EEXIST},
 		{`Rmdir(now/.)`, rmdir("/now/."), syscall.EINVAL},
 		{`Mkdir(now/new)`, mkdir("/now/new"), syscall.EACCES},
+		{`MkdirAll(lnlocked)`, mkdirAll("/lnlocked"), syscall.EEXIST},
 		{`Rmr(f/x)`, rmr("/f/x"), syscall.ENOTDIR},
 		{`Rmr(f/..)`, rmr("/f/.."), syscall.ENOTDIR},
 	} {
@@ -940,6 +1020,14 @@ func TestLastComponent(t *testing.T) {
 	}
 	if err := fs.Mkdir(other, "/nox/new", 0777, 0); err != 0 {
 		t.Fatalf("mkdir after granting ACL: %s", err)
+	}
+	noxDir, err := fs.Open(other, "/nox", 0)
+	if err != 0 {
+		t.Fatalf("open /nox after granting ACL: %s", err)
+	}
+	defer noxDir.Close(other)
+	if err := noxDir.Chmod(other, 0777); err != syscall.EPERM {
+		t.Fatalf("non-owner chmod on ACL dir: got %s, want %s", err, syscall.EPERM)
 	}
 }
 

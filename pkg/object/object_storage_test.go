@@ -107,7 +107,7 @@ func listAll(ctx context.Context, s ObjectStorage, prefix, marker string, limit 
 
 func setStorageClass(o ObjectStorage) string {
 	sc := getScStr(o)
-	if os, ok := o.(SupportTier); ok {
+	if os, ok := As[SupportTier](o); ok {
 		tiers := NewTiers(sc)
 		tiers[1] = Tier{ID: 1, Sc: sc}
 		if err := os.InitTiers(tiers); err != nil {

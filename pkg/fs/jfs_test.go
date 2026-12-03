@@ -95,12 +95,12 @@ func testUnsafeKeys(t *testing.T, s object.ObjectStorage) {
 	_, _, _, err = s.List(ctx, "../", "", "", "/", 10, true)
 	unsafe("List", err)
 	optional("Copy", s.Copy(ctx, "copied", bad))
-	if fs, ok := s.(object.FileSystem); ok {
+	if fs, ok := object.As[object.FileSystem](s); ok {
 		optional("Chmod", fs.Chmod(bad, 0755))
 		optional("Chown", fs.Chown(bad, "nobody", "nogroup"))
 		optional("Chtimes", fs.Chtimes(bad, time.Now()))
 	}
-	if ss, ok := s.(object.SupportSymlink); ok {
+	if ss, ok := object.As[object.SupportSymlink](s); ok {
 		optional("Symlink", ss.Symlink("x/x.txt", bad))
 		_, err = ss.Readlink(bad)
 		optional("Readlink", err)
@@ -211,7 +211,7 @@ func testFileSystem(t *testing.T, s object.ObjectStorage) {
 		t.Fatalf("testKeysEqual fail: %s", err)
 	}
 
-	if ss, ok := s.(object.SupportSymlink); ok {
+	if ss, ok := object.As[object.SupportSymlink](s); ok {
 		// a< a- < a/ < a0    <    b< b- < b/ < b0
 		_ = s.Put(ctx, "a-", bytes.NewReader([]byte{}))
 		_ = s.Put(ctx, "a0", bytes.NewReader([]byte{}))
@@ -317,5 +317,23 @@ func TestJFS(t *testing.T) {
 	defer r.Close()
 	if data, err := io.ReadAll(r); err != nil || string(data) != "hello" {
 		t.Fatalf("read %q: %v", data, err)
+	}
+
+	jfsFS, ok := object.As[object.FileSystem](vol)
+	if !ok {
+		t.Fatalf("jfs should implement FileSystem")
+	}
+	for _, tc := range []struct {
+		owner string
+		group string
+	}{
+		{"4294967296", "0"},
+		{"0", "4294967296"},
+		{"-2", "0"},
+		{"0", "-4294967296"},
+	} {
+		if err := jfsFS.Chown("d/f", tc.owner, tc.group); err == nil || !strings.Contains(err.Error(), "not found") {
+			t.Fatalf("Chown(%q, %q) = %v, want not found error", tc.owner, tc.group, err)
+		}
 	}
 }

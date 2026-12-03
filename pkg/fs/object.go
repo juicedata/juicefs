@@ -112,8 +112,8 @@ func (h *storageHolder) Restore(ctx context.Context, key string, days int32) err
 	return h.current().Restore(ctx, key, days)
 }
 
-func (h *storageHolder) Shutdown() {
-	object.Shutdown(h.current())
+func (h *storageHolder) Unwrap() object.ObjectStorage {
+	return h.current()
 }
 
 // NewReloadableStorage creates object storage and recreates it when storage settings change on reload.

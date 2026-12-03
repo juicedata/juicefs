@@ -1637,6 +1637,9 @@ public class JuiceFileSystemImpl extends FileSystem {
           throw new FileNotFoundException("one of srcs is missing");
         }
       }
+      if (r == EINVAL) {
+        throw new HadoopIllegalArgumentException("concat: sources must be distinct regular files other than the target " + normalizePath(dst));
+      }
       throw error(r, dst);
     }
   }

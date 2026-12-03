@@ -53,6 +53,7 @@ const (
 	nlocks         = 1024
 	maxSymCacheNum = int32(10000)
 	unknownUsage   = -1
+	maxFileSize    = ChunkSize << 31
 )
 
 var (
@@ -2127,16 +2128,21 @@ func (m *baseMeta) Open(ctx Context, inode Ino, flags uint32, attr *Attr) (st sy
 	if m.conf.ReadOnly && flags&(syscall.O_WRONLY|syscall.O_RDWR|syscall.O_TRUNC|syscall.O_APPEND) != 0 {
 		return syscall.EROFS
 	}
+	if attr == nil {
+		attr = &Attr{}
+	}
+	var cached bool
 	defer func() {
 		if st == 0 {
 			m.touchAtime(ctx, inode, attr)
+		} else if cached {
+			_ = m.Close(ctx, inode)
 		}
 	}()
 	if m.conf.OpenCache > 0 && m.of.OpenCheck(inode, attr) {
-		return 0
-	}
-	// attr may be valid, see fs.Open()
-	if attr != nil && !attr.Full {
+		cached = true
+	} else if !attr.Full {
+		// attr may be valid, see fs.Open()
 		if st = m.GetAttr(ctx, inode, attr); st != 0 {
 			return
 		}
@@ -2171,7 +2177,9 @@ func (m *baseMeta) Open(ctx Context, inode Ino, flags uint32, attr *Attr) (st sy
 			return syscall.EPERM
 		}
 	}
-	m.of.Open(inode, attr)
+	if !cached {
+		m.of.Open(inode, attr)
+	}
 	return 0
 }
 
@@ -2287,6 +2295,9 @@ func (m *baseMeta) Write(ctx Context, inode Ino, indx uint32, off uint32, slice 
 }
 
 func (m *baseMeta) Truncate(ctx Context, inode Ino, flags uint8, length uint64, attr *Attr, skipPermCheck bool) syscall.Errno {
+	if length >= maxFileSize {
+		return syscall.EFBIG
+	}
 	defer m.timeit("Truncate", time.Now())
 	f := m.of.find(inode)
 	if f != nil {
@@ -2321,6 +2332,9 @@ func (m *baseMeta) Fallocate(ctx Context, inode Ino, mode uint8, off uint64, siz
 	}
 	if size == 0 {
 		return syscall.EINVAL
+	}
+	if off >= maxFileSize || size >= maxFileSize-off {
+		return syscall.EFBIG
 	}
 	defer m.timeit("Fallocate", time.Now())
 	f := m.of.find(inode)
@@ -3329,6 +3343,7 @@ func (m *baseMeta) CleanupTrashBefore(ctx Context, edge time.Time, increProgress
 	}
 
 	concurrent := make(chan int, backgroundDeleteThreads)
+	var failed syscall.Errno
 	for len(entries) > 0 {
 		if ctx.Canceled() {
 			return errno(ctx.Err())
@@ -3343,18 +3358,23 @@ func (m *baseMeta) CleanupTrashBefore(ctx Context, edge time.Time, increProgress
 		if !ts.Before(edge) {
 			break
 		}
-		if st = m.emptyDir(ctx, e.Inode, true, &count, concurrent); st != 0 {
+		entries = entries[1:]
+		// emptyDir cancels ctx on failure; keep that within this subTrash.
+		sCtx := WrapWithCancel(ctx, ctx.Pid(), ctx.Uid(), ctx.Gids())
+		st = m.emptyDir(sCtx, e.Inode, true, &count, concurrent)
+		sCtx.Cancel()
+		if st != 0 {
 			if st != syscall.ETIMEDOUT && st != syscall.EINTR {
 				logger.Warnf("empty subTrash %d/%s: %s", e.Inode, e.Name, st)
 			}
-		} else {
-			entries = entries[1:]
-			if st = m.en.doRmdir(ctx, TrashInode, string(e.Name), nil, nil); st != 0 {
-				logger.Warnf("rmdir subTrash %s: %s", e.Name, st)
+			if failed == 0 {
+				failed = st
 			}
+		} else if st = m.en.doRmdir(ctx, TrashInode, string(e.Name), nil, nil); st != 0 {
+			logger.Warnf("rmdir subTrash %s: %s", e.Name, st)
 		}
 	}
-	return 0
+	return failed
 }
 
 func (m *baseMeta) scanTrashFiles(ctx Context, scan trashFileScan) error {
@@ -3728,7 +3748,12 @@ func (m *baseMeta) mergeAttr(ctx Context, inode Ino, set uint16, cur, attr *Attr
 		}
 	}
 	if set&SetAttrMode != 0 {
-		if m.checkPermission(ctx) && ctx.Uid() != 0 && (attr.Mode&02000) != 0 {
+		// Allow non-owner only when kernel write clears SUID/SGID on a regular file (including idempotent retries).
+		if ctx.Uid() != 0 && ctx.Uid() != cur.Uid &&
+			(cur.Typ != TypeFile || cur.Mode&01777 != attr.Mode&01777 || attr.Mode&^cur.Mode != 0) {
+			return nil, syscall.EPERM
+		}
+		if m.checkPermission(ctx) && ctx.Uid() == cur.Uid && ctx.Uid() != 0 && (attr.Mode&02000) != 0 {
 			if !containsGid(ctx, cur.Gid) {
 				attr.Mode &= 05777
 			}
@@ -3739,10 +3764,6 @@ func (m *baseMeta) mergeAttr(ctx Context, inode Ino, set uint16, cur, attr *Attr
 			dirtyAttr.Mode = attr.Mode&07000 | rule.GetMode()
 			changed = true
 		} else if attr.Mode != cur.Mode {
-			if ctx.Uid() != 0 && ctx.Uid() != cur.Uid &&
-				(cur.Mode&01777 != attr.Mode&01777 || attr.Mode&02000 > cur.Mode&02000 || attr.Mode&04000 > cur.Mode&04000) {
-				return nil, syscall.EPERM
-			}
 			dirtyAttr.Mode = attr.Mode
 			changed = true
 		}

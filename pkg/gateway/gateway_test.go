@@ -26,6 +26,7 @@ import (
 	"os"
 	"path"
 	"path/filepath"
+	"reflect"
 	"runtime"
 	"sync"
 	"syscall"
@@ -1244,4 +1245,113 @@ func TestDeleteObjects(t *testing.T) {
 			t.Fatalf("stat /b: got %s, want ENOENT", eno)
 		}
 	})
+}
+
+func TestMultipartListing(t *testing.T) {
+	jfsObj, _, bucket := newTestGateway(t, Config{})
+	ctx := context.Background()
+
+	var uploadID string
+	for _, key := range []string{"a/b/c", "a/b/d", "a/c/e", "a/direct", "a/direct", "p/sub::1", "p/sub::2", "other/x", ". photos", ". videos"} {
+		id, err := jfsObj.NewMultipartUpload(ctx, bucket, key, minio.ObjectOptions{})
+		if err != nil {
+			t.Fatalf("NewMultipartUpload %s: %s", key, err)
+		}
+		if key == "a/direct" {
+			uploadID = id
+		}
+	}
+
+	uploadCases := []struct {
+		prefix, delim string
+		maxUploads    int
+		wantUploads   int
+		wantPrefixes  []string
+		wantTruncated bool
+	}{
+		{"a/", "/", 100, 2, []string{"a/b/", "a/c/"}, false},
+		{"p/", "::", 1, 0, []string{"p/sub::"}, false},
+		{"a/", "", 0, 0, nil, false},
+		{"a/", "", -1, 0, nil, false},
+	}
+	for _, tc := range uploadCases {
+		res, err := jfsObj.ListMultipartUploads(ctx, bucket, tc.prefix, "", "", tc.delim, tc.maxUploads)
+		if err != nil {
+			t.Fatalf("ListMultipartUploads(%q, %q, %d): %s", tc.prefix, tc.delim, tc.maxUploads, err)
+		}
+		if len(res.Uploads) != tc.wantUploads || !reflect.DeepEqual(res.CommonPrefixes, tc.wantPrefixes) || res.IsTruncated != tc.wantTruncated {
+			t.Fatalf("ListMultipartUploads(%q, %q, %d) = (uploads=%d, prefixes=%v, truncated=%v), want (%d, %v, %v)",
+				tc.prefix, tc.delim, tc.maxUploads, len(res.Uploads), res.CommonPrefixes, res.IsTruncated, tc.wantUploads, tc.wantPrefixes, tc.wantTruncated)
+		}
+	}
+
+	var gotPrefixes, gotUploads []string
+	for keyMarker, idMarker, page := "", "", 0; ; page++ {
+		if page > 10 {
+			t.Fatalf("pagination did not terminate: prefixes=%v uploads=%v", gotPrefixes, gotUploads)
+		}
+		res, err := jfsObj.ListMultipartUploads(ctx, bucket, "a/", keyMarker, idMarker, "/", 1)
+		if err != nil {
+			t.Fatalf("ListMultipartUploads page %d: %s", page, err)
+		}
+		gotPrefixes = append(gotPrefixes, res.CommonPrefixes...)
+		for _, u := range res.Uploads {
+			gotUploads = append(gotUploads, u.Object)
+		}
+		if !res.IsTruncated {
+			break
+		}
+		keyMarker, idMarker = res.NextKeyMarker, res.NextUploadIDMarker
+	}
+	if !reflect.DeepEqual(gotPrefixes, []string{"a/b/", "a/c/"}) || !reflect.DeepEqual(gotUploads, []string{"a/direct", "a/direct"}) {
+		t.Fatalf("paginated listing got prefixes=%v uploads=%v", gotPrefixes, gotUploads)
+	}
+
+	t.Run("SpaceDelimiterPagination", func(t *testing.T) {
+		page, err := jfsObj.ListMultipartUploads(ctx, bucket, "", "", "", " ", 1)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !page.IsTruncated || page.NextKeyMarker != ". photos" || page.NextUploadIDMarker != "" || !reflect.DeepEqual(page.CommonPrefixes, []string{". "}) {
+			t.Fatalf("first page got prefixes=%q, truncated=%v, next key=%q, next upload ID=%q",
+				page.CommonPrefixes, page.IsTruncated, page.NextKeyMarker, page.NextUploadIDMarker)
+		}
+
+		page, err = jfsObj.ListMultipartUploads(ctx, bucket, "", page.NextKeyMarker, page.NextUploadIDMarker, " ", 1)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(page.CommonPrefixes) != 0 || len(page.Uploads) != 1 || page.Uploads[0].Object != "a/b/c" {
+			t.Fatalf("second page got prefixes=%q, uploads=%v, want upload a/b/c", page.CommonPrefixes, page.Uploads)
+		}
+	})
+
+	data := []byte("part")
+	for _, num := range []int{1, 2} {
+		if _, err := jfsObj.PutObjectPart(ctx, bucket, "a/direct", uploadID, num, newTestPutObjReader(t, bytes.NewReader(data), data), minio.ObjectOptions{}); err != nil {
+			t.Fatalf("PutObjectPart %d: %s", num, err)
+		}
+	}
+
+	partCases := []struct {
+		marker, maxParts int
+		wantParts        int
+		wantTruncated    bool
+		wantNextMarker   int
+	}{
+		{0, 0, 0, false, 0},
+		{0, -1, 0, false, 0},
+		{0, 1, 1, true, 1},
+		{1, 1, 1, false, 0},
+	}
+	for _, tc := range partCases {
+		res, err := jfsObj.ListObjectParts(ctx, bucket, "a/direct", uploadID, tc.marker, tc.maxParts, minio.ObjectOptions{})
+		if err != nil {
+			t.Fatalf("ListObjectParts(marker=%d, max=%d): %s", tc.marker, tc.maxParts, err)
+		}
+		if len(res.Parts) != tc.wantParts || res.IsTruncated != tc.wantTruncated || res.NextPartNumberMarker != tc.wantNextMarker {
+			t.Fatalf("ListObjectParts(marker=%d, max=%d) = (parts=%d, truncated=%v, next=%d), want (%d, %v, %d)",
+				tc.marker, tc.maxParts, len(res.Parts), res.IsTruncated, res.NextPartNumberMarker, tc.wantParts, tc.wantTruncated, tc.wantNextMarker)
+		}
+	}
 }

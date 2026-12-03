@@ -1210,6 +1210,17 @@ func (n *jfsObjects) ListMultipartUploads(ctx context.Context, bucket string, pr
 	if err = n.checkBucket(ctx, bucket); err != nil {
 		return
 	}
+	if maxUploads < 0 {
+		maxUploads = 0
+	}
+	lmi.Prefix = prefix
+	lmi.KeyMarker = keyMarker
+	lmi.UploadIDMarker = uploadIDMarker
+	lmi.MaxUploads = maxUploads
+	lmi.Delimiter = delimiter
+	if maxUploads == 0 {
+		return lmi, nil
+	}
 	f, eno := n.fs.Open(mctx, n.tpath(bucket, "uploads"), 0)
 	if eno != 0 {
 		return // no found
@@ -1220,11 +1231,6 @@ func (n *jfsObjects) ListMultipartUploads(ctx context.Context, bucket string, pr
 		err = jfsToObjectErr(ctx, eno, bucket)
 		return
 	}
-	lmi.Prefix = prefix
-	lmi.KeyMarker = keyMarker
-	lmi.UploadIDMarker = uploadIDMarker
-	lmi.MaxUploads = maxUploads
-	lmi.Delimiter = delimiter
 	commPrefixSet := make(map[string]struct{})
 	for _, p := range parents {
 		f, eno := n.fs.Open(mctx, n.tpath(bucket, "uploads", string(p.Name)), 0)
@@ -1250,15 +1256,17 @@ func (n *jfsObjects) ListMultipartUploads(ctx context.Context, bucket string, pr
 				continue
 			}
 			object := string(object_)
-			if strings.HasPrefix(object, prefix) {
-				if keyMarker != "" && object+uploadID > keyMarker+uploadIDMarker || keyMarker == "" {
-					lmi.Uploads = append(lmi.Uploads, minio.MultipartInfo{
-						Object:    object,
-						UploadID:  uploadID,
-						Initiated: time.Unix(e.Attr.Atime, int64(e.Attr.Atimensec)),
-					})
-				}
+			if !strings.HasPrefix(object, prefix) {
+				continue
 			}
+			if keyMarker != "" && (object < keyMarker || (object == keyMarker && (uploadIDMarker == "" || uploadID <= uploadIDMarker))) {
+				continue
+			}
+			lmi.Uploads = append(lmi.Uploads, minio.MultipartInfo{
+				Object:    object,
+				UploadID:  uploadID,
+				Initiated: time.Unix(e.Attr.Atime, int64(e.Attr.Atimensec)),
+			})
 		}
 	}
 
@@ -1270,23 +1278,34 @@ func (n *jfsObjects) ListMultipartUploads(ctx context.Context, bucket string, pr
 		}
 	})
 
+	var lastKey, lastUploadID string
 	if delimiter != "" {
 		var tmp []minio.MultipartInfo
 		for _, info := range lmi.Uploads {
-			if maxUploads == 0 {
-				lmi.IsTruncated = true
-				break
-			}
-			index := strings.Index(strings.TrimPrefix(info.Object, prefix), delimiter)
+			suffix := strings.TrimPrefix(info.Object, prefix)
+			index := strings.Index(suffix, delimiter)
 			if index == -1 {
+				if maxUploads == 0 {
+					lmi.IsTruncated = true
+					break
+				}
 				tmp = append(tmp, info)
+				lastKey, lastUploadID = info.Object, info.UploadID
 				maxUploads--
 			} else {
-				commPrefix := info.Object[:index+1]
+				commPrefix := prefix + suffix[:index+len(delimiter)]
+				if keyMarker != "" && commPrefix <= keyMarker {
+					continue
+				}
 				if _, ok := commPrefixSet[commPrefix]; ok {
 					continue
 				}
+				if maxUploads == 0 {
+					lmi.IsTruncated = true
+					break
+				}
 				commPrefixSet[commPrefix] = struct{}{}
+				lastKey, lastUploadID = info.Object, ""
 				maxUploads--
 			}
 		}
@@ -1295,14 +1314,20 @@ func (n *jfsObjects) ListMultipartUploads(ctx context.Context, bucket string, pr
 			lmi.CommonPrefixes = append(lmi.CommonPrefixes, prefix)
 		}
 		sort.Strings(lmi.CommonPrefixes)
-	} else if len(lmi.Uploads) > maxUploads {
-		lmi.IsTruncated = true
-		lmi.Uploads = lmi.Uploads[:maxUploads]
+	} else {
+		if len(lmi.Uploads) > maxUploads {
+			lmi.IsTruncated = true
+			lmi.Uploads = lmi.Uploads[:maxUploads]
+		}
+		if len(lmi.Uploads) != 0 {
+			last := lmi.Uploads[len(lmi.Uploads)-1]
+			lastKey, lastUploadID = last.Object, last.UploadID
+		}
 	}
 
-	if len(lmi.Uploads) != 0 {
-		lmi.NextKeyMarker = lmi.Uploads[len(lmi.Uploads)-1].Object
-		lmi.NextUploadIDMarker = lmi.Uploads[len(lmi.Uploads)-1].UploadID
+	if lmi.IsTruncated {
+		lmi.NextKeyMarker = lastKey
+		lmi.NextUploadIDMarker = lastUploadID
 	}
 	return lmi, jfsToObjectErr(ctx, err, bucket)
 }
@@ -1322,6 +1347,17 @@ func (n *jfsObjects) ListObjectParts(ctx context.Context, bucket, object, upload
 	if err = n.checkUploadIDExists(ctx, bucket, object, uploadID); err != nil {
 		return result, err
 	}
+	if maxParts < 0 {
+		maxParts = 0
+	}
+	result.Bucket = bucket
+	result.Object = object
+	result.UploadID = uploadID
+	result.PartNumberMarker = partNumberMarker
+	result.MaxParts = maxParts
+	if maxParts == 0 {
+		return result, nil
+	}
 	f, e := n.fs.Open(mctx, n.upath(bucket, uploadID), 0)
 	if e != 0 {
 		err = jfsToObjectErr(ctx, e, bucket, object, uploadID)
@@ -1333,11 +1369,6 @@ func (n *jfsObjects) ListObjectParts(ctx context.Context, bucket, object, upload
 		err = jfsToObjectErr(ctx, e, bucket, object, uploadID)
 		return
 	}
-	result.Bucket = bucket
-	result.Object = object
-	result.UploadID = uploadID
-	result.PartNumberMarker = partNumberMarker
-	result.MaxParts = maxParts
 	for _, entry := range entries {
 		num, er := strconv.Atoi(string(entry.Name))
 		if er == nil && num > partNumberMarker {

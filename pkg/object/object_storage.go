@@ -492,10 +492,15 @@ type SupportTier interface {
 
 // InitStorageTiers applies tiers and warns if explicitly configured tiers cannot be set.
 func InitStorageTiers(storage ObjectStorage, tiers Tiers) {
-	if tierStorage, ok := storage.(SupportTier); ok {
+	if storage == nil {
+		return
+	}
+	if tierStorage, ok := As[SupportTier](storage); ok {
 		if err := tierStorage.InitTiers(tiers); err != nil && hasConfiguredTiers(tiers) {
 			logger.Warnf("Set storage tier: %s", err)
 		}
+	} else if hasConfiguredTiers(tiers) {
+		logger.Warnf("Set storage tier: %s", notSupported)
 	}
 }
 

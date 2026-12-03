@@ -51,6 +51,8 @@ type Ino = meta.Ino
 type Attr = meta.Attr
 type LogContext = vfs.LogContext
 
+const maxFileSize = meta.ChunkSize << 31
+
 func IsExist(err error) bool {
 	return err == syscall.EEXIST || err == syscall.EACCES || err == syscall.EPERM
 }
@@ -328,6 +330,14 @@ func (fs *FileSystem) InvalidateAttr(ino Ino) {
 	delete(fs.attrs, ino)
 }
 
+func (fs *FileSystem) UpdateLength(inode Ino, attr *Attr) {
+	if attr.Full && attr.Typ == meta.TypeFile {
+		if length := fs.writer.GetLength(inode); length > attr.Length {
+			attr.Length = length
+		}
+	}
+}
+
 func (fs *FileSystem) log(ctx LogContext, format string, args ...interface{}) {
 	used := ctx.Duration()
 	fs.opsDurationsHistogram.Observe(used.Seconds())
@@ -563,10 +573,21 @@ func (fs *FileSystem) MkdirAll0(ctx meta.Context, p string, mode uint16, umask u
 			err = fs.Mkdir(ctx, p, mode, umask)
 		}
 	}
-	if existOK && err == syscall.EEXIST {
-		err = 0
+	if !existOK || err != syscall.EEXIST {
+		return err
 	}
-	return err
+	fi, statErr := fs.Stat(ctx, p)
+	if statErr != 0 {
+		if statErr == syscall.ENOENT || statErr == syscall.EACCES {
+			// A symlink still occupies the destination if its target is missing or inaccessible.
+			return err
+		}
+		return statErr
+	}
+	if !fi.IsDir() {
+		return syscall.ENOTDIR
+	}
+	return 0
 }
 
 func (fs *FileSystem) Unlink(ctx meta.Context, p string) (err syscall.Errno) {
@@ -859,7 +880,15 @@ func (fs *FileSystem) Truncate(ctx meta.Context, path string, length uint64) (er
 	if fi.IsDir() {
 		return syscall.EISDIR
 	}
+	if err = fs.writer.Flush(ctx, fi.inode); err != 0 {
+		return
+	}
 	err = fs.m.Truncate(ctx, fi.inode, 0, length, nil, false)
+	if err == 0 {
+		fs.writer.Truncate(fi.inode, length)
+		fs.reader.Truncate(fi.inode, length)
+		fs.InvalidateAttr(fi.inode)
+	}
 	return
 }
 
@@ -878,14 +907,35 @@ func (fs *FileSystem) CopyFileRange(ctx meta.Context, src string, soff uint64, d
 	if err != 0 {
 		return
 	}
+	if err = fs.FlushFile(ctx, sfi.inode); err != 0 {
+		return
+	}
+	if err = fs.FlushFile(ctx, dfi.inode); err != 0 {
+		return
+	}
 	err = fs.m.CopyFileRange(ctx, sfi.inode, soff, dfi.inode, doff, size, 0, &written, nil)
+	if err == 0 && written > 0 {
+		fs.reader.Invalidate(dfi.inode, doff, written)
+		fs.InvalidateAttr(dfi.inode)
+	}
 	return
 }
+
+const (
+	xattrMaxName = 255
+	xattrMaxSize = 65536
+)
 
 func (fs *FileSystem) SetXattr(ctx meta.Context, p string, name string, value []byte, flags uint32) (err syscall.Errno) {
 	defer trace.StartRegion(context.TODO(), "fs.SetXattr").End()
 	l := vfs.NewLogContext(ctx)
 	defer func() { fs.log(l, "SetXAttr (%s,%s,%d,%d): %s", p, name, len(value), flags, errstr(err)) }()
+	if name == "" || len(name) > xattrMaxName {
+		return syscall.ERANGE
+	}
+	if len(value) > xattrMaxSize {
+		return syscall.E2BIG
+	}
 	fi, err := fs.resolve(ctx, p, true)
 	if err != 0 {
 		return
@@ -898,6 +948,9 @@ func (fs *FileSystem) GetXattr(ctx meta.Context, p string, name string) (result 
 	defer trace.StartRegion(context.TODO(), "fs.GetXattr").End()
 	l := vfs.NewLogContext(ctx)
 	defer func() { fs.log(l, "GetXattr (%s,%s): (%d,%s)", p, name, len(result), errstr(err)) }()
+	if name == "" || len(name) > xattrMaxName {
+		return nil, syscall.ERANGE
+	}
 	fi, err := fs.resolve(ctx, p, true)
 	if err != 0 {
 		return
@@ -922,6 +975,9 @@ func (fs *FileSystem) RemoveXattr(ctx meta.Context, p string, name string) (err 
 	defer trace.StartRegion(context.TODO(), "fs.RemoveXattr").End()
 	l := vfs.NewLogContext(ctx)
 	defer func() { fs.log(l, "RemoveXattr (%s,%s): %s", p, name, errstr(err)) }()
+	if name == "" {
+		return syscall.ERANGE
+	}
 	fi, err := fs.resolve(ctx, p, true)
 	if err != 0 {
 		return
@@ -1309,6 +1365,11 @@ func (fs *FileSystem) Create(ctx meta.Context, p string, mode uint16, umask uint
 	return
 }
 
+// FlushFile commits writes buffered by this filesystem for inode.
+func (fs *FileSystem) FlushFile(ctx meta.Context, inode Ino) syscall.Errno {
+	return fs.writer.Flush(ctx, inode)
+}
+
 func (fs *FileSystem) Flush() error {
 	buffer := fs.logBuffer
 	if buffer != nil {
@@ -1413,10 +1474,8 @@ func (fs *FileSystem) HandleQuota(ctx meta.Context, key string, cmd uint8, capac
 		qkey = key
 	} else {
 		qkey = ""
-		if cmd == meta.QuotaList {
+		if cmd == meta.QuotaList || cmd == meta.QuotaCheck {
 			qtype = meta.AllQuotaType
-		} else if cmd == meta.QuotaCheck {
-			qtype = meta.UserQuotaType
 		} else {
 			return nil, syscall.EINVAL
 		}
@@ -1546,12 +1605,16 @@ func (f *File) Utime2(ctx meta.Context, atimeSec, atimeNSec, mtimeSec, mtimeNsec
 	return
 }
 
-func (f *File) Seek(ctx meta.Context, offset int64, whence int) (int64, error) {
+func (f *File) Seek(ctx meta.Context, offset int64, whence int) (off int64, err error) {
 	defer trace.StartRegion(context.TODO(), "fs.Seek").End()
 	l := vfs.NewLogContext(ctx)
-	defer func() { f.fs.log(l, "Seek (%s,%d,%d): %d", f.path, offset, whence, f.offset) }()
+	defer func() { f.fs.log(l, "Seek (%s,%d,%d): %d", f.path, offset, whence, off) }()
 	f.Lock()
 	defer f.Unlock()
+	if f.info.IsDir() {
+		// Read the directory again after seek, like rewinddir.
+		f.dircache, f.entries = nil, nil
+	}
 	switch whence {
 	case io.SeekStart:
 		f.offset = offset
@@ -1645,6 +1708,13 @@ func (f *File) Pwrite(ctx meta.Context, b []byte, offset int64) (n int, err sysc
 }
 
 func (f *File) pwrite(ctx meta.Context, b []byte, offset int64) (n int, err syscall.Errno) {
+	size := len(b)
+	if offset < 0 {
+		return 0, syscall.EINVAL
+	}
+	if offset >= maxFileSize || int64(size) >= maxFileSize-offset {
+		return 0, syscall.EFBIG
+	}
 	if f.wdata == nil {
 		f.wdata = f.fs.writer.Open(f.inode, uint64(f.info.Size()), f.info.attr.Tier)
 	}
@@ -1654,11 +1724,11 @@ func (f *File) pwrite(ctx meta.Context, b []byte, offset int64) (n int, err sysc
 		f.wdata = nil
 		return
 	}
-	if offset+int64(len(b)) > int64(f.info.attr.Length) {
-		f.info.attr.Length = uint64(offset + int64(len(b)))
+	if end := offset + int64(size); end > int64(f.info.attr.Length) {
+		f.info.attr.Length = uint64(end)
 	}
-	f.fs.writtenSizeHistogram.Observe(float64(len(b)))
-	return len(b), 0
+	f.fs.writtenSizeHistogram.Observe(float64(size))
+	return size, 0
 }
 
 func (f *File) Truncate(ctx meta.Context, length uint64) (err syscall.Errno) {
@@ -1675,7 +1745,6 @@ func (f *File) Truncate(ctx meta.Context, length uint64) (err syscall.Errno) {
 	}
 	err = f.fs.m.Truncate(ctx, f.inode, 0, length, nil, false)
 	if err == 0 {
-		_ = f.fs.m.InvalidateChunkCache(ctx, f.inode, uint32(((length - 1) >> meta.ChunkBits)))
 		f.fs.writer.Truncate(f.inode, length)
 		f.fs.reader.Truncate(f.inode, length)
 		f.info.attr.Length = length
@@ -1717,15 +1786,17 @@ func (f *File) Close(ctx meta.Context) (err syscall.Errno) {
 	defer func() { f.fs.log(l, "Close (%s): %s", f.path, errstr(err)) }()
 	f.Lock()
 	defer f.Unlock()
+	// A file opened without flags can still be read, so its reader needs
+	// closing even though it was never opened in the metadata engine.
+	if f.rdata != nil {
+		rdata := f.rdata
+		f.rdata = nil
+		time.AfterFunc(time.Second, func() {
+			rdata.Close(meta.Background())
+		})
+	}
 	if f.flags != 0 && !f.info.IsDir() {
 		f.offset = 0
-		if f.rdata != nil {
-			rdata := f.rdata
-			f.rdata = nil
-			time.AfterFunc(time.Second, func() {
-				rdata.Close(meta.Background())
-			})
-		}
 		if f.wdata != nil {
 			err = f.wdata.Close(meta.Background())
 			f.fs.InvalidateAttr(f.inode)

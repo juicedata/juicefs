@@ -18,18 +18,47 @@ package fs
 
 import (
 	"context"
+	"errors"
 	"io"
 	"io/fs"
 	"net/http"
 	"net/http/httptest"
 	_ "net/http/pprof"
 	"os"
+	"slices"
 	"strings"
+	"sync/atomic"
+	"syscall"
 	"testing"
+	"time"
 
 	"github.com/juicedata/juicefs/pkg/meta"
 	"github.com/juicedata/juicefs/pkg/utils"
+	"github.com/juicedata/juicefs/pkg/vfs"
+	"golang.org/x/net/webdav"
 )
+
+// countingReader tracks file readers that are opened but not yet closed.
+type countingReader struct {
+	vfs.DataReader
+	opened, open atomic.Int64
+}
+
+func (r *countingReader) Open(inode meta.Ino, length uint64) vfs.FileReader {
+	r.opened.Add(1)
+	r.open.Add(1)
+	return &countingFileReader{r.DataReader.Open(inode, length), r}
+}
+
+type countingFileReader struct {
+	vfs.FileReader
+	r *countingReader
+}
+
+func (f *countingFileReader) Close(ctx meta.Context) {
+	f.r.open.Add(-1)
+	f.FileReader.Close(ctx)
+}
 
 func TestWebdav(t *testing.T) {
 	jfs := createTestFS(t)
@@ -94,6 +123,195 @@ func TestWebdav(t *testing.T) {
 	}
 }
 
+func TestWebdavPermissions(t *testing.T) {
+	jfs := createTestFS(t)
+	owner := meta.NewContext(1, 2000, []uint32{2000})
+	user := meta.NewContext(1, 1000, []uint32{1000})
+	dav := &webdavFS{ctx: user, fs: jfs}
+
+	for _, tc := range []struct {
+		name string
+		mode uint16
+		flag int
+		want error
+	}{
+		{"private", 0600, os.O_RDONLY, syscall.EACCES},
+		{"readable", 0644, os.O_RDONLY, nil},
+		{"write-only-read", 0622, os.O_RDONLY, syscall.EACCES},
+		{"write-only-write", 0622, os.O_WRONLY, nil},
+		{"read-only-write", 0644, os.O_WRONLY, syscall.EACCES},
+		{"read-only-readwrite", 0644, os.O_RDWR, syscall.EACCES},
+		{"readwrite", 0666, os.O_RDWR, nil},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			name := "/" + tc.name
+			f, err := jfs.Create(owner, name, tc.mode, 0)
+			if err != 0 {
+				t.Fatal(err)
+			}
+			if err := f.Close(owner); err != 0 {
+				t.Fatal(err)
+			}
+
+			file, openErr := dav.OpenFile(context.Background(), name, tc.flag, 0)
+			if openErr == nil {
+				if err := file.Close(); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if !errors.Is(openErr, tc.want) {
+				t.Fatalf("OpenFile(%s, %d): got %v, want %v", name, tc.flag, openErr, tc.want)
+			}
+		})
+	}
+
+	t.Run("supplementary-group", func(t *testing.T) {
+		name := "/group-readable"
+		f, err := jfs.Create(owner, name, 0640, 0)
+		if err != 0 {
+			t.Fatal(err)
+		}
+		if err := f.Chown(meta.Background(), 2000, 2000); err != 0 {
+			t.Fatal(err)
+		}
+		if err := f.Close(owner); err != 0 {
+			t.Fatal(err)
+		}
+		if _, openErr := dav.OpenFile(context.Background(), name, os.O_RDONLY, 0); !errors.Is(openErr, syscall.EACCES) {
+			t.Fatalf("OpenFile without supplementary group: got %v, want EACCES", openErr)
+		}
+		davSup := &webdavFS{ctx: meta.NewContext(1, 1000, []uint32{1000, 2000}), fs: jfs}
+		file, openErr := davSup.OpenFile(context.Background(), name, os.O_RDONLY, 0)
+		if openErr != nil {
+			t.Fatalf("OpenFile with supplementary group: got %v, want nil", openErr)
+		}
+		if err := file.Close(); err != nil {
+			t.Fatal(err)
+		}
+
+		handler := newWebdavHandler(jfs, WebdavConfig{})
+		h, _ := handler.(*http.ServeMux).Handler(httptest.NewRequest(http.MethodGet, "/", nil))
+		hfs := h.(*indexHandler).Handler.FileSystem.(*webdavFS)
+		gids := hfs.ctx.Gids()
+		primaryGID := uint32(utils.GetCurrentGID())
+		if len(gids) == 0 || gids[0] != primaryGID {
+			t.Fatalf("newWebdavHandler primary gid: got %v, want %d first", gids, primaryGID)
+		}
+		groups, gerr := os.Getgroups()
+		if gerr != nil {
+			return
+		}
+		var supGID uint32
+		var hasSup bool
+		for _, g := range groups {
+			gid := uint32(g)
+			if !slices.Contains(gids, gid) {
+				t.Fatalf("newWebdavHandler gids %v missing supplementary group %d", gids, gid)
+			}
+			if !hasSup && gid != primaryGID {
+				supGID = gid
+				hasSup = true
+			}
+		}
+		if hasSup && utils.GetCurrentUID() != 0 {
+			otherUID := uint32(utils.GetCurrentUID()) + 1
+			if otherUID == 0 {
+				otherUID = 1
+			}
+			other := meta.NewContext(1, otherUID, []uint32{supGID})
+			sf, errno := jfs.Create(other, "/sup-get", 0640, 0)
+			if errno != 0 {
+				t.Fatal(errno)
+			}
+			if errno := sf.Chown(meta.Background(), otherUID, supGID); errno != 0 {
+				t.Fatal(errno)
+			}
+			if _, errno := sf.Write(other, []byte("ok")); errno != 0 {
+				t.Fatal(errno)
+			}
+			if errno := sf.Close(other); errno != 0 {
+				t.Fatal(errno)
+			}
+			ts := httptest.NewServer(handler)
+			defer ts.Close()
+			resp, err := http.Get(ts.URL + "/sup-get")
+			if err != nil {
+				t.Fatal(err)
+			}
+			body, _ := io.ReadAll(resp.Body)
+			_ = resp.Body.Close()
+			if resp.StatusCode != http.StatusOK || string(body) != "ok" {
+				t.Fatalf("GET /sup-get: status=%d body=%q, want 200 \"ok\"", resp.StatusCode, string(body))
+			}
+		}
+	})
+
+	t.Run("http-unreadable-file", func(t *testing.T) {
+		if err := jfs.Mkdir(owner, "/listing", 0755, 0); err != 0 {
+			t.Fatal(err)
+		}
+		f, err := jfs.Create(owner, "/listing/secret", 0600, 0)
+		if err != 0 {
+			t.Fatal(err)
+		}
+		if _, err := f.Write(owner, []byte("secret-data")); err != 0 {
+			t.Fatal(err)
+		}
+		if err := f.Close(owner); err != 0 {
+			t.Fatal(err)
+		}
+		ts := httptest.NewServer(&indexHandler{Handler: &webdav.Handler{FileSystem: dav, LockSystem: webdav.NewMemLS()}})
+		defer ts.Close()
+		do := func(method, path string, header map[string]string) (int, string) {
+			req, err := http.NewRequest(method, ts.URL+path, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			for k, v := range header {
+				req.Header.Set(k, v)
+			}
+			resp, err := http.DefaultClient.Do(req)
+			if err != nil {
+				t.Fatal(err)
+			}
+			body, _ := io.ReadAll(resp.Body)
+			_ = resp.Body.Close()
+			return resp.StatusCode, string(body)
+		}
+
+		cr := &countingReader{DataReader: jfs.reader}
+		jfs.reader = cr
+		defer func() { jfs.reader = cr.DataReader }()
+
+		// Listing needs no read permission on the files, like ls(1).
+		for _, tc := range []struct{ path, depth string }{{"/listing", "1"}, {"/listing/secret", "0"}} {
+			code, body := do("PROPFIND", tc.path, map[string]string{"Depth": tc.depth})
+			if code != http.StatusMultiStatus || !strings.Contains(body, "/listing/secret") {
+				t.Fatalf("PROPFIND %s: status=%d, want 207 listing /listing/secret: %s", tc.path, code, body)
+			}
+		}
+		// Sniffing the content type of an extensionless file must not leak readers.
+		if cr.opened.Load() == 0 {
+			t.Fatal("PROPFIND did not read /listing/secret to sniff its content type")
+		}
+		for deadline := time.Now().Add(5 * time.Second); cr.open.Load() != 0; time.Sleep(100 * time.Millisecond) {
+			if time.Now().After(deadline) {
+				t.Fatalf("PROPFIND leaked %d of %d readers", cr.open.Load(), cr.opened.Load())
+			}
+		}
+		// Reading the content still does.
+		if code, body := do("GET", "/listing/secret", nil); code == http.StatusOK || strings.Contains(body, "secret-data") {
+			t.Fatalf("GET /listing/secret: status=%d body=%q, want denied", code, body)
+		}
+		if code, _ := do("COPY", "/listing/secret", map[string]string{"Destination": ts.URL + "/copied-secret"}); code < 300 {
+			t.Fatalf("COPY /listing/secret: status=%d, want denied", code)
+		}
+		if _, err := jfs.Stat(owner, "/copied-secret"); err != syscall.ENOENT {
+			t.Fatalf("COPY created /copied-secret: stat=%s", err)
+		}
+	})
+}
+
 func TestWebdavNoPprofExposure(t *testing.T) {
 	jfs := createTestFS(t)
 	config := WebdavConfig{Username: "user", Password: "pass"}
@@ -117,5 +335,151 @@ func TestWebdavNoPprofExposure(t *testing.T) {
 		if strings.Contains(string(body), os.Args[0]) {
 			t.Fatalf("GET %s: response leaked process command line", path)
 		}
+	}
+}
+
+func TestWebdavDirPermissions(t *testing.T) {
+	jfs := createTestFS(t)
+	owner := meta.NewContext(1, 2000, []uint32{2000})
+	user := meta.NewContext(1, 1000, []uint32{1000})
+	dav := &webdavFS{ctx: user, fs: jfs}
+	handler := &indexHandler{
+		Handler: &webdav.Handler{
+			FileSystem: dav,
+			LockSystem: webdav.NewMemLS(),
+		},
+	}
+	ts := httptest.NewServer(handler)
+	defer ts.Close()
+
+	makeDirWithFile := func(dir string, dirMode uint16, child string) {
+		t.Helper()
+		if err := jfs.Mkdir(owner, dir, 0755, 0); err != 0 {
+			t.Fatalf("mkdir %s: %s", dir, err)
+		}
+		f, err := jfs.Create(owner, dir+"/"+child, 0644, 0)
+		if err != 0 {
+			t.Fatalf("create %s/%s: %s", dir, child, err)
+		}
+		if _, err := f.Write(owner, []byte("secret")); err != 0 {
+			t.Fatalf("write %s/%s: %s", dir, child, err)
+		}
+		if err := f.Close(owner); err != 0 {
+			t.Fatalf("close %s/%s: %s", dir, child, err)
+		}
+		d, err := jfs.Open(owner, dir, 0)
+		if err != 0 {
+			t.Fatalf("open %s: %s", dir, err)
+		}
+		if err := d.Chmod(owner, dirMode); err != 0 {
+			t.Fatalf("chmod %s: %s", dir, err)
+		}
+		_ = d.Close(owner)
+	}
+
+	makeDirWithFile("/private-dir", 0700, "hidden")
+	makeDirWithFile("/exec-only", 0711, "pub")
+	makeDirWithFile("/no-search", 0744, "unsearchable")
+	makeDirWithFile("/readable-dir", 0755, "visible")
+	makeDirWithFile("/writable-dir", 0777, "open")
+
+	for _, tc := range []struct {
+		name string
+		dir  string
+		flag int
+		want error
+	}{
+		{"private-read", "/private-dir", os.O_RDONLY, nil},
+		{"exec-only-read", "/exec-only", os.O_RDONLY, nil},
+		{"no-search-read", "/no-search", os.O_RDONLY, nil},
+		{"readable-read", "/readable-dir", os.O_RDONLY, nil},
+		{"readable-rdwr", "/readable-dir", os.O_RDWR, syscall.EACCES},
+		{"writable-rdwr", "/writable-dir", os.O_RDWR, nil},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f, err := dav.OpenFile(context.Background(), tc.dir, tc.flag, 0)
+			if err == nil {
+				_ = f.Close()
+			}
+			if !errors.Is(err, tc.want) {
+				t.Fatalf("OpenFile(%s, %d): got %v, want %v", tc.dir, tc.flag, err, tc.want)
+			}
+		})
+	}
+
+	// Verify Readdir itself enforces user context permissions (not meta.Background).
+	t.Run("readdir-after-chmod", func(t *testing.T) {
+		makeDirWithFile("/revoked-dir", 0755, "secret")
+		f, err := dav.OpenFile(context.Background(), "/revoked-dir", os.O_RDONLY, 0)
+		if err != nil {
+			t.Fatalf("OpenFile /revoked-dir: %v", err)
+		}
+		defer f.Close()
+		d, errno := jfs.Open(owner, "/revoked-dir", 0)
+		if errno != 0 {
+			t.Fatal(errno)
+		}
+		if errno := d.Chmod(owner, 0711); errno != 0 {
+			t.Fatal(errno)
+		}
+		_ = d.Close(owner)
+		if entries, err := f.Readdir(0); !errors.Is(err, syscall.EACCES) {
+			t.Fatalf("Readdir on 0711 dir: got entries=%d err=%v, want EACCES", len(entries), err)
+		}
+	})
+
+	// Non-readable directories must still be listed in their parent.
+	t.Run("http-list-parent", func(t *testing.T) {
+		resp, err := http.Get(ts.URL + "/")
+		if err != nil {
+			t.Fatal(err)
+		}
+		body, _ := io.ReadAll(resp.Body)
+		_ = resp.Body.Close()
+		for _, dir := range []string{"private-dir", "exec-only", "no-search"} {
+			if !strings.Contains(string(body), dir) {
+				t.Fatalf("GET / does not list %q: %s", dir, string(body))
+			}
+		}
+	})
+
+	// Verify HTTP GET (PROPFIND) and COPY do not enumerate or copy non-readable directories.
+	for _, tc := range []struct {
+		dir   string
+		child string
+		dst   string
+	}{
+		{"/private-dir", "hidden", "/copied-private"},
+		{"/exec-only", "pub", "/copied-exec"},
+		{"/no-search", "unsearchable", "/copied-no-search"},
+	} {
+		t.Run("http"+tc.dir, func(t *testing.T) {
+			resp, err := http.Get(ts.URL + tc.dir)
+			if err != nil {
+				t.Fatal(err)
+			}
+			body, _ := io.ReadAll(resp.Body)
+			_ = resp.Body.Close()
+			if strings.Contains(string(body), tc.child) {
+				t.Fatalf("GET %s leaked child %q in body: %s", tc.dir, tc.child, string(body))
+			}
+
+			req, err := http.NewRequest("COPY", ts.URL+tc.dir, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			req.Header.Set("Destination", ts.URL+tc.dst)
+			resp, err = http.DefaultClient.Do(req)
+			if err != nil {
+				t.Fatal(err)
+			}
+			_ = resp.Body.Close()
+			if resp.StatusCode >= 200 && resp.StatusCode < 300 {
+				t.Fatalf("COPY %s -> %s unexpectedly succeeded with %d", tc.dir, tc.dst, resp.StatusCode)
+			}
+			if _, errno := jfs.Stat(user, tc.dst+"/"+tc.child); errno != syscall.ENOENT {
+				t.Fatalf("COPY %s copied %s despite EACCES (stat=%s)", tc.dir, tc.child, errno)
+			}
+		})
 	}
 }

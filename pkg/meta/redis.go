@@ -574,14 +574,18 @@ func (m *redisMeta) getSession(sid string, detail bool) (*Session, error) {
 	}
 	s.Sid, _ = strconv.ParseUint(sid, 10, 64)
 	if detail {
-		inodes, err := m.rdb.SMembers(ctx, m.sustained(s.Sid)).Result()
+		key := m.sustained(s.Sid)
+		inodes, err := m.rdb.SMembers(ctx, key).Result()
 		if err != nil {
 			return nil, fmt.Errorf("SMembers %s: %s", sid, err)
 		}
 		s.Sustained = make([]Ino, 0, len(inodes))
 		for _, sinode := range inodes {
-			inode, _ := strconv.ParseUint(sinode, 10, 64)
-			s.Sustained = append(s.Sustained, Ino(inode))
+			inode, err := parseSustainedInode(key, sinode)
+			if err != nil {
+				return nil, err
+			}
+			s.Sustained = append(s.Sustained, inode)
 		}
 
 		locks, err := m.rdb.SMembers(ctx, m.lockedKey(s.Sid)).Result()
@@ -675,6 +679,14 @@ func (m *redisMeta) ListSessions() ([]*Session, error) {
 
 func (m *redisMeta) sustained(sid uint64) string {
 	return m.prefix + "session" + strconv.FormatUint(sid, 10)
+}
+
+func parseSustainedInode(key, member string) (Ino, error) {
+	inode, err := strconv.ParseUint(member, 10, 64)
+	if err != nil || inode == 0 {
+		return 0, fmt.Errorf("invalid sustained inode %q in %s", member, key)
+	}
+	return Ino(inode), nil
 }
 
 func (m *redisMeta) lockedKey(sid uint64) string {
@@ -892,12 +904,12 @@ func (m *redisMeta) doScanSustainedInodes(ctx Context, fn func(uid, gid uint32, 
 				continue
 			}
 			for _, sinode := range inodes {
-				ino, err := strconv.ParseInt(sinode, 10, 64)
+				ino, err := parseSustainedInode(key, sinode)
 				if err != nil {
-					logger.Warnf("invalid sustained: %s->%s", key, sinode)
+					logger.Warnf("%s", err)
 					continue
 				}
-				inoKeys = append(inoKeys, m.inodeKey(Ino(ino)))
+				inoKeys = append(inoKeys, m.inodeKey(ino))
 			}
 		}
 		return nil
@@ -1360,19 +1372,22 @@ func (m *redisMeta) doFallocate(ctx Context, inode Ino, mode uint8, off uint64, 
 			pipe.Set(ctx, m.inodeKey(inode), m.marshal(&t), 0)
 			if mode&(fallocZeroRange|fallocPunchHole) != 0 && off < old {
 				off, size := off, size
-				if off+size > old {
+				if size > old-off {
 					size = old - off
 				}
 				for size > 0 {
 					indx := uint32(off / ChunkSize)
-					coff := off % ChunkSize
-					l := size
-					if coff+size > ChunkSize {
+					coff := uint32(off % ChunkSize)
+					l := uint32(ChunkSize)
+					if size < ChunkSize {
+						l = uint32(size)
+					}
+					if l > ChunkSize-coff {
 						l = ChunkSize - coff
 					}
-					pipe.RPush(ctx, m.chunkKey(inode, indx), marshalSlice(uint32(coff), 0, 0, 0, uint32(l)))
-					off += l
-					size -= l
+					pipe.RPush(ctx, m.chunkKey(inode, indx), marshalSlice(coff, 0, 0, 0, l))
+					off += uint64(l)
+					size -= uint64(l)
 				}
 			}
 			pipe.IncrBy(ctx, m.usedSpaceKey(), align4K(length)-align4K(old))
@@ -1928,7 +1943,7 @@ func (m *redisMeta) doUnlink(ctx Context, parent Ino, name string, attr *Attr, s
 				case TypeFile:
 					if opened {
 						pipe.Set(ctx, m.inodeKey(inode), m.marshal(attr), 0)
-						pipe.SAdd(ctx, m.sustained(m.sessionID()), strconv.Itoa(int(inode)))
+						pipe.SAdd(ctx, m.sustained(m.sessionID()), inode.String())
 					} else {
 						pipe.ZAdd(ctx, m.delfiles(), redis.Z{Score: float64(now.Unix()), Member: m.toDelete(inode, attr.Length)})
 						pipe.Del(ctx, m.inodeKey(inode))
@@ -2225,7 +2240,7 @@ func (m *redisMeta) doBatchUnlink(ctx Context, parent Ino, entries []*Entry, del
 									inodes = make(map[Ino]*Attr)
 								}
 								inodes[info.inode] = info.attr
-								sustained = append(sustained, strconv.Itoa(int(info.inode)))
+								sustained = append(sustained, info.inode.String())
 							} else {
 								delfiles = append(delfiles, redis.Z{
 									Score:  float64(nowUnix),
@@ -2769,7 +2784,7 @@ func (m *redisMeta) doRename(ctx Context, parentSrc Ino, nameSrc string, parentD
 						if dtyp == TypeFile {
 							if opened {
 								pipe.Set(ctx, m.inodeKey(dino), m.marshal(&tattr), 0)
-								pipe.SAdd(ctx, m.sustained(m.sessionID()), strconv.Itoa(int(dino)))
+								pipe.SAdd(ctx, m.sustained(m.sessionID()), dino.String())
 							} else {
 								pipe.ZAdd(ctx, m.delfiles(), redis.Z{Score: float64(now.Unix()), Member: m.toDelete(dino, tattr.Length)})
 								pipe.Del(ctx, m.inodeKey(dino))
@@ -2905,7 +2920,7 @@ func (m *redisMeta) doLink(ctx Context, inode, parent Ino, name string, attr *At
 			}
 			pipe.Set(ctx, m.inodeKey(inode), m.marshal(&iattr), 0)
 			if unlinked {
-				pipe.SRem(ctx, m.sustained(m.sessionID()), strconv.Itoa(int(inode)))
+				pipe.SRem(ctx, m.sustained(m.sessionID()), inode.String())
 			} else {
 				if oldParent > 0 {
 					pipe.HIncrBy(ctx, m.parentKey(inode), oldParent.String(), 1)
@@ -2922,7 +2937,7 @@ func (m *redisMeta) doLink(ctx Context, inode, parent Ino, name string, attr *At
 	}, m.inodeKey(parent), m.entryKey(parent), m.inodeKey(inode)))
 }
 
-func (m *redisMeta) fillAttr(ctx Context, es []*Entry) error {
+func (m *redisMeta) fillAttr(ctx context.Context, es []*Entry) error {
 	if len(es) == 0 {
 		return nil
 	}
@@ -2981,30 +2996,23 @@ func (m *redisMeta) doReaddir(ctx Context, inode Ino, plus uint8, entries *[]*En
 		if nEntries <= batchSize {
 			err = m.fillAttr(ctx, *entries)
 		} else {
-			indexCh := make(chan []*Entry, 10)
-			var wg sync.WaitGroup
-			for i := 0; i < 2; i++ {
-				wg.Add(1)
-				go func() {
-					defer wg.Done()
-					for es := range indexCh {
-						e := m.fillAttr(ctx, es)
-						if e != nil {
-							err = e
-							break
-						}
-					}
-				}()
-			}
+			group, batchCtx := errgroup.WithContext(ctx)
+			group.SetLimit(2)
 			for i := 0; i < nEntries; i += batchSize {
-				if i+batchSize > nEntries {
-					indexCh <- (*entries)[i:]
-				} else {
-					indexCh <- (*entries)[i : i+batchSize]
+				if err = batchCtx.Err(); err != nil {
+					break
 				}
+				batch := (*entries)[i:min(i+batchSize, nEntries)]
+				group.Go(func() error {
+					if err := batchCtx.Err(); err != nil {
+						return err
+					}
+					return m.fillAttr(batchCtx, batch)
+				})
 			}
-			close(indexCh)
-			wg.Wait()
+			if batchErr := group.Wait(); batchErr != nil {
+				err = batchErr
+			}
 		}
 		if err != nil {
 			return errno(err)
@@ -3055,8 +3063,16 @@ func (m *redisMeta) doCleanStaleSession(sid uint64) error {
 	key = m.sustained(sid)
 	if inodes, err := m.rdb.SMembers(ctx, key).Result(); err == nil {
 		for _, sinode := range inodes {
-			inode, _ := strconv.ParseUint(sinode, 10, 64)
-			if err = m.doDeleteSustainedInode(ctx, sid, Ino(inode)); err != nil {
+			inode, err := parseSustainedInode(key, sinode)
+			if err != nil {
+				logger.Warnf("%s", err)
+				if err := m.rdb.SRem(ctx, key, sinode).Err(); err != nil {
+					logger.Warnf("SRem %s %q: %s", key, sinode, err)
+					fail = true
+				}
+				continue
+			}
+			if err := m.doDeleteSustainedInode(ctx, sid, inode); err != nil {
 				logger.Warnf("Delete sustained inode %d of sid %d: %s", inode, sid, err)
 				fail = true
 			}
@@ -3142,6 +3158,7 @@ func (m *redisMeta) doRefreshSession() error {
 func (m *redisMeta) doDeleteSustainedInode(ctx Context, sid uint64, inode Ino) error {
 	var attr Attr
 	var newSpace int64
+	member := inode.String()
 	err := m.txn(ctx, func(tx *redis.Tx) error {
 		newSpace = 0
 		a, err := tx.Get(ctx, m.inodeKey(inode)).Bytes()
@@ -3155,12 +3172,12 @@ func (m *redisMeta) doDeleteSustainedInode(ctx Context, sid uint64, inode Ino) e
 		// linked again since the unlink (O_TMPFILE and linkat): keep the node, drop the hold.
 		// sid 0 holds nothing; it comes from cleanupLeakedInodes, which deletes an unreachable inode anyway.
 		if attr.Nlink > 0 && sid > 0 {
-			held, err := tx.SIsMember(ctx, m.sustained(sid), strconv.Itoa(int(inode))).Result()
+			held, err := tx.SIsMember(ctx, m.sustained(sid), member).Result()
 			if err != nil || !held {
 				return err
 			}
 			_, err = tx.TxPipelined(ctx, func(pipe redis.Pipeliner) error {
-				pipe.SRem(ctx, m.sustained(sid), strconv.Itoa(int(inode)))
+				pipe.SRem(ctx, m.sustained(sid), member)
 				m.genLog(ctx, pipe, m.now(), "DELSUSTAINED(%d,%d)", sid, inode)
 				return nil
 			})
@@ -3173,7 +3190,7 @@ func (m *redisMeta) doDeleteSustainedInode(ctx Context, sid uint64, inode Ino) e
 			pipe.Del(ctx, m.xattrKey(inode))
 			pipe.IncrBy(ctx, m.usedSpaceKey(), newSpace)
 			pipe.Decr(ctx, m.totalInodesKey())
-			pipe.SRem(ctx, m.sustained(sid), strconv.Itoa(int(inode)))
+			pipe.SRem(ctx, m.sustained(sid), member)
 			m.genLog(ctx, pipe, m.now(), "DELSUSTAINED(%d,%d)", sid, inode)
 			return nil
 		})
@@ -3999,7 +4016,10 @@ func (m *redisMeta) cleanupLeakedInodes(delete bool) {
 
 	if err := m.scan(ctx, "d[0-9]*", func(keys []string) error {
 		for _, key := range keys {
-			ino, _ := strconv.Atoi(key[prefix+1:])
+			ino, err := strconv.ParseUint(key[prefix+1:], 10, 64)
+			if err != nil {
+				return fmt.Errorf("invalid directory key %q: %w", key, err)
+			}
 			var entries []*Entry
 			eno := m.doReaddir(ctx, Ino(ino), 0, &entries, 0)
 			if eno != syscall.ENOENT && eno != 0 {
@@ -4023,8 +4043,11 @@ func (m *redisMeta) cleanupLeakedInodes(delete bool) {
 				return err
 			}
 			for _, s := range inodes {
-				ino, _ := strconv.Atoi(s)
-				foundInodes[Ino(ino)] = struct{}{}
+				ino, err := parseSustainedInode(key, s)
+				if err != nil {
+					return err
+				}
+				foundInodes[ino] = struct{}{}
 			}
 		}
 		return nil
@@ -4032,7 +4055,7 @@ func (m *redisMeta) cleanupLeakedInodes(delete bool) {
 		logger.Warnf("Skip cleaning up leaked inodes: scan sustained inodes: %s", err)
 		return
 	}
-	_ = m.scan(ctx, "i*", func(keys []string) error {
+	_ = m.scan(ctx, "i[0-9]*", func(keys []string) error {
 		values, err := m.rdb.MGet(ctx, keys...).Result()
 		if err != nil {
 			logger.Warnf("mget inodes: %s", err)
@@ -4042,9 +4065,13 @@ func (m *redisMeta) cleanupLeakedInodes(delete bool) {
 			if v == nil {
 				continue
 			}
+			ino, err := strconv.ParseUint(keys[i][prefix+1:], 10, 64)
+			if err != nil {
+				logger.Warnf("invalid inode key %q: %s", keys[i], err)
+				continue
+			}
 			var attr Attr
 			m.parseAttr([]byte(v.(string)), &attr)
-			ino, _ := strconv.Atoi(keys[i][prefix+1:])
 			if _, ok := foundInodes[Ino(ino)]; !ok && time.Unix(attr.Ctime, 0).Before(cutoff) {
 				logger.Infof("found dangling inode: %s %+v", keys[i], attr)
 				if delete {
@@ -4634,6 +4661,9 @@ func (m *redisMeta) doDelQuota(ctx Context, qtype uint32, key uint64) error {
 	if err != nil {
 		return err
 	}
+	if m.conf.ReadOnly {
+		return syscall.EROFS
+	}
 
 	field := strconv.FormatUint(key, 10)
 	_, err = m.rdb.TxPipelined(ctx, func(pipe redis.Pipeliner) error {
@@ -4787,6 +4817,9 @@ func (m *redisMeta) cleanUgUsage(ctx Context, qtype uint32) error {
 	config, err := m.getQuotaKeys(qtype)
 	if err != nil {
 		return err
+	}
+	if m.conf.ReadOnly {
+		return syscall.EROFS
 	}
 	return m.hscan(ctx, config.quotaKey, func(keys []string) error {
 		_, err := m.rdb.TxPipelined(ctx, func(pipe redis.Pipeliner) error {
@@ -5163,16 +5196,19 @@ func (m *redisMeta) DumpMeta(w io.Writer, root Ino, threads int, keepSecret, fas
 	sessions := make([]*DumpedSustained, 0, len(keys))
 	for _, k := range keys {
 		sid, _ := strconv.ParseUint(k, 10, 64)
-		var ss []string
-		ss, err = m.rdb.SMembers(ctx, m.sustained(sid)).Result()
+		key := m.sustained(sid)
+		ss, err := m.rdb.SMembers(ctx, key).Result()
 		if err != nil {
 			return err
 		}
 		if len(ss) > 0 {
 			inodes := make([]Ino, 0, len(ss))
 			for _, s := range ss {
-				inode, _ := strconv.ParseUint(s, 10, 64)
-				inodes = append(inodes, Ino(inode))
+				inode, err := parseSustainedInode(key, s)
+				if err != nil {
+					return err
+				}
+				inodes = append(inodes, inode)
 			}
 			sessions = append(sessions, &DumpedSustained{sid, inodes})
 		}
@@ -5952,7 +5988,9 @@ func (m *redisMeta) doCleanupDetachedNode(ctx Context, ino Ino) syscall.Errno {
 		return errno(err)
 	}
 	rmConcurrent := make(chan int, backgroundDeleteThreads)
-	if eno := m.emptyDir(withIgnoredAttrFlags(ctx), ino, true, nil, rmConcurrent); eno != 0 {
+	rmCtx := WrapWithCancel(ctx, ctx.Pid(), ctx.Uid(), ctx.Gids()) // emptyDir cancels it on failure
+	defer rmCtx.Cancel()
+	if eno := m.emptyDir(withIgnoredAttrFlags(rmCtx), ino, true, nil, rmConcurrent); eno != 0 {
 		return eno
 	}
 	m.updateStats(-align4K(0), -1)

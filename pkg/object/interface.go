@@ -70,6 +70,7 @@ type PendingPart struct {
 type Limits struct {
 	IsSupportMultipartUpload bool
 	IsSupportUploadPartCopy  bool
+	PutInplace               bool
 	MinPartSize              int64
 	MaxPartSize              int64
 	MaxPartCount             int64
@@ -123,20 +124,7 @@ type Shutdownable interface {
 }
 
 func Shutdown(o ObjectStorage) {
-	switch o := o.(type) {
-	case *encrypted:
-		Shutdown(o.ObjectStorage)
-	case *chunkedEncrypted:
-		Shutdown(o.ObjectStorage)
-	case *withPrefix:
-		Shutdown(o.os)
-	case *sharded:
-		for _, s := range o.stores {
-			Shutdown(s)
-		}
-	default:
-		if s, ok := o.(Shutdownable); ok {
-			s.Shutdown()
-		}
+	if s, ok := As[Shutdownable](o); ok {
+		s.Shutdown()
 	}
 }

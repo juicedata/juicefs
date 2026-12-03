@@ -198,6 +198,7 @@ type wrapper struct {
 	ctx        meta.Context
 	m          *mapping
 	user       string
+	initGroups []string
 	superuser  string
 	supergroup string
 	conf       javaConf
@@ -313,6 +314,15 @@ func (w *wrapper) gid2name(gid uint32) string {
 		group = w.m.lookupGroupID(gid)
 	}
 	return group
+}
+
+// currentGroups returns the cached groups of the handle's user, or its initial groups.
+// The caller must hold fslock.
+func (w *wrapper) currentGroups() []string {
+	if gs := userGroupCache[w.volname][w.user]; gs != nil {
+		return gs
+	}
+	return w.initGroups
 }
 
 type fwrapper struct {
@@ -437,25 +447,27 @@ func getOrCreate(name, user, groups, superuser, supergroup string, conf javaConf
 	if conf.RootGroup == "" {
 		conf.RootGroup = supergroup
 	}
-	w := &wrapper{jfs, name, nil, m, user, superuser, supergroup, conf}
+	w := &wrapper{jfs, name, nil, m, user, strings.Split(groups, ","), superuser, supergroup, conf}
 	if formats[name] != nil && formats[name].KerbConf != "" {
 		if _, ok := superuserChangedCb[name]; !ok {
 			jfs.Meta().OnReload(func(format *meta.Format) error {
+				fslock.Lock()
+				defer fslock.Unlock()
 				kerb.loadConf(name, format.KerbConf, jfs)
-				updateAllCtx(name, user, groups)
+				updateAllCtx(name)
 				return nil
 			})
 			superuserChangedCb[name] = struct{}{}
 		}
 	}
+	updateCtx(w, w.currentGroups())
 	activefs[key] = append(ws, w)
-	updateAllCtx(name, user, groups)
 	nextFsHandle = nextFsHandle + 1
 	handlers[nextFsHandle] = w
 	return nextFsHandle
 }
 
-func updateAllCtx(name string, user, groups string) {
+func updateAllCtx(name string) {
 	var ws []*wrapper
 	for k, v := range activefs {
 		if k.name == name {
@@ -464,14 +476,8 @@ func updateAllCtx(name string, user, groups string) {
 	}
 	if len(ws) > 0 {
 		for _, w := range ws {
-			var gs []string
-			if userGroupCache[name] != nil {
-				gs = userGroupCache[name][user]
-			}
-			if gs == nil {
-				gs = strings.Split(groups, ",")
-			}
-			logger.Debugf("update groups of %s to %s", user, strings.Join(gs, ","))
+			gs := w.currentGroups()
+			logger.Debugf("update groups of %s to %s", w.user, strings.Join(gs, ","))
 			updateCtx(w, gs)
 		}
 	}
@@ -835,10 +841,25 @@ func F(p int64) *wrapper {
 
 //export jfs_update_uid_grouping
 func jfs_update_uid_grouping(cname, uidstr *C.char, grouping *C.char) {
-	name := C.GoString(cname)
+	var uids, groups *string
+	if uidstr != nil {
+		s := C.GoString(uidstr)
+		uids = &s
+	}
+	if grouping != nil {
+		s := C.GoString(grouping)
+		groups = &s
+	}
+	updateUidGrouping(C.GoString(cname), uids, groups)
+}
+
+func updateUidGrouping(name string, uidstr, grouping *string) {
+	if uidstr == nil && grouping == nil {
+		return
+	}
 	var uids []pwent
 	if uidstr != nil {
-		for _, line := range strings.Split(C.GoString(uidstr), "\n") {
+		for _, line := range strings.Split(*uidstr, "\n") {
 			fields := strings.Split(line, ":")
 			if len(fields) < 2 {
 				continue
@@ -855,11 +876,11 @@ func jfs_update_uid_grouping(cname, uidstr *C.char, grouping *C.char) {
 		logger.Debugf("Update uids mapping\n %s", buffer.String())
 	}
 
-	var userGroups = make(map[string][]string) // user -> groups
-
+	var userGroups map[string][]string // user -> groups
 	var gids []pwent
 	if grouping != nil {
-		for _, line := range strings.Split(C.GoString(grouping), "\n") {
+		userGroups = make(map[string][]string)
+		for _, line := range strings.Split(*grouping, "\n") {
 			fields := strings.Split(line, ":")
 			if len(fields) < 2 {
 				continue
@@ -882,7 +903,11 @@ func jfs_update_uid_grouping(cname, uidstr *C.char, grouping *C.char) {
 
 	fslock.Lock()
 	defer fslock.Unlock()
-	userGroupCache[name] = userGroups
+	if grouping != nil {
+		userGroupCache[name] = userGroups
+	} else {
+		userGroups = userGroupCache[name]
+	}
 	var ws []*wrapper
 	for k, wrappers := range activefs {
 		if k.name == name {
@@ -1799,6 +1824,18 @@ func jfs_concat(pid int64, h int64, _dst *C.char, buf uintptr, bufsize int32) in
 	}
 	defer df.Close(ctx)
 	srcs := strings.Split(string(toBuf(buf, bufsize-1)), "\000")
+	inodes := map[meta.Ino]struct{}{df.Inode(): {}}
+	for _, src := range srcs {
+		fi, err := w.Stat(ctx, src)
+		if err != 0 {
+			return errno(err)
+		}
+		inode := fi.Inode()
+		if _, seen := inodes[inode]; seen {
+			return EINVAL
+		}
+		inodes[inode] = struct{}{}
+	}
 	var tmp string
 	if len(srcs) > 1 {
 		tmp = filepath.Join(filepath.Dir(dst), "."+filepath.Base(dst)+".merging")
@@ -1820,8 +1857,14 @@ func jfs_concat(pid int64, h int64, _dst *C.char, buf uintptr, bufsize int32) in
 		tmp = srcs[0]
 	}
 
-	dfi, _ := df.Stat()
-	_, err = w.CopyFileRange(ctx, tmp, 0, dst, uint64(dfi.Size()), 1<<63)
+	if err = w.FlushFile(ctx, df.Inode()); err != 0 {
+		return errno(err)
+	}
+	var dstAttr meta.Attr
+	if err = w.Meta().GetAttr(ctx, df.Inode(), &dstAttr); err != 0 {
+		return errno(err)
+	}
+	_, err = w.CopyFileRange(ctx, tmp, 0, dst, dstAttr.Length, 1<<63)
 	r := errno(err)
 	if r == 0 {
 		var wg sync.WaitGroup

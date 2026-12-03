@@ -48,7 +48,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        test: [ 'test.meta.core','test.meta.non-core','test.pkg','test.cmd', 'test.fdb' ]
+        test: [ 'test.meta.core','test.meta.non-core','test.pkg','test.cmd', 'test.fdb', 'test.sdk.go' ]
     timeout-minutes: 60
     runs-on: ubuntu-22.04
     env:
@@ -123,6 +123,12 @@ jobs:
         with:
           path: ~/.cache/hadoop
           key: hadoop-${{ env.HADOOP_VERSION }}
+
+      - name: Cache TiUP
+        if: matrix.test == 'test.meta.core' || matrix.test == 'test.pkg'
+        uses: ./.github/actions/cache-tiup
+        with:
+          meta: tikv
 
       - name: Prepare Database
         run: |

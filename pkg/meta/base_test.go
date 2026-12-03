@@ -25,6 +25,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math"
 	"math/rand"
 	"os"
 	"reflect"
@@ -381,6 +382,14 @@ func (c *aclCacheWithMissCount) GetMissIds() []uint32 {
 	return c.Cache.GetMissIds()
 }
 
+type noTxnClient struct {
+	tkvClient
+}
+
+func (noTxnClient) txn(context.Context, func(*kvTxn) error, int) error {
+	return errors.New("unexpected transaction")
+}
+
 func TestExpireTime(t *testing.T) {
 	for _, c := range []struct{ heartbeat, timeout, expected time.Duration }{
 		{12 * time.Second, 0, time.Minute},
@@ -622,6 +631,26 @@ func testACL(t *testing.T, m Meta) {
 		assert.True(t, got.IsEqual(uncached))
 	})
 
+	t.Run("CachedACLSkipsTxn", func(t *testing.T) {
+		base := m.getBase()
+		var attr Attr
+		require.Zero(t, m.GetAttr(ctx, subDirIno, &attr))
+		cached := base.aclCache.Get(attr.AccessACL)
+		require.NotNil(t, cached)
+
+		if km, ok := m.(*kvMeta); ok {
+			client := km.client
+			km.client = noTxnClient{client}
+			defer func() { km.client = client }()
+		}
+		// SQL transactions fail on a canceled context.
+		cctx := WrapWithCancel(context.Background(), 0, 0, []uint32{0})
+		cctx.Cancel()
+		var got aclAPI.Rule
+		require.Zero(t, base.en.doGetFacl(cctx, subDirIno, aclAPI.TypeAccess, attr.AccessACL, &got))
+		assert.True(t, got.IsEqual(cached))
+	})
+
 	// case: set minimal default acl
 	rule = &aclAPI.Rule{
 		Owner:       5,
@@ -665,6 +694,209 @@ func testACL(t *testing.T, m Meta) {
 	rule3 = &aclAPI.Rule{}
 	st = m.GetFacl(ctx, subDirIno2, aclAPI.TypeAccess, rule3)
 	assert.Equal(t, ENOATTR, st)
+
+	t.Run("resolve", func(t *testing.T) {
+		conf := m.getBase().conf
+		caseInsensi := conf.CaseInsensi
+		conf.CaseInsensi = false
+		defer func() { conf.CaseInsensi = caseInsensi }()
+		owner := NewContext(0, 100, []uint32{100})
+		var dir, file Ino
+		require.Zero(t, m.Mkdir(owner, RootInode, "acl_resolve", 0755, 0, 0, &dir, &Attr{}))
+		defer m.Rmdir(owner, RootInode, "acl_resolve")
+		require.Zero(t, m.SetAttr(ctx, dir, SetAttrGID, 0, &Attr{Gid: 100}))
+		require.Zero(t, m.Create(owner, dir, "f", 0644, 0, 0, &file, &Attr{}))
+		defer m.Unlink(owner, dir, "f")
+
+		type access struct {
+			uid  uint32
+			gids []uint32
+			want syscall.Errno
+		}
+		for _, c := range []struct {
+			mask, other uint16
+			list        []access
+		}{
+			{7, 0, []access{ // granted only by ACL entries
+				{1001, []uint32{3000}, 0},
+				{1003, []uint32{2001}, 0},
+				{1003, []uint32{3000}, syscall.EACCES},
+			}},
+			{7, 1, []access{
+				{100, []uint32{3000}, 0},
+				{1001, []uint32{3000}, 0},
+				{1002, []uint32{3000}, syscall.EACCES}, // named user wins over other
+				{1003, []uint32{2001}, 0},
+				{1003, []uint32{2002}, syscall.EACCES},
+				{1003, []uint32{100}, syscall.EACCES},
+				{1003, []uint32{100, 2001}, 0},
+				{1003, []uint32{3000}, 0},
+			}},
+			{6, 1, []access{
+				{100, []uint32{3000}, 0},
+				{1001, []uint32{3000}, syscall.EACCES},
+				{1003, []uint32{2001}, syscall.EACCES},
+				{1003, []uint32{3000}, 0},
+			}},
+			{0, 1, []access{ // empty mask falls back to mode bits
+				{1002, []uint32{3000}, 0},
+				{1003, []uint32{100}, syscall.EACCES},
+			}},
+		} {
+			rule := &aclAPI.Rule{
+				Owner:       7,
+				Group:       6,
+				Mask:        c.mask,
+				Other:       c.other,
+				NamedUsers:  aclAPI.Entries{{Id: 1001, Perm: 1}, {Id: 1002, Perm: 6}},
+				NamedGroups: aclAPI.Entries{{Id: 2001, Perm: 1}, {Id: 2002, Perm: 6}},
+			}
+			require.Zero(t, m.SetFacl(ctx, dir, aclAPI.TypeAccess, rule))
+			for _, a := range c.list {
+				actx := NewContext(0, a.uid, a.gids)
+				assert.Equal(t, a.want, m.Access(actx, dir, MODE_MASK_X, nil), "access mask %o other %o uid %d gids %v", c.mask, c.other, a.uid, a.gids)
+				var inode Ino
+				if st := m.Resolve(actx, RootInode, "/acl_resolve/f", &inode, &Attr{}, false); st != syscall.ENOTSUP {
+					assert.Equal(t, a.want, st, "resolve mask %o other %o uid %d gids %v", c.mask, c.other, a.uid, a.gids)
+					if st == 0 {
+						assert.Equal(t, file, inode)
+					}
+				}
+			}
+		}
+	})
+
+	t.Run("chmod", func(t *testing.T) {
+		squashed := NewContext(0, 65534, []uint32{65534})
+		grantee := NewContext(0, 1001, []uint32{1001})
+
+		var dir, aclFile, plainFile, inheritFile, suidFile Ino
+		require.Zero(t, m.Mkdir(ctx, RootInode, "acl_chmod", 02755, 0, 0, &dir, &Attr{}))
+		defer m.Rmdir(ctx, RootInode, "acl_chmod")
+		defRule := &aclAPI.Rule{
+			Owner:      7,
+			Group:      5,
+			Mask:       7,
+			Other:      0,
+			NamedUsers: aclAPI.Entries{{Id: 1001, Perm: 7}},
+		}
+		require.Zero(t, m.SetFacl(ctx, dir, aclAPI.TypeDefault, defRule))
+		require.Zero(t, m.SetFacl(ctx, dir, aclAPI.TypeAccess, defRule.Dup()))
+		require.Zero(t, m.SetAttr(ctx, dir, SetAttrMode, 0, &Attr{Mode: 02770}))
+
+		require.Zero(t, m.Mknod(ctx, RootInode, "acl_chmod_plain", TypeFile, 0600, 0, 0, "", &plainFile, &Attr{}))
+		defer m.Unlink(ctx, RootInode, "acl_chmod_plain")
+
+		var sgidFile Ino
+		require.Zero(t, m.Mknod(ctx, RootInode, "acl_chmod_sgid", TypeFile, 02600, 0, 0, "", &sgidFile, &Attr{}))
+		defer m.Unlink(ctx, RootInode, "acl_chmod_sgid")
+
+		require.Zero(t, m.Mknod(ctx, RootInode, "acl_chmod_file", TypeFile, 0600, 0, 0, "", &aclFile, &Attr{}))
+		defer m.Unlink(ctx, RootInode, "acl_chmod_file")
+		fileRule := &aclAPI.Rule{
+			Owner:      6,
+			Group:      0,
+			Mask:       7,
+			Other:      0,
+			NamedUsers: aclAPI.Entries{{Id: 1001, Perm: 7}},
+		}
+		require.Zero(t, m.SetFacl(ctx, aclFile, aclAPI.TypeAccess, fileRule))
+
+		require.Zero(t, m.Mknod(ctx, dir, "inherit", TypeFile, 0640, 0, 0, "", &inheritFile, &Attr{}))
+		defer m.Unlink(ctx, dir, "inherit")
+
+		// Non-owners (including squashed root and ACL rwx grantees) cannot alter permissions on ACL or plain nodes.
+		for _, ino := range []Ino{aclFile, inheritFile, plainFile} {
+			var before Attr
+			require.Zero(t, m.GetAttr(ctx, ino, &before))
+			for _, caller := range []Context{squashed, grantee} {
+				for _, targetMode := range []uint16{0777, 04777, before.Mode ^ 0007, before.Mode | 04000, before.Mode | 02000} {
+					assert.Equal(t, syscall.EPERM, m.CheckSetAttr(caller, ino, SetAttrMode, Attr{Mode: targetMode}))
+					assert.Equal(t, syscall.EPERM, m.SetAttr(caller, ino, SetAttrMode, 0, &Attr{Mode: targetMode}))
+				}
+			}
+			var after Attr
+			require.Zero(t, m.GetAttr(ctx, ino, &after))
+			assert.Equal(t, before.Mode, after.Mode)
+			assert.Equal(t, before.AccessACL, after.AccessACL)
+		}
+
+		// Directories reject all non-owner SetAttrMode calls, including same-mode and SGID clearing.
+		var dirBefore Attr
+		require.Zero(t, m.GetAttr(ctx, dir, &dirBefore))
+		for _, caller := range []Context{squashed, grantee} {
+			for _, targetMode := range []uint16{0777, 04777, dirBefore.Mode, dirBefore.Mode & 01777} {
+				assert.Equal(t, syscall.EPERM, m.CheckSetAttr(caller, dir, SetAttrMode, Attr{Mode: targetMode}))
+				assert.Equal(t, syscall.EPERM, m.SetAttr(caller, dir, SetAttrMode, 0, &Attr{Mode: targetMode}))
+			}
+		}
+		var dirAfter Attr
+		require.Zero(t, m.GetAttr(ctx, dir, &dirAfter))
+		assert.Equal(t, dirBefore.Mode, dirAfter.Mode)
+
+		// Idempotent same-mode request on an SGID regular file does not strip SGID.
+		require.Zero(t, m.SetAttr(squashed, sgidFile, SetAttrMode, 0, &Attr{Mode: 02600}))
+		var sgidFileAttr Attr
+		require.Zero(t, m.GetAttr(ctx, sgidFile, &sgidFileAttr))
+		assert.Equal(t, uint16(02600), sgidFileAttr.Mode)
+
+		// Kernel write path clearing SUID/SGID on a regular file (with or without ACL) succeeds,
+		// preserves ACL entries, and remains idempotent across repeated clears from multiple clients.
+		require.Zero(t, m.Mknod(ctx, RootInode, "acl_chmod_suid", TypeFile, 0755, 0, 0, "", &suidFile, &Attr{}))
+		defer m.Unlink(ctx, RootInode, "acl_chmod_suid")
+		suidRule := &aclAPI.Rule{
+			Owner:      7,
+			Group:      5,
+			Mask:       7,
+			Other:      5,
+			NamedUsers: aclAPI.Entries{{Id: 1001, Perm: 7}},
+		}
+		require.Zero(t, m.SetFacl(ctx, suidFile, aclAPI.TypeAccess, suidRule))
+		require.Zero(t, m.SetAttr(ctx, suidFile, SetAttrMode, 0, &Attr{Mode: 06775}))
+		require.Zero(t, m.SetAttr(grantee, suidFile, SetAttrMode, 0, &Attr{Mode: 0775}))
+		var suidAttr Attr
+		require.Zero(t, m.GetAttr(ctx, suidFile, &suidAttr))
+		assert.Equal(t, uint16(0775), suidAttr.Mode)
+		var gotRule aclAPI.Rule
+		require.Zero(t, m.GetFacl(ctx, suidFile, aclAPI.TypeAccess, &gotRule))
+		assert.True(t, suidRule.IsEqual(&gotRule))
+
+		// Second client with stale cached 06775 sends another clear to 0775: must succeed.
+		require.Zero(t, m.CheckSetAttr(squashed, suidFile, SetAttrMode, Attr{Mode: 0775}))
+		require.Zero(t, m.SetAttr(squashed, suidFile, SetAttrMode, 0, &Attr{Mode: 0775}))
+		var suidAttr2 Attr
+		require.Zero(t, m.GetAttr(ctx, suidFile, &suidAttr2))
+		assert.Equal(t, uint16(0775), suidAttr2.Mode)
+		require.Zero(t, m.GetFacl(ctx, suidFile, aclAPI.TypeAccess, &gotRule))
+		assert.True(t, suidRule.IsEqual(&gotRule))
+
+		// Plain regular file repeated SUID/SGID clear is also idempotent.
+		require.Zero(t, m.SetAttr(ctx, plainFile, SetAttrMode, 0, &Attr{Mode: 06777}))
+		require.Zero(t, m.SetAttr(grantee, plainFile, SetAttrMode, 0, &Attr{Mode: 0777}))
+		require.Zero(t, m.SetAttr(squashed, plainFile, SetAttrMode, 0, &Attr{Mode: 0777}))
+		var plainAttr Attr
+		require.Zero(t, m.GetAttr(ctx, plainFile, &plainAttr))
+		assert.Equal(t, uint16(0777), plainAttr.Mode)
+
+		// Owner chmod updates ACL mask and strips SGID when not in file's group,
+		// and same-mode chmod by owner/root still updates ctime on ACL nodes.
+		require.Zero(t, m.SetAttr(ctx, aclFile, SetAttrUID, 0, &Attr{Uid: 1001}))
+		require.Zero(t, m.SetAttr(grantee, aclFile, SetAttrMode, 0, &Attr{Mode: 02750}))
+		var ownedAttr Attr
+		require.Zero(t, m.GetAttr(ctx, aclFile, &ownedAttr))
+		assert.Equal(t, uint16(0750), ownedAttr.Mode)
+		require.Zero(t, m.GetFacl(ctx, aclFile, aclAPI.TypeAccess, &gotRule))
+		assert.Equal(t, uint16(7), gotRule.Owner)
+		assert.Equal(t, uint16(5), gotRule.Mask)
+		assert.Equal(t, uint16(0), gotRule.Other)
+
+		time.Sleep(time.Millisecond)
+		require.Zero(t, m.SetAttr(grantee, aclFile, SetAttrMode, 0, &Attr{Mode: 0750}))
+		var ownedAttr2 Attr
+		require.Zero(t, m.GetAttr(ctx, aclFile, &ownedAttr2))
+		assert.True(t, ownedAttr2.Ctime > ownedAttr.Ctime ||
+			(ownedAttr2.Ctime == ownedAttr.Ctime && ownedAttr2.Ctimensec > ownedAttr.Ctimensec))
+	})
 
 	// test cache all
 	sz := m.getBase().aclCache.Size()
@@ -1177,6 +1409,15 @@ func testMetaClient(t *testing.T, m Meta) {
 	}
 	if st := m.Fallocate(ctx, inode, fallocPunchHole|fallocKeepSize, 0, 0, nil); st != syscall.EINVAL {
 		t.Fatalf("fallocate: %s", st)
+	}
+	if st := m.Fallocate(ctx, inode, fallocPunchHole|fallocKeepSize, maxFileSize, 1, nil); st != syscall.EFBIG {
+		t.Fatalf("fallocate off >= maxFileSize: %s", st)
+	}
+	if st := m.Fallocate(ctx, inode, 0, maxFileSize-10, 10, nil); st != syscall.EFBIG {
+		t.Fatalf("fallocate off+size >= maxFileSize: %s", st)
+	}
+	if st := m.Fallocate(ctx, inode, fallocPunchHole|fallocKeepSize, 100, math.MaxUint64-50, nil); st != syscall.EFBIG {
+		t.Fatalf("fallocate off+size overflow: %s", st)
 	}
 	if st := m.Fallocate(ctx, parent, fallocPunchHole|fallocKeepSize, 100, 50, nil); st != syscall.EPERM {
 		t.Fatalf("fallocate dir: %s", st)
@@ -1860,6 +2101,39 @@ func testRemove(t *testing.T, m Meta) {
 	}
 	if st := m.Remove(ctx, 1, "d", false, RmrDefaultThreads, nil); st != 0 {
 		t.Fatalf("rmr d: %s", st)
+	}
+
+	// A failed rmr must not cancel the caller's context.
+	var rmfail, sub, locked Ino
+	if st := m.Mkdir(ctx, 1, "rmfail", 0755, 0, 0, &rmfail, attr); st != 0 {
+		t.Fatalf("mkdir rmfail: %s", st)
+	}
+	if st := m.Mkdir(ctx, rmfail, "a", 0755, 0, 0, &sub, attr); st != 0 {
+		t.Fatalf("mkdir rmfail/a: %s", st)
+	}
+	if st := m.Mkdir(ctx, sub, "locked", 0755, 0, 0, &locked, attr); st != 0 {
+		t.Fatalf("mkdir rmfail/a/locked: %s", st)
+	}
+	if st := m.Create(ctx, locked, "f", 0644, 0, 0, &inode, attr); st != 0 {
+		t.Fatalf("create rmfail/a/locked/f: %s", st)
+	}
+	attr.Flags = FlagImmutable
+	if st := m.SetAttr(ctx, locked, SetAttrFlag, 0, attr); st != 0 {
+		t.Fatalf("setattr rmfail/a/locked: %s", st)
+	}
+	// With one thread, "locked" is emptied synchronously inside the worker of "a".
+	if st := m.Remove(ctx, 1, "rmfail", true, 1, nil); st != syscall.EPERM {
+		t.Fatalf("rmr rmfail: %s", st)
+	}
+	if ctx.Canceled() {
+		t.Fatal("failed rmr canceled the caller's context")
+	}
+	attr.Flags = 0
+	if st := m.SetAttr(ctx, locked, SetAttrFlag, 0, attr); st != 0 {
+		t.Fatalf("setattr rmfail/a/locked: %s", st)
+	}
+	if st := m.Remove(ctx, 1, "rmfail", true, 1, nil); st != 0 {
+		t.Fatalf("rmr rmfail: %s", st)
 	}
 }
 
@@ -2684,6 +2958,12 @@ func testTruncateAndDelete(t *testing.T, m Meta) {
 	if st := m.Truncate(ctx, inode, 0, (300<<20)+10, attr, false); st != 0 {
 		t.Fatalf("truncate file %s", st)
 	}
+	if st := m.Truncate(ctx, inode, 0, maxFileSize, attr, false); st != syscall.EFBIG {
+		t.Fatalf("truncate file >= maxFileSize: %s", st)
+	}
+	if st := m.Truncate(ctx, inode, 0, math.MaxUint64, attr, false); st != syscall.EFBIG {
+		t.Fatalf("truncate file overflow: %s", st)
+	}
 	var total int64
 	slices := make(map[Ino][]Slice)
 	m.ScanSlices(ctx, &ScanSlicesOption{Progress: func() { total++ }}, func(ino Ino, s Slice) error {
@@ -3170,6 +3450,52 @@ func testTrash(t *testing.T, m Meta) {
 	if st := m.GetAttr(ctx2, TrashInode+1, attr); st != syscall.ENOENT {
 		t.Fatalf("getattr: %s", st)
 	}
+
+	// A subtrash that cannot be emptied is skipped instead of blocking the later ones.
+	base := m.getBase()
+	newSubTrash := func(name string) Ino {
+		var sub, f Ino
+		a := Attr{Typ: TypeDirectory, Nlink: 2, Length: 4 << 10, Parent: TrashInode, Full: true}
+		if st := base.en.doMknod(ctx, TrashInode, name, TypeDirectory, 0555, 0, "", &sub, &a); st != 0 {
+			t.Fatalf("create subtrash %s: %s", name, st)
+		}
+		base.en.updateStats(align4K(0), 1)
+		f, err := base.nextInode()
+		if err != nil {
+			t.Fatalf("next inode: %s", err)
+		}
+		a = Attr{Typ: TypeFile, Nlink: 1, Parent: sub, Full: true}
+		if st := base.en.doMknod(ctx, sub, "f", TypeFile, 0644, 0, "", &f, &a); st != 0 {
+			t.Fatalf("create %s/f: %s", name, st)
+		}
+		base.en.updateStats(align4K(0), 1)
+		return sub
+	}
+	stuck := newSubTrash("2000-01-01-00")
+	newSubTrash("2000-01-01-01")
+	attr.Flags = FlagImmutable
+	if st := m.SetAttr(ctx, stuck, SetAttrFlag, 0, attr); st != 0 {
+		t.Fatalf("setattr subtrash: %s", st)
+	}
+	cctx := WrapWithTimeout(ctx, 5*time.Second)
+	st := m.CleanupTrashBefore(cctx, time.Now(), nil, nil)
+	cctx.Cancel()
+	if st != syscall.EPERM {
+		t.Fatalf("cleanup trash with a stuck subtrash: %s", st)
+	}
+	if st := m.Lookup(ctx, TrashInode, "2000-01-01-01", &inode, attr, false); st != syscall.ENOENT {
+		t.Fatalf("subtrash after the stuck one should be cleaned: %s", st)
+	}
+	attr.Flags = 0
+	if st := m.SetAttr(ctx, stuck, SetAttrFlag, 0, attr); st != 0 {
+		t.Fatalf("setattr subtrash: %s", st)
+	}
+	if st := m.CleanupTrashBefore(ctx, time.Now(), nil, nil); st != 0 {
+		t.Fatalf("cleanup trash: %s", st)
+	}
+	if st := m.Lookup(ctx, TrashInode, "2000-01-01-00", &inode, attr, false); st != syscall.ENOENT {
+		t.Fatalf("stuck subtrash should be cleaned: %s", st)
+	}
 }
 
 func testRenameOverRelinkedHardlink(t *testing.T, m Meta) {
@@ -3480,12 +3806,12 @@ func testOpenCache(t *testing.T, m Meta) {
 	ctx := Background()
 	var inode Ino
 	var attr = &Attr{}
-	if st := m.Create(ctx, 1, "f", 0644, 022, 0, &inode, attr); st != 0 {
-		t.Fatalf("create f: %s", st)
+	if st := m.Create(ctx, 1, "oc_f", 0644, 022, 0, &inode, attr); st != 0 {
+		t.Fatalf("create oc_f: %s", st)
 	}
-	defer m.Unlink(ctx, 1, "f")
+	defer m.Unlink(ctx, 1, "oc_f")
 	if st := m.Open(ctx, inode, syscall.O_RDWR, attr); st != 0 {
-		t.Fatalf("open f: %s", st)
+		t.Fatalf("open oc_f: %s", st)
 	}
 	defer m.Close(ctx, inode)
 
@@ -3505,6 +3831,114 @@ func testOpenCache(t *testing.T, m Meta) {
 	}
 	if attr.Uid != 1 {
 		t.Fatalf("attr uid should be 1: %+v", *attr)
+	}
+
+	base := m.getBase()
+	origOpenCache, origExpire := base.conf.OpenCache, base.of.expire
+	base.conf.OpenCache = time.Minute
+	base.of.expire = time.Minute
+	defer func() {
+		base.conf.OpenCache = origOpenCache
+		base.of.expire = origExpire
+	}()
+
+	owner := NewContext(1, 2000, []uint32{2000})
+	other := NewContext(2, 1000, []uint32{1000})
+
+	// Create populates the open cache; another user must still fail Access.
+	var privIno Ino
+	var privAttr Attr
+	if st := m.Create(owner, 1, "oc_private", 0600, 0, 0, &privIno, &privAttr); st != 0 {
+		t.Fatalf("create oc_private: %s", st)
+	}
+	defer m.Unlink(ctx, 1, "oc_private")
+	if st := m.Open(other, privIno, syscall.O_RDONLY, &Attr{}); st != syscall.EACCES {
+		t.Fatalf("open cached 0600 by other O_RDONLY: got %s, want EACCES", st)
+	}
+	if st := m.Open(other, privIno, syscall.O_WRONLY, &Attr{}); st != syscall.EACCES {
+		t.Fatalf("open cached 0600 by other O_WRONLY: got %s, want EACCES", st)
+	}
+	if st := m.Open(owner, privIno, syscall.O_RDONLY, &Attr{}); st != 0 {
+		t.Fatalf("open cached 0600 by owner: %s", st)
+	}
+	_ = m.Close(owner, privIno)
+	_ = m.Close(owner, privIno) // close handle opened by Create
+	if base.of.IsOpen(privIno) {
+		t.Fatalf("rejected cached opens leaked openfiles refs for inode %d", privIno)
+	}
+
+	// Create with write-only mode for owner (0200): owner O_RDONLY must still fail.
+	var woOwnerIno Ino
+	if st := m.Create(other, 1, "oc_wo_owner", 0200, 0, 0, &woOwnerIno, &Attr{}); st != 0 {
+		t.Fatalf("create oc_wo_owner: %s", st)
+	}
+	defer m.Unlink(ctx, 1, "oc_wo_owner")
+	if st := m.Open(other, woOwnerIno, syscall.O_RDONLY, &Attr{}); st != syscall.EACCES {
+		t.Fatalf("open cached 0200 by owner O_RDONLY: got %s, want EACCES", st)
+	}
+	if st := m.Open(other, woOwnerIno, syscall.O_WRONLY, &Attr{}); st != 0 {
+		t.Fatalf("open cached 0200 by owner O_WRONLY: %s", st)
+	}
+	_ = m.Close(other, woOwnerIno)
+	_ = m.Close(other, woOwnerIno)
+
+	// Open O_WRONLY on 0622 populates cache; subsequent O_RDONLY must still fail.
+	var woIno Ino
+	if st := m.Create(owner, 1, "oc_wo", 0622, 0, 0, &woIno, &Attr{}); st != 0 {
+		t.Fatalf("create oc_wo: %s", st)
+	}
+	defer m.Unlink(ctx, 1, "oc_wo")
+	_ = m.Close(owner, woIno)
+	if st := m.Open(other, woIno, syscall.O_WRONLY, &Attr{}); st != 0 {
+		t.Fatalf("open 0622 O_WRONLY: %s", st)
+	}
+	_ = m.Close(other, woIno)
+	if st := m.Open(other, woIno, syscall.O_RDONLY, &Attr{}); st != syscall.EACCES {
+		t.Fatalf("open cached 0622 O_RDONLY: got %s, want EACCES", st)
+	}
+	if base.of.IsOpen(woIno) {
+		t.Fatalf("rejected cached O_RDONLY leaked openfiles refs for inode %d", woIno)
+	}
+
+	// Immutable and append-only flags must still be enforced on open-cache hits.
+	var flagIno Ino
+	if st := m.Create(ctx, 1, "oc_flags", 0666, 0, 0, &flagIno, &Attr{}); st != 0 {
+		t.Fatalf("create oc_flags: %s", st)
+	}
+	defer func() {
+		_ = m.SetAttr(ctx, flagIno, SetAttrFlag, 0, &Attr{Flags: 0})
+		_ = m.Unlink(ctx, 1, "oc_flags")
+	}()
+	_ = m.Close(ctx, flagIno)
+	if st := m.SetAttr(ctx, flagIno, SetAttrFlag, 0, &Attr{Flags: FlagImmutable}); st != 0 {
+		t.Fatalf("set immutable: %s", st)
+	}
+	if st := m.Open(ctx, flagIno, syscall.O_RDONLY, &Attr{}); st != 0 {
+		t.Fatalf("open immutable O_RDONLY: %s", st)
+	}
+	_ = m.Close(ctx, flagIno)
+	if st := m.Open(ctx, flagIno, syscall.O_WRONLY, &Attr{}); st != syscall.EPERM {
+		t.Fatalf("open cached immutable O_WRONLY: got %s, want EPERM", st)
+	}
+	if base.of.IsOpen(flagIno) {
+		t.Fatalf("rejected cached immutable open leaked openfiles refs for inode %d", flagIno)
+	}
+	if st := m.SetAttr(ctx, flagIno, SetAttrFlag, 0, &Attr{Flags: FlagAppend}); st != 0 {
+		t.Fatalf("set append: %s", st)
+	}
+	if st := m.Open(ctx, flagIno, syscall.O_RDONLY, &Attr{}); st != 0 {
+		t.Fatalf("open append O_RDONLY: %s", st)
+	}
+	_ = m.Close(ctx, flagIno)
+	if st := m.Open(ctx, flagIno, syscall.O_WRONLY, &Attr{}); st != syscall.EPERM {
+		t.Fatalf("open cached append O_WRONLY: got %s, want EPERM", st)
+	}
+	if st := m.Open(ctx, flagIno, syscall.O_WRONLY|syscall.O_APPEND, &Attr{}); st != 0 {
+		t.Fatalf("open cached append O_WRONLY|O_APPEND: %s", st)
+	}
+	_ = m.Close(ctx, flagIno)
+	if base.of.IsOpen(flagIno) {
+		t.Fatalf("rejected cached append open leaked openfiles refs for inode %d", flagIno)
 	}
 }
 
@@ -4128,6 +4562,21 @@ func testDirStat(t *testing.T, m Meta) {
 		return m.GetDirStat(Background(), subInode)
 	}); err != nil {
 		t.Fatalf("test dir usage rename dst: %v", err)
+	}
+
+	for _, strict := range []bool{true, false} {
+		for _, tc := range []struct {
+			recursive bool
+			want      Summary
+		}{
+			{false, Summary{Dirs: 2, Files: 1, Length: 4097, Size: 4 * 4096}},
+			{true, Summary{Dirs: 2, Files: 2, Length: 2 * 4097, Size: 6 * 4096}},
+		} {
+			var got Summary
+			if st := m.GetSummary(Background(), testInode, &got, tc.recursive, strict); st != 0 || got != tc.want {
+				t.Fatalf("GetSummary(recursive=%t, strict=%t) returned %+v (%v), want %+v", tc.recursive, strict, got, st, tc.want)
+			}
+		}
 	}
 
 	// test unlink
@@ -6626,6 +7075,46 @@ func testBasicQuotaOperations(t *testing.T, m Meta, ctx Context, uid, gid uint32
 	}
 
 	qs = make(map[string]*Quota)
+	if err := m.HandleQuota(ctx, QuotaCheck, "", UserQuotaType, qs, false, false, false); err != nil {
+		t.Fatalf("HandleQuota check: %s", err)
+	}
+	if q := qs[fmt.Sprintf("uid:%d", uid)]; q == nil || q.MaxInodes != 10 {
+		t.Fatalf("HandleQuota check user quota for uid %d: %+v", uid, q)
+	}
+	if q := qs[fmt.Sprintf("gid:%d", gid)]; q == nil || q.MaxInodes != 20 {
+		t.Fatalf("HandleQuota check group quota for gid %d: %+v", gid, q)
+	}
+
+	t.Run("CheckSingleID", func(t *testing.T) {
+		for _, tt := range []struct {
+			qtype uint32
+			id    uint32
+			key   string
+		}{
+			{UserQuotaType, uid, fmt.Sprintf("uid:%d", uid)},
+			{GroupQuotaType, gid, fmt.Sprintf("gid:%d", gid)},
+		} {
+			result := make(map[string]*Quota)
+			require.NoError(t, m.HandleQuota(ctx, QuotaCheck, fmt.Sprint(tt.id), tt.qtype, result, false, false, false))
+			require.Equal(t, map[string]*Quota{tt.key: qs[tt.key]}, result)
+		}
+
+		groupQuota := qs[fmt.Sprintf("gid:%d", gid)]
+		engine := m.getBase().en
+		t.Cleanup(func() {
+			_, err := engine.doSetQuota(ctx, GroupQuotaType, uint64(gid), groupQuota)
+			assert.NoError(t, err)
+		})
+		_, err := engine.doSetQuota(ctx, GroupQuotaType, uint64(gid), &Quota{
+			MaxSpace: -1, MaxInodes: -1, UsedSpace: -1, UsedInodes: groupQuota.UsedInodes + 1,
+		})
+		require.NoError(t, err)
+
+		require.NoError(t, m.HandleQuota(ctx, QuotaCheck, fmt.Sprint(uid), UserQuotaType, make(map[string]*Quota), false, false, false))
+		require.Error(t, m.HandleQuota(ctx, QuotaCheck, fmt.Sprint(gid), GroupQuotaType, make(map[string]*Quota), false, false, false))
+	})
+
+	qs = make(map[string]*Quota)
 	if err := m.HandleQuota(ctx, QuotaList, "", AllQuotaType, qs, false, false, false); err != nil {
 		t.Fatalf("HandleQuota list: %s", err)
 	} else {
@@ -6886,7 +7375,23 @@ func testUserGroupQuota(t *testing.T, m Meta) {
 	gid := uint32(2001)
 
 	t.Run("BasicQuotaOperations", func(t *testing.T) {
-		testBasicQuotaOperations(t, m, ctx, uid, gid)
+		const name = "same-quota-id"
+		var inode Ino
+		var attr Attr
+		if st := m.Mknod(ctx, parent, name, TypeFile, 0644, 0, 0, "", &inode, &attr); st != 0 {
+			t.Fatalf("Mknod %s: %s", name, st)
+		}
+		t.Cleanup(func() {
+			if st := m.Unlink(ctx, parent, name, true); st != 0 {
+				t.Errorf("Unlink %s: %s", name, st)
+			}
+			m.FlushSession()
+		})
+		if st := m.SetAttr(ctx, inode, SetAttrUID|SetAttrGID, 0, &Attr{Uid: uid, Gid: uid}); st != 0 {
+			t.Fatalf("SetAttr UID and GID for %s: %s", name, st)
+		}
+		m.FlushSession()
+		testBasicQuotaOperations(t, m, ctx, uid, uid)
 	})
 
 	t.Run("QuotaFileOperations", func(t *testing.T) {
@@ -7704,6 +8209,9 @@ func TestRedisCleanupLeakedInodes(t *testing.T) {
 	defer m.CloseSession()
 
 	ctx := Background()
+	if err := m.rdb.Set(ctx, m.counterKey("nextInode"), uint64(1)<<32, 0).Err(); err != nil {
+		t.Fatalf("set inode counter: %s", err)
+	}
 	var inode Ino
 	if st := m.Mknod(ctx, RootInode, "held", TypeFile, 0644, 022, 0, "", &inode, nil); st != 0 {
 		t.Fatalf("create file: %s", st)
@@ -7715,8 +8223,12 @@ func TestRedisCleanupLeakedInodes(t *testing.T) {
 	if st := m.Unlink(ctx, RootInode, "held", true); st != 0 {
 		t.Fatalf("unlink held: %s", st)
 	}
-	if held, err := m.rdb.SIsMember(ctx, m.sustained(m.sid), inode.String()).Result(); err != nil || !held {
+	sessionKey := m.sustained(m.sid)
+	if held, err := m.rdb.SIsMember(ctx, sessionKey, inode.String()).Result(); err != nil || !held {
 		t.Fatalf("sustained inode: held=%t, err=%v", held, err)
+	}
+	if session, err := m.GetSession(m.sid, true); err != nil || !slices.Contains(session.Sustained, inode) {
+		t.Fatalf("session does not contain inode %d: %+v, err=%v", inode, session, err)
 	}
 
 	var leaked Ino
@@ -7739,6 +8251,45 @@ func TestRedisCleanupLeakedInodes(t *testing.T) {
 		}
 	}
 
+	staleSid := m.sid + 1
+	staleSsid := strconv.FormatUint(staleSid, 10)
+	staleKey := m.sustained(staleSid)
+	if err := m.rdb.HSet(ctx, m.sessionInfos(), staleSsid, "{}").Err(); err != nil {
+		t.Fatalf("add stale session info: %s", err)
+	}
+	if err := m.rdb.ZAdd(ctx, m.allSessions(), redis.Z{
+		Score:  float64(time.Now().Add(-time.Minute).Unix()),
+		Member: staleSsid,
+	}).Err(); err != nil {
+		t.Fatalf("add stale session: %s", err)
+	}
+	if err := m.rdb.SAdd(ctx, staleKey, "invalid").Err(); err != nil {
+		t.Fatalf("add invalid sustained member: %s", err)
+	}
+	m.cleanupLeakedInodes(true)
+	if exists, err := m.rdb.Exists(ctx, m.inodeKey(leaked)).Result(); err != nil || exists != 1 {
+		t.Fatalf("cleanup proceeded with an invalid sustained member: exists=%d, err=%v", exists, err)
+	}
+	if _, err := m.GetSession(staleSid, true); err == nil {
+		t.Fatal("expected an error reading the invalid sustained member")
+	}
+	var scanned int
+	if err := m.doScanSustainedInodes(ctx, func(uid, gid uint32, length uint64) error {
+		scanned++
+		return nil
+	}); err != nil || scanned != 1 {
+		t.Fatalf("scan sustained inodes: scanned=%d, err=%v", scanned, err)
+	}
+	if err := m.doCleanStaleSession(staleSid); err != nil {
+		t.Fatalf("clean stale session: %s", err)
+	}
+	if exists, err := m.rdb.Exists(ctx, staleKey).Result(); err != nil || exists != 0 {
+		t.Fatalf("stale sustained key still exists: exists=%d, err=%v", exists, err)
+	}
+	if _, err := m.GetSession(staleSid, false); err == nil {
+		t.Fatal("expected stale session to be removed")
+	}
+
 	m.cleanupLeakedInodes(true)
 	if exists, err := m.rdb.Exists(ctx, m.inodeKey(inode)).Result(); err != nil || exists != 1 {
 		t.Fatalf("sustained inode was deleted: exists=%d, err=%v", exists, err)
@@ -7748,6 +8299,9 @@ func TestRedisCleanupLeakedInodes(t *testing.T) {
 	}
 	if st := m.Close(ctx, inode); st != 0 {
 		t.Fatalf("close file: %s", st)
+	}
+	if members, err := m.rdb.SMembers(ctx, sessionKey).Result(); err != nil || len(members) != 0 {
+		t.Fatalf("sustained members after close: %v, err=%v", members, err)
 	}
 }
 
