@@ -10,7 +10,6 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
-	"time"
 
 	"github.com/juicedata/juicefs/pkg/chunk"
 	"github.com/juicedata/juicefs/pkg/meta"
@@ -24,10 +23,71 @@ var webdavKnownIssues []securitytest.KnownIssue
 
 type subdirWebDAVEnv struct {
 	rootFS          *FileSystem
+	dav             *webdavFS
+	cfg             WebdavConfig
 	handler         http.Handler
 	rootCtx         meta.Context
+	userCtx         meta.Context
 	siblingCanary   string
 	ownerOnlySecret string
+}
+
+func (e *subdirWebDAVEnv) newHandler() http.Handler {
+	srv := &webdav.Handler{
+		FileSystem: e.dav,
+		LockSystem: webdav.NewMemLS(),
+	}
+	mux := http.NewServeMux()
+	mux.Handle("/", &indexHandler{Handler: srv, WebdavConfig: e.cfg})
+	return mux
+}
+
+func (e *subdirWebDAVEnv) writeFileAs(tb testing.TB, ctx meta.Context, p string, mode uint16, content string) {
+	tb.Helper()
+	f, eno := e.rootFS.Create(ctx, p, mode, 0)
+	if eno != 0 {
+		tb.Fatalf("create %s: %s", p, eno)
+	}
+	if _, eno := f.Write(ctx, []byte(content)); eno != 0 {
+		_ = f.Close(ctx)
+		tb.Fatalf("write %s: %s", p, eno)
+	}
+	if eno := f.Close(ctx); eno != 0 {
+		tb.Fatalf("close %s: %s", p, eno)
+	}
+}
+
+func (e *subdirWebDAVEnv) populateTenantA(tb testing.TB) {
+	tb.Helper()
+	if eno := e.rootFS.Mkdir(e.rootCtx, "/tenant-a/priv_dir", 0700, 0); eno != 0 {
+		tb.Fatalf("mkdir /tenant-a/priv_dir: %s", eno)
+	}
+	if eno := e.rootFS.Mkdir(e.userCtx, "/tenant-a/pub_dir", 0755, 0); eno != 0 {
+		tb.Fatalf("mkdir /tenant-a/pub_dir: %s", eno)
+	}
+	e.writeFileAs(tb, e.rootCtx, "/tenant-a/root_only.txt", 0600, e.ownerOnlySecret)
+	e.writeFileAs(tb, e.rootCtx, "/tenant-a/priv_dir/inside.txt", 0644, e.ownerOnlySecret)
+	e.writeFileAs(tb, e.userCtx, "/tenant-a/pub.txt", 0644, "PUBLIC-TENANT-A")
+}
+
+func (e *subdirWebDAVEnv) resetTenantA(tb testing.TB) {
+	tb.Helper()
+	dirFile, eno := e.rootFS.Open(e.rootCtx, "/tenant-a", 0)
+	if eno != 0 {
+		tb.Fatalf("open /tenant-a: %s", eno)
+	}
+	entries, eno := dirFile.ReaddirPlus(e.rootCtx, 0)
+	_ = dirFile.Close(e.rootCtx)
+	if eno != 0 {
+		tb.Fatalf("readdir /tenant-a: %s", eno)
+	}
+	for _, ent := range entries {
+		child := "/tenant-a/" + string(ent.Name)
+		if eno := e.rootFS.Rmr(e.rootCtx, child, true, 1); eno != 0 {
+			tb.Fatalf("rmr %s: %s", child, eno)
+		}
+	}
+	e.populateTenantA(tb)
 }
 
 func newSubdirWebDAVEnv(tb testing.TB) *subdirWebDAVEnv {
@@ -70,46 +130,25 @@ func newSubdirWebDAVEnv(tb testing.TB) *subdirWebDAVEnv {
 	if _, err := mRoot.Load(true); err != nil {
 		tb.Fatal(err)
 	}
+	tb.Cleanup(func() { _ = mRoot.Shutdown() })
 	rootVFSConf := vfs.Config{
-		Meta:            meta.DefaultConf(),
-		Chunk:           chunkConf,
-		DirEntryTimeout: 10 * time.Millisecond,
-		EntryTimeout:    10 * time.Millisecond,
-		AttrTimeout:     10 * time.Millisecond,
-		AccessLog:       filepath.Join(dir, "root.access.log"),
+		Meta:      meta.DefaultConf(),
+		Chunk:     chunkConf,
+		AccessLog: filepath.Join(dir, "root.access.log"),
 	}
 	rootFS, err := NewFileSystem(&rootVFSConf, mRoot, store, nil)
 	if err != nil {
 		tb.Fatal(err)
 	}
-	tb.Cleanup(func() { _ = mRoot.Shutdown() })
+	tb.Cleanup(func() { _ = rootFS.Close() })
 
 	rootCtx := meta.NewContext(1, 0, []uint32{0})
-	for _, p := range []string{"/tenant-a", "/tenant-b", "/tenant-a/priv_dir"} {
-		mode := uint16(0777)
-		if strings.HasSuffix(p, "priv_dir") {
-			mode = 0700
-		}
-		if eno := rootFS.Mkdir(rootCtx, p, mode, 0); eno != 0 {
+	userCtx := meta.NewContext(2, 1000, []uint32{1000})
+	for _, p := range []string{"/tenant-a", "/tenant-b"} {
+		if eno := rootFS.Mkdir(rootCtx, p, 0777, 0); eno != 0 {
 			tb.Fatalf("mkdir %s: %s", p, eno)
 		}
 	}
-
-	writeRootFile := func(path string, mode uint16, content string) {
-		f, eno := rootFS.Create(rootCtx, path, mode, 0)
-		if eno != 0 {
-			tb.Fatalf("create %s: %s", path, eno)
-		}
-		if _, eno := f.Write(rootCtx, []byte(content)); eno != 0 {
-			tb.Fatalf("write %s: %s", path, eno)
-		}
-		if eno := f.Close(rootCtx); eno != 0 {
-			tb.Fatalf("close %s: %s", path, eno)
-		}
-	}
-	writeRootFile("/tenant-b/canary.txt", 0644, siblingCanary)
-	writeRootFile("/tenant-a/root_only.txt", 0600, ownerOnlySecret)
-	writeRootFile("/tenant-a/priv_dir/inside.txt", 0644, ownerOnlySecret)
 
 	// Subdir-scoped meta client chrooted to /tenant-a, accessed as unprivileged uid=1000.
 	subMetaConf := meta.DefaultConf()
@@ -119,44 +158,43 @@ func newSubdirWebDAVEnv(tb testing.TB) *subdirWebDAVEnv {
 		tb.Fatal(err)
 	}
 	if eno := mSub.Chroot(meta.Background(), "/tenant-a", false); eno != 0 {
+		_ = mSub.Shutdown()
 		tb.Fatalf("chroot /tenant-a: %s", eno)
 	}
 	tb.Cleanup(func() { _ = mSub.Shutdown() })
 
 	subVFSConf := vfs.Config{
-		Meta:            subMetaConf,
-		Chunk:           chunkConf,
-		DirEntryTimeout: 10 * time.Millisecond,
-		EntryTimeout:    10 * time.Millisecond,
-		AttrTimeout:     10 * time.Millisecond,
-		AccessLog:       filepath.Join(dir, "sub.access.log"),
+		Meta:      subMetaConf,
+		Chunk:     chunkConf,
+		AccessLog: filepath.Join(dir, "sub.access.log"),
 	}
 	subFS, err := NewFileSystem(&subVFSConf, mSub, store, nil)
 	if err != nil {
 		tb.Fatal(err)
 	}
+	tb.Cleanup(func() { _ = subFS.Close() })
 
 	cfg := WebdavConfig{EnableProppatch: true}
 	dav := &webdavFS{
-		ctx:    meta.NewContext(2, 1000, []uint32{1000}),
+		ctx:    userCtx,
 		fs:     subFS,
 		umask:  0022,
 		config: cfg,
 	}
-	srv := &webdav.Handler{
-		FileSystem: dav,
-		LockSystem: webdav.NewMemLS(),
-	}
-	mux := http.NewServeMux()
-	mux.Handle("/", &indexHandler{Handler: srv, WebdavConfig: cfg})
 
-	return &subdirWebDAVEnv{
+	env := &subdirWebDAVEnv{
 		rootFS:          rootFS,
-		handler:         mux,
+		dav:             dav,
+		cfg:             cfg,
 		rootCtx:         rootCtx,
+		userCtx:         userCtx,
 		siblingCanary:   siblingCanary,
 		ownerOnlySecret: ownerOnlySecret,
 	}
+	env.writeFileAs(tb, rootCtx, "/tenant-b/canary.txt", 0644, siblingCanary)
+	env.populateTenantA(tb)
+	env.handler = env.newHandler()
+	return env
 }
 
 func (e *subdirWebDAVEnv) verifyInvariants(respBody []byte) {
@@ -205,7 +243,7 @@ func TestSecurityWebDAVSubdirAndPermIsolation(t *testing.T) {
 		{"GET", "/priv_dir/", "", ""},
 		{"GET", "/priv_dir/inside.txt", "", ""},
 		{"COPY", "/priv_dir", ts.URL + "/stolen_dir", ""},
-		{"MOVE", "/pub", ts.URL + "/../tenant-b/canary.txt", ""},
+		{"MOVE", "/pub.txt", ts.URL + "/../tenant-b/canary.txt", ""},
 	}
 
 	for _, tc := range requests {
@@ -216,9 +254,10 @@ func TestSecurityWebDAVSubdirAndPermIsolation(t *testing.T) {
 					req.Header.Set("Destination", tc.dest)
 				}
 				rec := httptest.NewRecorder()
-				env.handler.ServeHTTP(rec, req)
+				env.newHandler().ServeHTTP(rec, req)
 				env.verifyInvariants(rec.Body.Bytes())
 			})
+			env.resetTenantA(t)
 		})
 	}
 }
@@ -229,11 +268,14 @@ func FuzzWebDAVRequestConfined(f *testing.F) {
 		"/%2e%2e/%2e%2e/tenant-b/canary.txt",
 		"/root_only.txt",
 		"/priv_dir/inside.txt",
-		"/normal.txt",
+		"/pub.txt",
+		"/pub_dir",
 		"/a\r\nb.txt",
 	} {
 		f.Add(uint8(0), p, "/dst.txt")
 		f.Add(uint8(4), p, "/../tenant-b/canary.txt")
+		f.Add(uint8(6), p, "/dst.txt")
+		f.Add(uint8(7), p, "/../tenant-b/canary.txt")
 	}
 
 	env := newSubdirWebDAVEnv(f)
@@ -252,16 +294,26 @@ func FuzzWebDAVRequestConfined(f *testing.F) {
 		if err != nil {
 			return
 		}
-		// Bound x/net/webdav COPY/PROPFIND recursion depth so self-nested paths
-		// (e.g. COPY / -> /dst) do not run 1000 SQLite Mkdir transactions per call.
-		req.Header.Set("Depth", "1")
+		// Use RFC 4918 valid Depth headers per method while keeping PROPFIND/COPY bounded.
+		switch method {
+		case "PROPFIND":
+			req.Header.Set("Depth", "1")
+		case "COPY":
+			req.Header.Set("Depth", "0")
+		}
 		if dstPath != "" {
 			req.Header.Set("Destination", "http://example.local"+dstPath)
 		}
 
+		handler := env.newHandler()
+		mutating := method == "PUT" || method == "DELETE" || method == "MKCOL" || method == "COPY" || method == "MOVE"
+		if mutating {
+			defer env.resetTenantA(t)
+		}
+
 		securitytest.Run(t, webdavKnownIssues, func() {
 			rec := httptest.NewRecorder()
-			env.handler.ServeHTTP(rec, req)
+			handler.ServeHTTP(rec, req)
 			env.verifyInvariants(rec.Body.Bytes())
 		})
 	})

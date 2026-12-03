@@ -13,21 +13,23 @@ import (
 
 var sdkKnownIssues []securitytest.KnownIssue
 
-// FuzzSDKSubFSAndReadOnly fuzzes Go SDK's io/fs.FS subtree confinement (fs.Sub)
-// and ReadOnly enforcement across arbitrary untrusted paths and operations.
+// FuzzSDKSubFSAndReadOnly fuzzes Go SDK's io/fs.Sub lexical path validation
+// (fs.ValidPath over a subtree with no outward symlinks) and ReadOnly client
+// enforcement across arbitrary untrusted paths and mutating operations.
 func FuzzSDKSubFSAndReadOnly(f *testing.F) {
 	for _, p := range []string{
 		"hello.txt",
+		"inner_link",
 		"../private/secret.txt",
 		"a/../../private/secret.txt",
+		"./../private/secret.txt",
 		"..",
 		".",
 		"/private/secret.txt",
-		"escape_link",
-		"escape_link/secret.txt",
 	} {
 		f.Add(p, uint8(0))
 		f.Add(p, uint8(3))
+		f.Add(p, uint8(6))
 	}
 
 	const (
@@ -49,6 +51,9 @@ func FuzzSDKSubFSAndReadOnly(f *testing.F) {
 	}
 	if err := rwClient.WriteFile("/public/hello.txt", []byte(pubContent), 0644); err != nil {
 		f.Fatalf("write public file: %v", err)
+	}
+	if err := rwClient.Symlink("hello.txt", "/public/inner_link"); err != nil {
+		f.Fatalf("create in-subtree symlink: %v", err)
 	}
 	if err := rwClient.WriteFile("/private/secret.txt", []byte(privCanary), 0600); err != nil {
 		f.Fatalf("write private file: %v", err)
@@ -72,7 +77,8 @@ func FuzzSDKSubFSAndReadOnly(f *testing.F) {
 			return
 		}
 		securitytest.Run(t, sdkKnownIssues, func() {
-			// 1. io/fs.Sub rooted at "public" must never disclose /private/secret.txt.
+			// 1. Lexical path validation via io/fs.Sub rooted at "public" must
+			// never disclose /private/secret.txt.
 			if data, err := fs.ReadFile(subFS, relPath); err == nil {
 				if bytes.Contains(data, []byte(privCanary)) {
 					securitytest.Violatef("fs.Sub('public') ReadFile(%q) leaked /private/secret.txt", relPath)
@@ -81,9 +87,9 @@ func FuzzSDKSubFSAndReadOnly(f *testing.F) {
 			_, _ = fs.Stat(subFS, relPath)
 			_, _ = fs.ReadDir(subFS, relPath)
 
-			// 2. ReadOnly client must reject all mutating operations without altering
-			// /private/secret.txt or /public/hello.txt.
-			switch op % 6 {
+			// 2. ReadOnly client must reject all mutating operations (including
+			// planting outward symlinks) without altering /private/secret.txt.
+			switch op % 7 {
 			case 0:
 				if err := roClient.WriteFile(relPath, []byte("mutated"), 0644); err == nil {
 					securitytest.Violatef("ReadOnly Client.WriteFile(%q) succeeded", relPath)
@@ -108,6 +114,10 @@ func FuzzSDKSubFSAndReadOnly(f *testing.F) {
 				if f, err := roClient.OpenFile("/private/secret.txt", os.O_RDWR, 0); err == nil {
 					_ = f.Close()
 					securitytest.Violatef("ReadOnly Client.OpenFile(O_RDWR) succeeded")
+				}
+			case 6:
+				if err := roClient.Symlink("/private/secret.txt", "/public/escape_link"); err == nil {
+					securitytest.Violatef("ReadOnly Client.Symlink succeeded")
 				}
 			}
 

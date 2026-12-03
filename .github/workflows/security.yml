@@ -1,7 +1,7 @@
 name: security
 
-# Runs on PRs touching security checks/tests/corpora (short fuzzing),
-# on pushes to main/release/ci branches touching security checks, and nightly via schedule (long fuzzing).
+# Runs on PRs and pushes touching Go code, dependencies, or security checks (short fuzzing),
+# and nightly via schedule (long fuzzing).
 on:
   push:
     branches:
@@ -9,10 +9,10 @@ on:
       - 'release-**'
       - 'ci/**'
     paths:
+      - '**.go'
+      - 'go.mod'
+      - 'go.sum'
       - '**/testdata/fuzz/**'
-      - '**/*_security_test.go'
-      - '**/*_fuzz_test.go'
-      - 'pkg/securitytest/**'
       - '.github/workflows/security.yml'
       - '.github/scripts/security/**'
   pull_request:
@@ -21,10 +21,10 @@ on:
       - 'main'
       - 'release-**'
     paths:
+      - '**.go'
+      - 'go.mod'
+      - 'go.sum'
       - '**/testdata/fuzz/**'
-      - '**/*_security_test.go'
-      - '**/*_fuzz_test.go'
-      - 'pkg/securitytest/**'
       - '.github/workflows/security.yml'
       - '.github/scripts/security/**'
   schedule:
@@ -140,7 +140,7 @@ jobs:
       - name: Run security regression tests
         run: |
           set -o pipefail  # keep go test's exit status through tee
-          go test ${{ steps.list.outputs.pkgs }} -tags ${TEST_TAGS} -gcflags=${TEST_GCFLAGS} -count=1 -v \
+          go test ${{ steps.list.outputs.pkgs }} -race -tags ${TEST_TAGS} -gcflags=${TEST_GCFLAGS} -count=1 -v \
             -run '^(TestSecurity|Fuzz)' 2>&1 | tee regression.log
           # Surface tracked-but-unfixed issues in the job summary.
           { echo "### Known unfixed security issues (skipped)"; grep -E 'known issue' regression.log | sort -u | sed 's/^ */- /'; } >> "$GITHUB_STEP_SUMMARY" || true

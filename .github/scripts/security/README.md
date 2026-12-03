@@ -1,16 +1,17 @@
 # Security checks
 
-`.github/workflows/security.yml` runs on PRs touching security checks, fuzz
-targets or fuzz corpora (3m per fuzz target), and nightly on `main` (15m per
-fuzz target). Static semantic taint analysis across Go, Java (`sdk/java`), and
-Python (`sdk/python`) also runs in `.github/workflows/codeql-analysis.yml`
-using the `security-extended` query suite.
+`.github/workflows/security.yml` runs on PRs and pushes touching Go code,
+dependencies, security checks, or fuzz corpora (3m per fuzz target), and nightly
+on `main` (15m per fuzz target). Static semantic taint analysis across Go, Java
+(`sdk/java`), and Python (`sdk/python`) also runs in
+`.github/workflows/codeql-analysis.yml` using the `security-extended` query
+suite.
 
 | Job | What it does | Fails on |
 |-----|--------------|----------|
 | govulncheck | Known CVEs reachable from our code | Findings missing from `govulncheck-baseline.txt` |
 | gosec | High-signal rules only (see `GOSEC_RULES`) | Findings exceeding per-`(rule, file)` counts in `gosec-baseline.txt` |
-| regression | `TestSecurity*` tests and checked-in fuzz corpora | Any failure |
+| regression | `TestSecurity*` tests and checked-in fuzz corpora (with `-race`) | Any failure or data race |
 | fuzz | Every `Fuzz*` target, corpus cached across runs | Any invariant violation or panic |
 
 Regenerate a baseline after fixing or accepting findings:
@@ -31,8 +32,8 @@ helpers live in `pkg/securitytest`.
 Run them locally without external services:
 
 ```bash
-go test ./cmd/... ./pkg/... ./sdk/... -tags security -run '^(TestSecurity|Fuzz)'
-go test ./pkg/gateway -tags security -run '^$' -fuzz '^FuzzGatewayPathConfined$' -fuzztime 1m
+go test ./cmd/... ./pkg/... ./sdk/... -race -tags security -run '^(TestSecurity|Fuzz)'
+go test ./pkg/gateway -tags security -run '^$' -fuzz '^FuzzGatewayObjectPathConfined$' -fuzztime 1m
 ```
 
 ## Writing a target

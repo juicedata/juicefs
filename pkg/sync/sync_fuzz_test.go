@@ -5,6 +5,7 @@ package sync
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"strings"
 	"testing"
 	"time"
@@ -49,13 +50,27 @@ func FuzzSyncFilterRules(f *testing.F) {
 	})
 }
 
+func normalizeJSONString(t *testing.T, s string) string {
+	t.Helper()
+	b, err := json.Marshal(s)
+	if err != nil {
+		t.Fatalf("json.Marshal(%q): %v", s, err)
+	}
+	var out string
+	if err := json.Unmarshal(b, &out); err != nil {
+		t.Fatalf("json.Unmarshal: %v", err)
+	}
+	return out
+}
+
 // FuzzCheckpointRoundTripAndCorruptLoad fuzzes CheckpointManager Save/Load
 // round-tripping across arbitrary prefixes and object keys, as well as loading
-// corrupted top-level checkpoint JSON streams.
+// corrupted checkpoint JSON streams (including malformed nested entries).
 func FuzzCheckpointRoundTripAndCorruptLoad(f *testing.F) {
-	f.Add("dir/", "dir/file.bin", int64(1024), []byte(`{"version":1,"prefix_states":{}}`))
+	f.Add("dir/", "dir/file.bin", int64(1024), []byte(`{"prefix_state":{}}`))
 	f.Add("", "a\x00b/\"quote\"\\slash", int64(0), []byte(`not-json`))
-	f.Add("sub/nested/", "sub/nested/k", int64(4096), []byte(`{}`))
+	f.Add("sub/nested/", "sub/nested/k", int64(4096), []byte(`{"prefix_state":{"p":{"pending_keys":{"k":{}}}}}`))
+	f.Add("p/", "p/obj", int64(128), []byte(`{"prefix_state":{"p":{"failed_keys":{"k":{"mtime":123,"key":"k"}}}}}`))
 
 	f.Fuzz(func(t *testing.T, prefix, key string, size int64, corrupt []byte) {
 		if len(prefix) > 256 || len(key) > 512 || len(corrupt) > 64<<10 {
@@ -78,11 +93,13 @@ func FuzzCheckpointRoundTripAndCorruptLoad(f *testing.F) {
 			mgr := NewCheckpointManager(src, dst, cfg)
 
 			// 1. Round-trip Save -> Load with arbitrary prefix/key strings.
+			var savedObj object.Object
 			if key != "" {
 				if err := src.Put(context.Background(), key, bytes.NewReader([]byte("x"))); err == nil {
 					if obj, herr := src.Head(context.Background(), key); herr == nil {
 						mgr.AddPendingKey(prefix, obj)
 						mgr.UpdateLastListedKey(prefix, obj)
+						savedObj = obj
 					}
 				}
 			}
@@ -94,6 +111,23 @@ func FuzzCheckpointRoundTripAndCorruptLoad(f *testing.F) {
 			if err != nil || loaded == nil {
 				securitytest.Violatef("CheckpointManager.Load after Save failed: %v", err)
 			}
+			normPrefix := normalizeJSONString(t, prefix)
+			ps, ok := loaded.PrefixState[normPrefix]
+			if !ok || ps == nil {
+				securitytest.Violatef("loaded checkpoint missing prefix %q (normalized %q)", prefix, normPrefix)
+			}
+			if savedObj != nil {
+				normKey := normalizeJSONString(t, savedObj.Key())
+				if ps.LastListedKey != normKey {
+					securitytest.Violatef("loaded LastListedKey = %q, want %q", ps.LastListedKey, normKey)
+				}
+				restoredObj, ok := ps.PendingKeys[normKey]
+				if !ok || restoredObj == nil {
+					securitytest.Violatef("loaded PendingKeys missing key %q", normKey)
+				} else if restoredObj.Size() != savedObj.Size() {
+					securitytest.Violatef("loaded pending object size = %d, want %d", restoredObj.Size(), savedObj.Size())
+				}
+			}
 
 			// 2. Multipart upload checkpoint state matching.
 			store := newMultipartUploadStore(nil)
@@ -103,12 +137,10 @@ func FuzzCheckpointRoundTripAndCorruptLoad(f *testing.F) {
 				securitytest.Violatef("multipartUploadState did not match original size/mtime")
 			}
 
-			// 3. Loading arbitrary top-level corrupt checkpoint JSON (without inner
-			// PrefixState entries) must reject invalid JSON without panicking.
-			if !bytes.Contains(corrupt, []byte("pending_keys")) && !bytes.Contains(corrupt, []byte("failed_keys")) {
-				_ = dst.Put(context.Background(), mgr.checkpointKey, bytes.NewReader(corrupt))
-				_, _ = mgr.Load()
-			}
+			// 3. Loading arbitrary corrupt checkpoint JSON (including malformed
+			// nested pending_keys / failed_keys entries) must never panic.
+			_ = dst.Put(context.Background(), mgr.checkpointKey, bytes.NewReader(corrupt))
+			_, _ = mgr.Load()
 		})
 	})
 }

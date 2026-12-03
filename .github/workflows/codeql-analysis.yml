@@ -81,7 +81,7 @@ jobs:
       - name: Perform CodeQL Analysis
         uses: github/codeql-action/analyze@v3
         with:
-          category: "/language:${{ matrix.language }}"
+          category: ".github/workflows/codeql-analysis.yml:analyze/language:${{ matrix.language }}"
           output: ../results
           upload: failure-only
 
@@ -96,7 +96,7 @@ jobs:
         uses: github/codeql-action/upload-sarif@v3
         with:
           sarif_file: ../results
-          category: "/language:${{ matrix.language }}"
+          category: ".github/workflows/codeql-analysis.yml:analyze/language:${{ matrix.language }}"
 
       - name: Send Slack Notification
         if: failure() && (github.event_name == 'schedule' || (github.event_name == 'push' && !startsWith(github.ref_name, 'ci/')))

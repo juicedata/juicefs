@@ -111,9 +111,12 @@ func FuzzOpenAndReadCacheFile(f *testing.F) {
 				}
 			}
 
-			bufSize := int(readLen)%65536 + 1
+			// Constrain the read range to the declared logical block [0, length),
+			// matching rSlice.ReadAt's caller contract in cached_store.go.
+			off := int(readOff) % length
+			bufSize := int(readLen)%(length-off) + 1
 			buf := make([]byte, bufSize)
-			_, _ = cf.ReadAt(buf, int64(readOff))
+			_, _ = cf.ReadAt(buf, int64(off))
 		})
 		if leaked := countOpenFDsForPath(t, name); leaked > 0 {
 			t.Fatalf("openCacheFile leaked %d FD(s) for %s", leaked, name)
