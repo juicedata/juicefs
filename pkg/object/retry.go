@@ -183,15 +183,6 @@ func (r *withRetry) List(ctx context.Context, prefix, startAfter, token, delimit
 	return
 }
 
-// ListAll only retries starting the listing; errors during it are reported through the channel.
-func (r *withRetry) ListAll(ctx context.Context, prefix, marker string, followLink bool) (ch <-chan Object, err error) {
-	err = r.run(ctx, "LIST", prefix, nil, func() (err error) {
-		ch, err = r.ObjectStorage.ListAll(ctx, prefix, marker, followLink)
-		return
-	})
-	return
-}
-
 func (r *withRetry) CreateMultipartUpload(ctx context.Context, key string) (mu *MultipartUpload, err error) {
 	err = r.run(ctx, "CREATE_MPU", key, nil, func() (err error) {
 		mu, err = r.ObjectStorage.CreateMultipartUpload(ctx, key)
