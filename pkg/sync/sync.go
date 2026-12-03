@@ -459,12 +459,14 @@ func copyPerms(dst object.ObjectStorage, obj object.Object, config *Config) {
 	key := obj.Key()
 	fi := obj.(object.File)
 	if !fi.IsSymlink() || !config.Links {
-		// chmod needs to be executed after chown, because chown will change setuid setgid to be invalid.
-		if err := dst.(object.FileSystem).Chown(key, fi.Owner(), fi.Group()); err != nil {
-			logger.Warnf("Chown %s to (%s,%s): %s", key, fi.Owner(), fi.Group(), err)
-		}
-		if err := dst.(object.FileSystem).Chmod(key, fi.Mode()); err != nil {
-			logger.Warnf("Chmod %s to %o: %s", key, fi.Mode(), err)
+		if fs, ok := object.As[object.FileSystem](dst); ok {
+			// chmod needs to be executed after chown, because chown will change setuid setgid to be invalid.
+			if err := fs.Chown(key, fi.Owner(), fi.Group()); err != nil {
+				logger.Warnf("Chown %s to (%s,%s): %s", key, fi.Owner(), fi.Group(), err)
+			}
+			if err := fs.Chmod(key, fi.Mode()); err != nil {
+				logger.Warnf("Chmod %s to %o: %s", key, fi.Mode(), err)
+			}
 		}
 	}
 	logger.Debugf("Copied permissions (%s:%s:%s) for %s in %s", fi.Owner(), fi.Group(), fi.Mode(), key, time.Since(start))
@@ -624,12 +626,12 @@ func doCheckSum(src, dst object.ObjectStorage, key string, srcChksumPtr *uint32,
 	if obj.IsSymlink() && config.Links && (config.CheckAll || config.CheckNew) {
 		var srcLink, dstLink string
 		var err error
-		if s, ok := src.(object.SupportSymlink); ok {
+		if s, ok := object.As[object.SupportSymlink](src); ok {
 			if srcLink, err = s.Readlink(key); err != nil {
 				return err
 			}
 		}
-		if s, ok := dst.(object.SupportSymlink); ok {
+		if s, ok := object.As[object.SupportSymlink](dst); ok {
 			if dstLink, err = s.Readlink(key); err != nil {
 				return err
 			}
@@ -827,7 +829,7 @@ func doUploadPart(src, dst object.ObjectStorage, srckey string, off, size int64,
 		r := &chksumReader{in, 0, calChksum}
 		pr := newProgressReader(r, size)
 		err = utils.ErrNotSUP
-		if obj, ok := dst.(object.SupportUploadPartStream); ok {
+		if obj, ok := object.As[object.SupportUploadPartStream](dst); ok {
 			part, err = obj.UploadPartStream(key, uploadID, num+1, pr)
 		}
 
@@ -1211,7 +1213,7 @@ func worker(tasks chan object.Object, src, dst object.ObjectStorage, config *Con
 				}
 			}
 			if err == nil {
-				if mc, ok := dst.(object.MtimeChanger); ok {
+				if mc, ok := object.As[object.MtimeChanger](dst); ok {
 					if err = mc.Chtimes(obj.Key(), obj.Mtime()); err != nil && !errors.Is(err, utils.ErrNotSUP) {
 						logger.Warnf("Update mtime of %s: %s", key, err)
 					}
@@ -1278,16 +1280,23 @@ func checkChange(src, dst object.ObjectStorage, obj object.Object, key string, c
 }
 
 func copyLink(src object.ObjectStorage, dst object.ObjectStorage, key string) error {
-	var p string
-	var err error
-	if p, err = src.(object.SupportSymlink).Readlink(key); err != nil {
+	srcSL, ok := object.As[object.SupportSymlink](src)
+	if !ok {
+		return utils.ErrNotSUP
+	}
+	dstSL, ok := object.As[object.SupportSymlink](dst)
+	if !ok {
+		return utils.ErrNotSUP
+	}
+	p, err := srcSL.Readlink(key)
+	if err != nil {
 		return err
 	}
 	return try(3, func() (err error) {
 		// TODO: use relative path based on option
-		if err := dst.(object.SupportSymlink).Symlink(p, key); err != nil {
+		if err := dstSL.Symlink(p, key); err != nil {
 			if info, err := dst.Head(ctx, key); err == nil && info.IsSymlink() {
-				if cPath, err2 := dst.(object.SupportSymlink).Readlink(key); err2 == nil && p == cPath {
+				if cPath, err2 := dstSL.Readlink(key); err2 == nil && p == cPath {
 					return nil
 				}
 			}
@@ -1295,7 +1304,7 @@ func copyLink(src object.ObjectStorage, dst object.ObjectStorage, key string) er
 				logger.Errorf("delete %s from %s failed: %s", key, dst, err)
 				return err
 			}
-			if err := dst.(object.SupportSymlink).Symlink(p, key); err != nil {
+			if err := dstSL.Symlink(p, key); err != nil {
 				logger.Warnf("symlink %s to %s error %s", p, key, err)
 				return err
 			}
@@ -1958,7 +1967,7 @@ func produceSingleObject(tasks chan<- object.Object, src, dst object.ObjectStora
 	obj, err := src.Head(ctx, key)
 	if err != nil {
 		if config.Links && (errors.Is(err, utils.ErrExtlink) || errors.Is(err, syscall.ENOTSUP) || errors.Is(err, os.ErrNotExist)) {
-			if sl, ok := src.(object.SupportSymlink); ok {
+			if sl, ok := object.As[object.SupportSymlink](src); ok {
 				if target, e := sl.Readlink(key); e == nil {
 					obj, err = object.NewSymlink(key, target), nil
 				} else {

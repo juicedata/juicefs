@@ -19,6 +19,8 @@ package cmd
 import (
 	"bytes"
 	"context"
+	"crypto/rand"
+	"crypto/rsa"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -48,7 +50,7 @@ func TestCreateSyncStorageWithoutConfiguredTiers(t *testing.T) {
 	logger.SetOutput(&logs)
 	defer logger.SetOutput(originalOutput)
 
-	if _, err := createSyncStorage(storageName+"://bucket/prefix", &juicesync.Config{}); err != nil {
+	if _, _, err := createSyncStorage(storageName+"://bucket/prefix", &juicesync.Config{}); err != nil {
 		t.Fatalf("create sync storage: %s", err)
 	}
 	if initCalls != 1 {
@@ -247,7 +249,7 @@ func TestCreateSyncStorageSwiftPathStyle(t *testing.T) {
 		{"swift://u:p@" + host + "/me%40example.com?path-style=true", "swift://me@example.com/"},
 		{"swift://u:p@" + host + "/a%25b%3Fc/x/?path-style=true", "swift://a%b?c/x/"},
 	} {
-		store, err := createSyncStorage(c.uri, conf)
+		store, _, err := createSyncStorage(c.uri, conf)
 		if err != nil {
 			t.Fatalf("%s: %s", c.uri, err)
 		}
@@ -255,7 +257,7 @@ func TestCreateSyncStorageSwiftPathStyle(t *testing.T) {
 			t.Errorf("%s: got %s, want %s", c.uri, store.String(), c.want)
 		}
 	}
-	if _, err := createSyncStorage("swift://u:p@"+host+"/?path-style=true", conf); err == nil {
+	if _, _, err := createSyncStorage("swift://u:p@"+host+"/?path-style=true", conf); err == nil {
 		t.Error("expected an error for a path-style URL without a container")
 	}
 	if len(authed) != 3 || authed[0] != "u" {
@@ -276,4 +278,104 @@ func TestCreateSyncStorageSwiftPathStyle(t *testing.T) {
 			t.Errorf("hasTrailingSlash(%s) = %v, want %v", uri, got, want)
 		}
 	}
+}
+
+func TestCreateSyncStorageCheckpointDir(t *testing.T) {
+	const scheme = "ckpt-dir-test"
+	var base object.ObjectStorage
+	object.Register(scheme, func(bucket, accessKey, secretKey, token string) (object.ObjectStorage, error) {
+		return base, nil
+	})
+	src, _ := object.CreateStorage("mem", "src", "", "", "")
+
+	for _, tc := range []struct {
+		name       string
+		uri        string
+		wantPrefix string
+	}{
+		{"prefix_dir", scheme + "://bucket/subdir/", "subdir/.juicefs-sync-checkpoint."},
+		{"prefix_file", scheme + "://bucket/subdir/file", "subdir/.juicefs-sync-checkpoint."},
+		{"prefix_toplevel_file", scheme + "://bucket/file", ".juicefs-sync-checkpoint."},
+		{"prefix_nested_file", scheme + "://bucket/a/b/c", "a/b/.juicefs-sync-checkpoint."},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			base, _ = object.CreateStorage("mem", "bucket", "", "", "")
+			dst, ckptDst, err := createSyncStorage(tc.uri, &juicesync.Config{})
+			if err != nil {
+				t.Fatalf("createSyncStorage(%q): %v", tc.uri, err)
+			}
+			if (dst == ckptDst) != strings.HasSuffix(tc.uri, "/") {
+				t.Errorf("dst == ckptDst is %v for %q", dst == ckptDst, tc.uri)
+			}
+			cfg := &juicesync.Config{CheckpointStorage: ckptDst}
+			mgr := juicesync.NewCheckpointManager(src, dst, cfg)
+			if err := mgr.Save(&juicesync.Checkpoint{PrefixState: make(map[string]*juicesync.PrefixState)}); err != nil {
+				t.Fatalf("Save: %v", err)
+			}
+			if _, err := juicesync.NewCheckpointManager(src, dst, cfg).Load(); err != nil {
+				t.Fatalf("Load: %v", err)
+			}
+			objs, _, _, err := base.List(context.Background(), "", "", "", "", 10, false)
+			if err != nil || len(objs) != 1 {
+				t.Fatalf("List base: objs=%v, err=%v", objs, err)
+			}
+			if !strings.HasPrefix(objs[0].Key(), tc.wantPrefix) {
+				t.Errorf("checkpoint saved at %q, want prefix %q", objs[0].Key(), tc.wantPrefix)
+			}
+		})
+	}
+
+	t.Run("encrypted_local_single_file", func(t *testing.T) {
+		privKey, err := rsa.GenerateKey(rand.Reader, 2048)
+		if err != nil {
+			t.Fatalf("generate rsa key: %v", err)
+		}
+		keyPath := filepath.Join(t.TempDir(), "rsa.pem")
+		if err := os.WriteFile(keyPath, []byte(object.ExportRsaPrivateKeyToPem(privKey, "")), 0600); err != nil {
+			t.Fatalf("write rsa key: %v", err)
+		}
+
+		dstParent := t.TempDir()
+		dstFile := filepath.Join(dstParent, "target.txt")
+		dst, ckptDst, err := createSyncStorage(dstFile, &juicesync.Config{})
+		if err != nil {
+			t.Fatalf("createSyncStorage: %v", err)
+		}
+		dst, err = wrapSyncEncryptedStore(dst, keyPath, "", "encrypt", object.AES256GCM_RSA)
+		if err != nil {
+			t.Fatalf("wrapSyncEncryptedStore: %v", err)
+		}
+		if _, ok := object.As[object.FileSystem](dst); !ok {
+			t.Fatalf("encrypted single-file filestore should preserve FileSystem")
+		}
+		if _, ok := object.As[object.SupportSymlink](dst); !ok {
+			t.Fatalf("encrypted single-file filestore should preserve SupportSymlink")
+		}
+
+		ckptDst, err = wrapSyncEncryptedStore(ckptDst, keyPath, "", "encrypt", object.AES256GCM_RSA)
+		if err != nil {
+			t.Fatalf("wrapSyncEncryptedStore parent: %v", err)
+		}
+
+		cfg := &juicesync.Config{CheckpointStorage: ckptDst}
+		mgr := juicesync.NewCheckpointManager(src, dst, cfg)
+		if err := mgr.Save(&juicesync.Checkpoint{PrefixState: make(map[string]*juicesync.PrefixState)}); err != nil {
+			t.Fatalf("Save: %v", err)
+		}
+		if _, err := juicesync.NewCheckpointManager(src, dst, cfg).Load(); err != nil {
+			t.Fatalf("Load: %v", err)
+		}
+
+		entries, err := os.ReadDir(dstParent)
+		if err != nil || len(entries) != 1 {
+			t.Fatalf("ReadDir(%q): entries=%v, err=%v", dstParent, entries, err)
+		}
+		if !strings.HasPrefix(entries[0].Name(), ".juicefs-sync-checkpoint.") {
+			t.Fatalf("checkpoint placed at %q instead of parent directory", entries[0].Name())
+		}
+		raw, err := os.ReadFile(filepath.Join(dstParent, entries[0].Name()))
+		if err != nil || bytes.HasPrefix(bytes.TrimSpace(raw), []byte("{")) {
+			t.Fatalf("expected encrypted checkpoint payload on disk, err=%v", err)
+		}
+	})
 }

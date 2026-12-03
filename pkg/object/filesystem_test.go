@@ -140,12 +140,12 @@ func testUnsafeKeys(t *testing.T, s ObjectStorage) {
 	_, _, _, err = s.List(ctx, "../", "", "", "/", 10, true)
 	unsafe("List", err)
 	optional("Copy", s.Copy(ctx, "copied", bad))
-	if fs, ok := s.(FileSystem); ok {
+	if fs, ok := As[FileSystem](s); ok {
 		optional("Chmod", fs.Chmod(bad, 0755))
 		optional("Chown", fs.Chown(bad, "nobody", "nogroup"))
 		optional("Chtimes", fs.Chtimes(bad, time.Now()))
 	}
-	if ss, ok := s.(SupportSymlink); ok {
+	if ss, ok := As[SupportSymlink](s); ok {
 		optional("Symlink", ss.Symlink("x/x.txt", bad))
 		_, err = ss.Readlink(bad)
 		optional("Readlink", err)
@@ -246,7 +246,7 @@ func testFileSystem(t *testing.T, s ObjectStorage) {
 		t.Fatalf("testKeysEqual fail: %s", err)
 	}
 
-	if ss, ok := s.(FileSystem); ok {
+	if ss, ok := As[FileSystem](s); ok {
 		for _, mode := range []uint32{0022, 0122, 0422} {
 			t.Logf("test mode %o", os.FileMode(mode))
 			err := ss.Chmod("x/", os.FileMode(mode))
@@ -259,10 +259,10 @@ func testFileSystem(t *testing.T, s ObjectStorage) {
 				t.Fatalf("list failed: %s mode %o", err, mode)
 			}
 			expectedKeys = []string{"x/", "xy.txt", "xyz/", "xyz/xyz.txt"}
-			if _, ok := ss.(*nfsStore); ok {
+			if _, ok := s.(*nfsStore); ok {
 				expectedKeys = []string{"x/", "x/x.txt", "xy.txt", "xyz/", "xyz/xyz.txt"}
 			}
-			if _, ok := ss.(*cifsStore); ok {
+			if _, ok := s.(*cifsStore); ok {
 				expectedKeys = []string{"x/", "x/x.txt", "xy.txt", "xyz/", "xyz/xyz.txt"}
 			}
 			if mode == 0422 {
@@ -289,7 +289,7 @@ func testFileSystem(t *testing.T, s ObjectStorage) {
 		t.Fatalf("testKeysEqual fail: %s", err)
 	}
 
-	if ss, ok := s.(SupportSymlink); ok {
+	if ss, ok := As[SupportSymlink](s); ok {
 		// a< a- < a/ < a0    <    b< b- < b/ < b0
 		_ = s.Put(ctx, "a-", bytes.NewReader([]byte{}))
 		_ = s.Put(ctx, "a0", bytes.NewReader([]byte{}))
