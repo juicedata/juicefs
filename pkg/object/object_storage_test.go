@@ -96,6 +96,9 @@ func listAll(ctx context.Context, s ObjectStorage, prefix, marker string, limit 
 	if err == nil {
 		objs := make([]Object, 0)
 		for obj := range ch {
+			if obj == nil {
+				return nil, errListingFailed
+			}
 			if len(objs) < int(limit) {
 				objs = append(objs, obj)
 			}

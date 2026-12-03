@@ -414,6 +414,9 @@ func ListAllWithDelimiter(ctx context.Context, store ObjectStorage, prefix, star
 			if t.err != nil {
 				err = t.err
 				t.Unlock()
+				if ctx.Err() == nil {
+					logger.Errorf("list %s: %s", key, err)
+				}
 				return err
 			}
 			for t.hasMore {
@@ -423,6 +426,9 @@ func ListAllWithDelimiter(ctx context.Context, store ObjectStorage, prefix, star
 				if t.err != nil {
 					err = t.err
 					t.Unlock()
+					if ctx.Err() == nil {
+						logger.Errorf("list %s: %s", key, err)
+					}
 					return err
 				}
 				t.entries = append(t.entries, more...)

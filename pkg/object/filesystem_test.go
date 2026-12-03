@@ -255,27 +255,41 @@ func testFileSystem(t *testing.T, s ObjectStorage) {
 			}
 
 			objs, err = listAll(ctx, s, "x", "", 100, true)
-			if err != nil {
-				t.Fatalf("list failed: %s mode %o", err, mode)
+			if chmodErr := ss.Chmod("x/", os.FileMode(0777)); chmodErr != nil {
+				t.Fatalf("chmod %o failed: %s", mode, chmodErr)
 			}
-			expectedKeys = []string{"x/", "xy.txt", "xyz/", "xyz/xyz.txt"}
+			expectSuccess := false
 			if _, ok := ss.(*nfsStore); ok {
-				expectedKeys = []string{"x/", "x/x.txt", "xy.txt", "xyz/", "xyz/xyz.txt"}
+				expectSuccess = true
 			}
 			if _, ok := ss.(*cifsStore); ok {
-				expectedKeys = []string{"x/", "x/x.txt", "xy.txt", "xyz/", "xyz/xyz.txt"}
+				expectSuccess = true
 			}
-			if mode == 0422 {
-				if strings.HasPrefix(s.String(), "gluster://") {
-					expectedKeys = []string{"x/", "x/x.txt", "xy.txt", "xyz/", "xyz/xyz.txt"}
+			if mode == 0422 && strings.HasPrefix(s.String(), "gluster://") {
+				expectSuccess = true
+			}
+			if strings.HasPrefix(s.String(), "file://") && (runtime.GOOS == "windows" || os.Geteuid() == 0) {
+				expectSuccess = true
+			}
+			if expectSuccess {
+				if err != nil {
+					t.Fatalf("list failed: %s mode %o", err, mode)
 				}
-			}
-			if err = testKeysEqual(objs, expectedKeys); err != nil {
-				t.Fatalf("testKeysEqual fail: %s mode %o", err, mode)
-			}
-			err = ss.Chmod("x/", os.FileMode(0777))
-			if err != nil {
-				t.Fatalf("chmod %o failed: %s", mode, err)
+				expectedKeys = []string{"x/", "x/x.txt", "xy.txt", "xyz/", "xyz/xyz.txt"}
+				if err = testKeysEqual(objs, expectedKeys); err != nil {
+					t.Fatalf("testKeysEqual fail: %s mode %o", err, mode)
+				}
+			} else if mode == 0422 && strings.HasPrefix(s.String(), "sftp://") {
+				// OpenSSH sftp-server omits entries it cannot lstat on a non-searchable dir without returning an error.
+				if err != nil {
+					t.Fatalf("list failed: %s mode %o", err, mode)
+				}
+				expectedKeys = []string{"x/", "xy.txt", "xyz/", "xyz/xyz.txt"}
+				if err = testKeysEqual(objs, expectedKeys); err != nil {
+					t.Fatalf("testKeysEqual fail: %s mode %o", err, mode)
+				}
+			} else if err == nil {
+				t.Fatalf("expected list error with mode %o, got nil", mode)
 			}
 		}
 	}

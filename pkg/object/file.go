@@ -338,10 +338,6 @@ func (d *filestore) List(ctx context.Context, prefix, marker, token, delimiter s
 	}
 	entries, err := readDirSorted(dir, followLink)
 	if err != nil {
-		if os.IsPermission(err) {
-			logger.Warnf("skip %s: %s", dir, err)
-			return nil, false, "", nil
-		}
 		if os.IsNotExist(err) {
 			logger.Debugf("skip %s: %s", dir, err)
 			return nil, false, "", nil
