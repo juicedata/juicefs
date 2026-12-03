@@ -728,15 +728,6 @@ func (v *VFS) Read(ctx Context, ino Ino, buf []byte, off uint64, fh uint64) (n i
 			err = syscall.EBADF
 			return
 		}
-		if len(h.data) == 0 {
-			switch ino {
-			case StatsInode:
-				h.data = CollectMetrics(v.registry)
-			case ConfigInode:
-				h.data = v.marshalConf()
-			}
-		}
-
 		if ino == logInode {
 			if h.flags&O_RECOVERED != 0 {
 				openAccessLog(fh)
@@ -745,6 +736,19 @@ func (v *VFS) Read(ctx Context, ino Ino, buf []byte, off uint64, fh uint64) (n i
 		} else {
 			defer func() { logit(ctx, "read", err, "(%d,%d,%d,%d): %d", ino, size, off, fh, n) }()
 			h.Lock()
+			if len(h.data) == 0 && (ino == StatsInode || ino == ConfigInode) {
+				h.Unlock()
+				var data []byte
+				if ino == StatsInode {
+					data = CollectMetrics(v.registry)
+				} else {
+					data = v.marshalConf()
+				}
+				h.Lock()
+				if len(h.data) == 0 {
+					h.data = data
+				}
+			}
 			defer h.Unlock()
 			if off < h.off {
 				logger.Errorf("read dropped data from %s: %d < %d", ino, off, h.off)
@@ -840,18 +844,23 @@ func (v *VFS) Write(ctx Context, ino Ino, buf []byte, off, fh uint64) (err sysca
 		h.Lock()
 		defer h.Unlock()
 		h.pending = append(h.pending, buf...)
-		rb := utils.ReadBuffer(h.pending)
+		if len(h.pending) < 8 {
+			logger.Debugf("message header not complete: %d < 8", len(h.pending))
+			return
+		}
+		rb := utils.ReadBuffer(h.pending[:len(h.pending):len(h.pending)])
 		cmd := rb.Get32()
-		size := int(rb.Get32())
-		if rb.Left() < size {
+		size := rb.Get32()
+		if uint64(rb.Left()) < uint64(size) {
 			logger.Debugf("message not complete: %d %d > %d", cmd, size, rb.Left())
 			return
 		}
 		h.data = append(h.data, h.pending...)
-		h.pending = h.pending[:0]
-		if rb.Left() == size {
-			h.bctx = meta.NewContext(ctx.Pid(), ctx.Uid(), ctx.Gids())
-			go v.handleInternalMsg(h.bctx, cmd, rb, h)
+		h.pending = nil
+		if uint64(rb.Left()) == uint64(size) {
+			bctx := meta.NewContext(ctx.Pid(), ctx.Uid(), ctx.Gids())
+			h.bctx = bctx
+			go v.handleInternalMsg(bctx, cmd, rb, h)
 		} else {
 			logger.Warnf("broken message: %d %d < %d", cmd, size, rb.Left())
 			h.data = append(h.data, uint8(syscall.EIO&0xff))
@@ -1022,8 +1031,13 @@ func (v *VFS) Flush(ctx Context, ino Ino, fh uint64, lockOwner uint64) (err sysc
 		return
 	}
 	if IsSpecialNode(ino) {
-		if ino == controlInode && h.bctx != nil {
-			h.bctx.Cancel()
+		if ino == controlInode {
+			h.Lock()
+			bctx := h.bctx
+			h.Unlock()
+			if bctx != nil {
+				bctx.Cancel()
+			}
 		}
 		return
 	}
