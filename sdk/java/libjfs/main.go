@@ -841,10 +841,25 @@ func F(p int64) *wrapper {
 
 //export jfs_update_uid_grouping
 func jfs_update_uid_grouping(cname, uidstr *C.char, grouping *C.char) {
-	name := C.GoString(cname)
+	var uids, groups *string
+	if uidstr != nil {
+		s := C.GoString(uidstr)
+		uids = &s
+	}
+	if grouping != nil {
+		s := C.GoString(grouping)
+		groups = &s
+	}
+	updateUidGrouping(C.GoString(cname), uids, groups)
+}
+
+func updateUidGrouping(name string, uidstr, grouping *string) {
+	if uidstr == nil && grouping == nil {
+		return
+	}
 	var uids []pwent
 	if uidstr != nil {
-		for _, line := range strings.Split(C.GoString(uidstr), "\n") {
+		for _, line := range strings.Split(*uidstr, "\n") {
 			fields := strings.Split(line, ":")
 			if len(fields) < 2 {
 				continue
@@ -861,11 +876,11 @@ func jfs_update_uid_grouping(cname, uidstr *C.char, grouping *C.char) {
 		logger.Debugf("Update uids mapping\n %s", buffer.String())
 	}
 
-	var userGroups = make(map[string][]string) // user -> groups
-
+	var userGroups map[string][]string // user -> groups
 	var gids []pwent
 	if grouping != nil {
-		for _, line := range strings.Split(C.GoString(grouping), "\n") {
+		userGroups = make(map[string][]string)
+		for _, line := range strings.Split(*grouping, "\n") {
 			fields := strings.Split(line, ":")
 			if len(fields) < 2 {
 				continue
@@ -888,7 +903,11 @@ func jfs_update_uid_grouping(cname, uidstr *C.char, grouping *C.char) {
 
 	fslock.Lock()
 	defer fslock.Unlock()
-	userGroupCache[name] = userGroups
+	if grouping != nil {
+		userGroupCache[name] = userGroups
+	} else {
+		userGroups = userGroupCache[name]
+	}
 	var ws []*wrapper
 	for k, wrappers := range activefs {
 		if k.name == name {
