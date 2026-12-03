@@ -3115,6 +3115,7 @@ func (m *baseMeta) fileDeleted(opened, force bool, inode Ino, length uint64) {
 }
 
 func (m *baseMeta) tryDeleteFileData(inode Ino, length uint64, force bool) {
+	m.of.Delete(inode)
 	if force {
 		m.maxDeleting <- struct{}{}
 	} else {
