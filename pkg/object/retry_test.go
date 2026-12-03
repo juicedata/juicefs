@@ -80,6 +80,13 @@ func (f *flakyStore) Delete(ctx context.Context, key string, getters ...AttrGett
 	return f.ObjectStorage.Delete(ctx, key, getters...)
 }
 
+func (f *flakyStore) List(ctx context.Context, prefix, startAfter, token, delimiter string, limit int64, followLink bool) ([]Object, bool, string, error) {
+	if err := f.fail(); err != nil {
+		return nil, false, "", err
+	}
+	return f.ObjectStorage.List(ctx, prefix, startAfter, token, delimiter, limit, followLink)
+}
+
 func httpStatusErr(code int) error {
 	return &smithy.OperationError{ServiceID: "S3", OperationName: "GetObject", Err: &smithyhttp.ResponseError{
 		Response: &smithyhttp.Response{Response: &http.Response{StatusCode: code}},
@@ -214,6 +221,16 @@ func TestWithRetry(t *testing.T) {
 			t.Fatalf("init tiers: %v", err)
 		}
 		Shutdown(s)
+	})
+
+	t.Run("sharded list is retried only per shard", func(t *testing.T) {
+		f := &flakyStore{ObjectStorage: mem, fails: 100, err: transient}
+		if _, err := ListAll(ctx, WithRetry(&sharded{stores: []ObjectStorage{f}}), "", "", false); err == nil {
+			t.Fatalf("list should fail")
+		}
+		if f.calls != maxRetries+1 {
+			t.Fatalf("list called %d times, want %d", f.calls, maxRetries+1)
+		}
 	})
 
 	t.Run("canceled", func(t *testing.T) {
