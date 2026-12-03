@@ -316,6 +316,15 @@ func (w *wrapper) gid2name(gid uint32) string {
 	return group
 }
 
+// currentGroups returns the cached groups of the handle's user, or its initial groups.
+// The caller must hold fslock.
+func (w *wrapper) currentGroups() []string {
+	if gs := userGroupCache[w.volname][w.user]; gs != nil {
+		return gs
+	}
+	return w.initGroups
+}
+
 type fwrapper struct {
 	*fs.File
 	w *wrapper
@@ -442,6 +451,8 @@ func getOrCreate(name, user, groups, superuser, supergroup string, conf javaConf
 	if formats[name] != nil && formats[name].KerbConf != "" {
 		if _, ok := superuserChangedCb[name]; !ok {
 			jfs.Meta().OnReload(func(format *meta.Format) error {
+				fslock.Lock()
+				defer fslock.Unlock()
 				kerb.loadConf(name, format.KerbConf, jfs)
 				updateAllCtx(name)
 				return nil
@@ -449,8 +460,8 @@ func getOrCreate(name, user, groups, superuser, supergroup string, conf javaConf
 			superuserChangedCb[name] = struct{}{}
 		}
 	}
+	updateCtx(w, w.currentGroups())
 	activefs[key] = append(ws, w)
-	updateAllCtx(name)
 	nextFsHandle = nextFsHandle + 1
 	handlers[nextFsHandle] = w
 	return nextFsHandle
@@ -465,10 +476,7 @@ func updateAllCtx(name string) {
 	}
 	if len(ws) > 0 {
 		for _, w := range ws {
-			gs := userGroupCache[name][w.user]
-			if gs == nil {
-				gs = w.initGroups
-			}
+			gs := w.currentGroups()
 			logger.Debugf("update groups of %s to %s", w.user, strings.Join(gs, ","))
 			updateCtx(w, gs)
 		}

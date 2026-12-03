@@ -58,6 +58,19 @@ func TestHandleGroupIsolation(t *testing.T) {
 	updateAllCtx(name)
 	checkGroup(first, "test-group-a-mapped")
 	checkGroup(second, "test-group-b")
+
+	// A refresh of an unchanged groups file leaves no cached groups;
+	// a new handle must not reset existing handles to their initial groups.
+	userGroupCache[name] = map[string][]string{}
+	third := newHandle("test-user-c", "test-group-c")
+	checkGroup(first, "test-group-a-mapped")
+	checkGroup(second, "test-group-b")
+	checkGroup(third, "test-group-c")
+
+	userGroupCache[name] = map[string][]string{"test-user-d": {"test-group-d-mapped"}}
+	fourth := newHandle("test-user-d", "test-group-d")
+	checkGroup(fourth, "test-group-d-mapped")
+	checkGroup(first, "test-group-a-mapped")
 }
 
 func TestToBufLargerThan1GiB(t *testing.T) {
