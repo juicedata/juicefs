@@ -235,6 +235,16 @@ func TestWithRetry(t *testing.T) {
 		if WithRetry(s) != s {
 			t.Fatalf("WithRetry should not wrap twice")
 		}
+		prefixed := WithPrefix(WithRetry(file), "p/")
+		if WithRetry(prefixed) != prefixed {
+			t.Fatalf("WithRetry should not wrap across WithPrefix")
+		}
+		if ce := ObjectStorage(&chunkedEncrypted{ObjectStorage: WithRetry(mem)}); WithRetry(ce) != ce {
+			t.Fatalf("WithRetry should not wrap across chunkedEncrypted")
+		}
+		if e := ObjectStorage(&encrypted{ObjectStorage: WithRetry(mem)}); WithRetry(e) != e {
+			t.Fatalf("WithRetry should not wrap across encrypted")
+		}
 		tier, ok := As[SupportTier](WithRetry(&fullCapStub{filestore: file.(*filestore)}))
 		if !ok {
 			t.Fatalf("SupportTier should be kept")
@@ -248,6 +258,16 @@ func TestWithRetry(t *testing.T) {
 	t.Run("sharded list is retried only per shard", func(t *testing.T) {
 		f := &flakyStore{ObjectStorage: mem, fails: 100, err: transient}
 		if _, err := ListAll(ctx, WithRetry(&sharded{stores: []ObjectStorage{f}}), "", "", false); err == nil {
+			t.Fatalf("list should fail")
+		}
+		if f.calls != maxRetries+1 {
+			t.Fatalf("list called %d times, want %d", f.calls, maxRetries+1)
+		}
+	})
+
+	t.Run("prefixed retry list does not nest retries", func(t *testing.T) {
+		f := &flakyStore{ObjectStorage: mem, fails: 100, err: transient}
+		if _, err := ListAll(ctx, WithPrefix(WithRetry(f), "p/"), "", "", false); err == nil {
 			t.Fatalf("list should fail")
 		}
 		if f.calls != maxRetries+1 {
