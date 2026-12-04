@@ -19,12 +19,15 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"fmt"
 	"io"
+	"math"
 	"net/http"
 	_ "net/http/pprof"
 	"os"
 	"os/user"
 	"strings"
+	"sync/atomic"
 	"syscall"
 	"testing"
 	"time"
@@ -70,7 +73,7 @@ func TestCluster(t *testing.T) {
 	todo := make(chan object.Object, 100)
 	var conf Config
 	conf.Workers = []string{workerAddr}
-	addr, stop, err := startManager(&conf, todo, nil)
+	addr, stop, err := startManager(ctx, &conf, todo, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -90,7 +93,7 @@ func TestCluster(t *testing.T) {
 	// worker
 	conf.Manager = addr
 	mytodo := make(chan object.Object, 100)
-	go fetchJobs(mytodo, &conf, nil)
+	go fetchJobs(ctx, func() {}, mytodo, &conf, nil)
 
 	todo <- &obj{key: "test"}
 	close(todo)
@@ -107,7 +110,7 @@ func TestCluster(t *testing.T) {
 	stop()
 	// drop the keep-alive connection closed by the manager, then ECONNREFUSED makes the worker exit (see sendStats)
 	http.DefaultClient.CloseIdleConnections()
-	if _, err := httpRequest("http://"+addr+"/stats", nil); !errors.Is(err, syscall.ECONNREFUSED) {
+	if _, _, err := httpRequest(ctx, "http://"+addr+"/stats", nil); !errors.Is(err, syscall.ECONNREFUSED) {
 		t.Fatalf("manager should refuse stats after stopped, got %v", err)
 	}
 }
@@ -311,7 +314,7 @@ func TestRetryUnfinished(t *testing.T) {
 		handled.IncrInt64(9) // all but lost were handled
 		failed.Increment()
 
-		retryUnfinished(src, dst, config, mgr, 0)
+		retryUnfinished(ctx, src, dst, config, mgr, 0)
 
 		assertDstHasKeys(t, dst, "lost", "fail")
 		if objs, n := mgr.unfinishedObjects(); len(objs) != 0 || n != 0 {
@@ -333,7 +336,7 @@ func TestRetryUnfinished(t *testing.T) {
 		mgr.MarkCompleted("done")
 		mgr.MarkFailed("fail")
 
-		retryUnfinished(src, dst, config, mgr, 0)
+		retryUnfinished(ctx, src, dst, config, mgr, 0)
 
 		for _, key := range []string{"lost", "fail"} {
 			if _, err := dst.Head(ctx, key); err == nil {
@@ -354,7 +357,7 @@ func TestRetryUnfinished(t *testing.T) {
 		handled.IncrInt64(9)
 		failed.Increment()
 
-		retryUnfinished(src, failPutStore{dst}, config, mgr, 0)
+		retryUnfinished(ctx, src, failPutStore{dst}, config, mgr, 0)
 
 		if n := failed.Current(); n != 2 {
 			t.Fatalf("expect 2 failed, got %d", n)
@@ -378,7 +381,7 @@ func TestRetryUnfinished(t *testing.T) {
 		handled.IncrInt64(4)
 		failed.Increment()
 
-		retryUnfinished(src, dst, config, mgr, 6)
+		retryUnfinished(ctx, src, dst, config, mgr, 6)
 
 		if _, err := dst.Head(ctx, "lost"); err == nil {
 			t.Fatalf("lost should not be retried")
@@ -396,7 +399,7 @@ func TestRetryUnfinished(t *testing.T) {
 			mgr.MarkCompleted("done")
 			handled.IncrInt64(4)
 
-			retryUnfinished(src, dst, config, mgr, 0)
+			retryUnfinished(ctx, src, dst, config, mgr, 0)
 
 			if _, err := dst.Head(ctx, "lost"); err == nil {
 				t.Fatalf("lost should not be retried with %s", name)
@@ -411,11 +414,102 @@ func TestRetryUnfinished(t *testing.T) {
 		mgr.MarkCompleted("done")
 		handled.IncrInt64(4)
 
-		retryUnfinished(src, dst, config, mgr, 0)
+		retryUnfinished(ctx, src, dst, config, mgr, 0)
 
 		assertDstHasKeys(t, dst, "lost")
 		if _, err := src.Head(ctx, "lost"); err == nil {
 			t.Fatalf("lost should be deleted from src")
 		}
 	})
+}
+
+func TestClusterCancelSkipsQueuedJobs(t *testing.T) {
+	src, _ := object.CreateStorage("mem", "", "", "", "")
+	dstBase, _ := object.CreateStorage("mem", "", "", "", "")
+	mgrCfg := &Config{
+		Threads:          1,
+		MaxSize:          math.MaxInt64,
+		Limit:            -1,
+		Quiet:            true,
+		EnableCheckpoint: true,
+		Workers:          []string{"127.0.0.1"},
+		ManagerAddr:      "127.0.0.1:0",
+	}
+	ckptMgr := NewCheckpointManager(src, dstBase, mgrCfg)
+
+	todo := make(chan object.Object, 20)
+	for i := 0; i < 10; i++ {
+		key := fmt.Sprintf("k-%02d", i)
+		if err := src.Put(ctx, key, bytes.NewReader([]byte("payload"))); err != nil {
+			t.Fatalf("put %s: %v", key, err)
+		}
+		o, err := src.Head(ctx, key)
+		if err != nil {
+			t.Fatalf("head %s: %v", key, err)
+		}
+		ckptMgr.AddPendingKey("", o)
+		todo <- o
+	}
+
+	mgrCtx, mgrCancel := context.WithCancel(context.Background())
+	addr, stop, err := startManager(mgrCtx, mgrCfg, todo, ckptMgr)
+	if err != nil {
+		t.Fatalf("startManager: %v", err)
+	}
+	defer stop()
+
+	putStarted := make(chan struct{}, 1)
+	putRelease := make(chan struct{})
+	var puts atomic.Int32
+	dst := &hookPutStore{
+		ObjectStorage: dstBase,
+		onPut: func(key string) {
+			if puts.Add(1) == 1 {
+				select {
+				case putStarted <- struct{}{}:
+				default:
+				}
+				<-putRelease
+			}
+		},
+	}
+
+	workerCfg := &Config{
+		Threads:          1,
+		MaxSize:          math.MaxInt64,
+		Limit:            -1,
+		Quiet:            true,
+		EnableCheckpoint: true,
+		Manager:          addr,
+	}
+	workerErrCh := make(chan error, 1)
+	go func() {
+		workerErrCh <- Sync(context.Background(), src, dst, workerCfg)
+	}()
+
+	<-putStarted
+	mgrCancel()
+	// Wait for worker's periodic /stats (1s) to observe X-Sync-Cancelled before releasing the in-flight Put.
+	time.Sleep(1200 * time.Millisecond)
+	close(putRelease)
+
+	if err := <-workerErrCh; !errors.Is(err, context.Canceled) {
+		t.Fatalf("expected worker Sync to return context.Canceled, got %v", err)
+	}
+	if n := puts.Load(); n != 1 {
+		t.Fatalf("expected worker to finish only in-flight Put and skip queued batch, got %d Puts", n)
+	}
+	if _, err := dstBase.Head(ctx, "k-00"); err != nil {
+		t.Fatalf("expected in-flight object k-00 to finish, got err: %v", err)
+	}
+	for i := 1; i < 10; i++ {
+		key := fmt.Sprintf("k-%02d", i)
+		if _, err := dstBase.Head(ctx, key); !os.IsNotExist(err) {
+			t.Fatalf("expected queued object %q to be skipped, got err: %v", key, err)
+		}
+	}
+	unfinished, nFailed := ckptMgr.unfinishedObjects()
+	if nFailed != 0 || len(unfinished) != 9 {
+		t.Fatalf("expected 9 unfinished and 0 failed in manager checkpoint, got %d unfinished, %d failed", len(unfinished), nFailed)
+	}
 }

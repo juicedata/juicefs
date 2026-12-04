@@ -17,6 +17,7 @@ package sync
 
 import (
 	"bytes"
+	"context"
 	"crypto/rand"
 	"crypto/rsa"
 	"encoding/json"
@@ -36,6 +37,7 @@ import (
 	"time"
 
 	"github.com/juicedata/juicefs/pkg/object"
+	"github.com/juicedata/juicefs/pkg/utils"
 	"github.com/juju/ratelimit"
 )
 
@@ -132,14 +134,14 @@ func TestSync(t *testing.T) {
 	b.Put(ctx, "ba", bytes.NewReader([]byte("a1")))
 
 	// Copy a2
-	if err := Sync(a, b, config); err != nil {
+	if err := Sync(ctx, a, b, config); err != nil {
 		t.Fatalf("sync: %s", err)
 	}
 	if c := copied.Current(); c != 1 {
 		t.Fatalf("should copy 1 keys, but got %d", c)
 	}
 
-	if err := Sync(a, b, config); err != nil {
+	if err := Sync(ctx, a, b, config); err != nil {
 		t.Fatalf("sync: %s", err)
 	}
 	// No copy occurred
@@ -152,7 +154,7 @@ func TestSync(t *testing.T) {
 	os.Args = []string{}
 	config.Exclude = nil
 	config.rules = nil
-	if err := Sync(b, a, config); err != nil {
+	if err := Sync(ctx, b, a, config); err != nil {
 		t.Fatalf("sync: %s", err)
 	}
 	if c := copied.Current(); c != 1 {
@@ -180,7 +182,7 @@ func TestSync(t *testing.T) {
 	// Test --force-update option
 	config.ForceUpdate = true
 	// Forcibly copy {"a1", "a2", "abc","c1","c2","ba"} from a to b.
-	if err := Sync(a, b, config); err != nil {
+	if err := Sync(ctx, a, b, config); err != nil {
 		t.Fatalf("sync: %s", err)
 	}
 }
@@ -216,7 +218,7 @@ func TestSyncForceUpdateDeleteDst(t *testing.T) {
 				t.Fatalf("put dst dst-only/file: %s", err)
 			}
 
-			if err := Sync(src, dst, &Config{
+			if err := Sync(ctx, src, dst, &Config{
 				Threads:     4,
 				ListThreads: testCase.listThreads,
 				ListDepth:   testCase.listDepth,
@@ -278,7 +280,7 @@ func TestSyncDirsWithStartAndListThreads(t *testing.T) {
 				MaxSize:     math.MaxInt64,
 				Quiet:       true,
 			}
-			if err := Sync(src, dst, config); err != nil {
+			if err := Sync(ctx, src, dst, config); err != nil {
 				t.Fatalf("sync: %s", err)
 			}
 			if fi, err := os.Stat(tmpDst + "p"); err != nil || !fi.IsDir() {
@@ -364,7 +366,7 @@ func TestSyncIncludeAndExclude(t *testing.T) {
 		for _, k := range testCase.srcKey {
 			a.Put(ctx, k, bytes.NewReader([]byte(k)))
 		}
-		if err := Sync(a, b, config); err != nil {
+		if err := Sync(ctx, a, b, config); err != nil {
 			t.Fatalf("sync: %s", err)
 		}
 
@@ -439,7 +441,7 @@ func TestSyncLink(t *testing.T) {
 	bs := b.(object.SupportSymlink)
 	bs.Symlink(tmpB+"a1", "l1")
 
-	if err := Sync(a, b, &Config{
+	if err := Sync(ctx, a, b, &Config{
 		Threads:     50,
 		Update:      true,
 		Perms:       true,
@@ -502,7 +504,7 @@ func TestSyncFilesFromSymlinkDirWithLinks(t *testing.T) {
 			}
 
 			dst, _ := object.CreateStorage("file", dstDir+"/", "", "", "")
-			if err := Sync(src, dst, &Config{
+			if err := Sync(ctx, src, dst, &Config{
 				Threads:     2,
 				ListThreads: 1,
 				Links:       true,
@@ -540,7 +542,7 @@ func TestSyncLinkWithOutFollow(t *testing.T) {
 
 	b, _ := object.CreateStorage("file", tmpB, "", "", "")
 
-	if err := Sync(a, b, &Config{
+	if err := Sync(ctx, a, b, &Config{
 		Threads:     50,
 		ListThreads: 1,
 		Update:      true,
@@ -576,7 +578,7 @@ func TestSingleLink(t *testing.T) {
 	_ = os.Symlink(tmpTarget, tmpA)
 	a, _ := object.CreateStorage("file", tmpA, "", "", "")
 	b, _ := object.CreateStorage("file", tmpB, "", "", "")
-	if err := Sync(a, b, &Config{
+	if err := Sync(ctx, a, b, &Config{
 		Threads:     50,
 		ListThreads: 1,
 		Update:      true,
@@ -613,7 +615,7 @@ func TestSyncCheckAllLink(t *testing.T) {
 	bs := b.(object.SupportSymlink)
 	bs.Symlink(tmpB+"a1", "l1")
 
-	if err := Sync(a, b, &Config{
+	if err := Sync(ctx, a, b, &Config{
 		Threads:     50,
 		Perms:       true,
 		Links:       true,
@@ -651,7 +653,7 @@ func TestSyncCheckNewLink(t *testing.T) {
 	b, _ := object.CreateStorage("file", tmpB, "", "", "")
 	bs := b.(object.SupportSymlink)
 
-	if err := Sync(a, b, &Config{
+	if err := Sync(ctx, a, b, &Config{
 		Threads:     50,
 		Perms:       true,
 		Links:       true,
@@ -720,7 +722,7 @@ func TestLimits(t *testing.T) {
 
 	for _, tcase := range testCases {
 		setConfig(config, tcase)
-		if err := Sync(a, tcase.dst, config); err != nil {
+		if err := Sync(ctx, a, tcase.dst, config); err != nil {
 			t.Fatalf("sync: %s", err)
 		}
 
@@ -767,7 +769,7 @@ func TestSyncLimitDeleteDstBoundary(t *testing.T) {
 		DeleteDst:   true,
 		Limit:       2,
 	}
-	if err := Sync(src, dst, config); err != nil {
+	if err := Sync(ctx, src, dst, config); err != nil {
 		t.Fatalf("sync: %s", err)
 	}
 
@@ -809,7 +811,7 @@ func TestSyncLimitDeleteDstDefersNonEmptyDir(t *testing.T) {
 		MaxSize:     math.MaxInt64,
 		Quiet:       true,
 	}
-	if err := Sync(src, dst, config); err != nil {
+	if err := Sync(ctx, src, dst, config); err != nil {
 		t.Fatalf("sync with exhausted limit: %s", err)
 	}
 
@@ -859,7 +861,7 @@ func TestSyncLimitDeleteDstIgnoreExisting(t *testing.T) {
 		IgnoreExisting: true,
 		Limit:          2,
 	}
-	if err := Sync(src, dst, config); err != nil {
+	if err := Sync(ctx, src, dst, config); err != nil {
 		t.Fatalf("sync: %s", err)
 	}
 
@@ -920,7 +922,7 @@ func TestSyncLimitDeleteDstLeftoverIgnoreExisting(t *testing.T) {
 		IgnoreExisting: true,
 		Limit:          3,
 	}
-	if err := Sync(src, dst, config); err != nil {
+	if err := Sync(ctx, src, dst, config); err != nil {
 		t.Fatalf("sync: %s", err)
 	}
 
@@ -1178,7 +1180,7 @@ func TestSyncEncrypt(t *testing.T) {
 	}
 
 	encDst := object.NewChunkedEncrypted(dst, enc)
-	if err := Sync(src, encDst, &Config{
+	if err := Sync(ctx, src, encDst, &Config{
 		Threads:     10,
 		ListThreads: 1,
 		Update:      true,
@@ -1204,7 +1206,7 @@ func TestSyncEncrypt(t *testing.T) {
 	// sync encrypted src -> plaintext dst (decrypt)
 	dst2, _ := object.CreateStorage("mem", "", "", "", "")
 	encSrc := object.NewChunkedEncrypted(dst, enc)
-	if err := Sync(encSrc, dst2, &Config{
+	if err := Sync(ctx, encSrc, dst2, &Config{
 		Threads:     10,
 		ListThreads: 1,
 		Update:      true,
@@ -1233,7 +1235,7 @@ func TestSyncEncrypt(t *testing.T) {
 	enc2, _ := object.NewDataEncryptor(kc2, object.AES256GCM_RSA)
 	wrongSrc := object.NewChunkedEncrypted(dst, enc2)
 	dst3, _ := object.CreateStorage("mem", "", "", "", "")
-	err = Sync(wrongSrc, dst3, &Config{
+	err = Sync(ctx, wrongSrc, dst3, &Config{
 		Threads:     10,
 		ListThreads: 1,
 		Update:      true,
@@ -1275,7 +1277,7 @@ func TestSyncEncryptLargeFile(t *testing.T) {
 	src.Put(ctx, "large.bin", bytes.NewReader(largeData))
 
 	encDst := object.NewChunkedEncrypted(dst, enc)
-	if err := Sync(src, encDst, &Config{
+	if err := Sync(ctx, src, encDst, &Config{
 		Threads:     10,
 		ListThreads: 1,
 		Update:      true,
@@ -1299,7 +1301,7 @@ func TestSyncEncryptLargeFile(t *testing.T) {
 	// Decrypt back
 	dst2, _ := object.CreateStorage("mem", "", "", "", "")
 	encSrc := object.NewChunkedEncrypted(dst, enc)
-	if err := Sync(encSrc, dst2, &Config{
+	if err := Sync(ctx, encSrc, dst2, &Config{
 		Threads:     10,
 		ListThreads: 1,
 		Update:      true,
@@ -1586,5 +1588,181 @@ func TestCopyDataWithoutProgress(t *testing.T) {
 	settleGoroutines()
 	if leaked := runtime.NumGoroutine() - base; leaked > cycles/10 {
 		t.Fatalf("leaked %d goroutines after %d CopyData calls", leaked, cycles)
+	}
+}
+
+type hookPutStore struct {
+	object.ObjectStorage
+	onPut func(key string)
+}
+
+func (s *hookPutStore) Put(ctx context.Context, key string, in io.Reader, getters ...object.AttrGetter) error {
+	if s.onPut != nil {
+		s.onPut(key)
+	}
+	return s.ObjectStorage.Put(ctx, key, in, getters...)
+}
+
+func TestSyncContextCancel(t *testing.T) {
+	src, _ := object.CreateStorage("mem", "", "", "", "")
+	dstBase, _ := object.CreateStorage("mem", "", "", "", "")
+	for i := 0; i < 20; i++ {
+		key := fmt.Sprintf("file-%02d", i)
+		if err := src.Put(ctx, key, bytes.NewReader([]byte("data"))); err != nil {
+			t.Fatalf("put %s: %v", key, err)
+		}
+	}
+
+	syncCtx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	var puts atomic.Int32
+	var firstKey string
+	dst := &hookPutStore{
+		ObjectStorage: dstBase,
+		onPut: func(key string) {
+			if puts.Add(1) == 1 {
+				firstKey = key
+				cancel()
+			}
+		},
+	}
+
+	cfg := &Config{
+		Threads:     1,
+		ListThreads: 1,
+		MaxSize:     math.MaxInt64,
+		Limit:       -1,
+		Quiet:       true,
+	}
+	err := Sync(syncCtx, src, dst, cfg)
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("expected context.Canceled, got %v", err)
+	}
+	if n := puts.Load(); n != 1 {
+		t.Fatalf("expected only in-flight Put to run, got %d Puts", n)
+	}
+	if _, err := dstBase.Head(ctx, firstKey); err != nil {
+		t.Fatalf("expected in-flight object %q to finish uploading, got err: %v", firstKey, err)
+	}
+}
+
+func TestSyncContextCancelSavesCheckpoint(t *testing.T) {
+	src, _ := object.CreateStorage("mem", "", "", "", "")
+	dstBase, _ := object.CreateStorage("mem", "", "", "", "")
+	for i := 0; i < 10; i++ {
+		key := fmt.Sprintf("f-%02d", i)
+		if err := src.Put(ctx, key, bytes.NewReader([]byte("hello"))); err != nil {
+			t.Fatalf("put %s: %v", key, err)
+		}
+	}
+
+	syncCtx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	var puts atomic.Int32
+	var firstKey string
+	dst := &hookPutStore{
+		ObjectStorage: dstBase,
+		onPut: func(key string) {
+			if strings.HasPrefix(key, checkpointPrefix) {
+				return
+			}
+			if puts.Add(1) == 1 {
+				firstKey = key
+				cancel()
+			}
+		},
+	}
+
+	cfg := &Config{
+		Threads:            1,
+		ListThreads:        1,
+		MaxSize:            math.MaxInt64,
+		Limit:              -1,
+		Quiet:              true,
+		EnableCheckpoint:   true,
+		CheckpointInterval: time.Hour,
+	}
+	err := Sync(syncCtx, src, dst, cfg)
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("expected context.Canceled, got %v", err)
+	}
+	if _, err := dstBase.Head(ctx, firstKey); err != nil {
+		t.Fatalf("expected in-flight object %q to complete, got err: %v", firstKey, err)
+	}
+
+	ckptKey := generateCheckpointKey(src.String(), dst.String(), cfg)
+	if _, err := dstBase.Head(ctx, ckptKey); err != nil {
+		t.Fatalf("expected checkpoint %q to be saved on cancel, got err: %v", ckptKey, err)
+	}
+
+	// Resuming from checkpoint should complete the remaining objects and remove the checkpoint.
+	if err := Sync(ctx, src, dstBase, cfg); err != nil {
+		t.Fatalf("resume Sync: %v", err)
+	}
+	for i := 0; i < 10; i++ {
+		key := fmt.Sprintf("f-%02d", i)
+		if _, err := dstBase.Head(ctx, key); err != nil {
+			t.Fatalf("expected resumed object %q in dst, got err: %v", key, err)
+		}
+	}
+	if _, err := dstBase.Head(ctx, ckptKey); !os.IsNotExist(err) {
+		t.Fatalf("expected checkpoint to be deleted after completion, got err: %v", err)
+	}
+}
+
+type failDelimiterListStore struct {
+	object.ObjectStorage
+	listErr error
+}
+
+func (s *failDelimiterListStore) List(ctx context.Context, prefix, startAfter, token, delimiter string, limit int64, followLink bool) ([]object.Object, bool, string, error) {
+	if delimiter != "" {
+		return nil, false, "", s.listErr
+	}
+	return s.ObjectStorage.List(ctx, prefix, startAfter, token, delimiter, limit, followLink)
+}
+
+func TestStartProducerDstErrorNoPanic(t *testing.T) {
+	src, _ := object.CreateStorage("mem", "", "", "", "")
+	for i := 0; i < 1200; i++ {
+		key := fmt.Sprintf("d%04d/file", i)
+		if err := src.Put(ctx, key, bytes.NewReader([]byte("x"))); err != nil {
+			t.Fatalf("put %s: %v", key, err)
+		}
+	}
+
+	dstBase, _ := object.CreateStorage("mem", "", "", "", "")
+	dstErr := errors.New("boom")
+	dst := &failDelimiterListStore{ObjectStorage: dstBase, listErr: dstErr}
+
+	cfg := &Config{
+		Threads:     2,
+		ListThreads: 2,
+		ListDepth:   2,
+		MaxSize:     math.MaxInt64,
+		Limit:       -1,
+		Quiet:       true,
+	}
+	if err := Sync(ctx, src, dst, cfg); err == nil || !strings.Contains(err.Error(), dstErr.Error()) {
+		t.Fatalf("expected %v, got %v", dstErr, err)
+	}
+}
+
+func TestSendStatsReturnsFalseOnContextDone(t *testing.T) {
+	doneCtx, cancel := context.WithCancel(context.Background())
+	cancel()
+
+	progress := utils.NewProgress(true)
+	skipped = progress.AddCountSpinner("Skipped objects")
+	skippedBytes = progress.AddByteSpinner("Skipped bytes")
+	copied = progress.AddCountSpinner("Copied objects")
+	copiedBytes = progress.AddByteSpinner("Copied bytes")
+	checked, checkedBytes, deleted, failed = nil, nil, nil, nil
+	defer progress.Done()
+
+	if ok, _ := sendStats(doneCtx, "127.0.0.1:1", nil); ok {
+		t.Fatalf("expected sendStats to return false on cancelled context")
 	}
 }
