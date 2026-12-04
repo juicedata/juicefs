@@ -19,6 +19,7 @@ package object
 import (
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	"math/rand/v2"
 	"net"
@@ -136,6 +137,8 @@ func (r *withRetry) Get(ctx context.Context, key string, off, limit int64, gette
 }
 
 // Put retries only if the reader can be rewound to where it was at the first attempt.
+// Note: wrap WithRetry outside wrappers that turn the body into a non-seekable reader
+// (e.g. chunkedEncrypted), otherwise Put cannot retry.
 func (r *withRetry) Put(ctx context.Context, key string, in io.Reader, getters ...AttrGetter) error {
 	s, ok := in.(io.Seeker)
 	if !ok {
@@ -146,15 +149,22 @@ func (r *withRetry) Put(ctx context.Context, key string, in io.Reader, getters .
 		return r.ObjectStorage.Put(ctx, key, in, getters...)
 	}
 	var tried bool
-	return r.run(ctx, "PUT", key, ApplyGetters(getters...).requestID, func() error {
+	var lastErr error
+	err = r.run(ctx, "PUT", key, ApplyGetters(getters...).requestID, func() error {
 		if tried {
 			if _, err := s.Seek(start, io.SeekStart); err != nil {
-				return err
+				lastErr = fmt.Errorf("%w (rewind: %w)", lastErr, err)
+				return nil
 			}
 		}
 		tried = true
-		return r.ObjectStorage.Put(ctx, key, in, getters...)
+		lastErr = r.ObjectStorage.Put(ctx, key, in, getters...)
+		return lastErr
 	})
+	if err != nil {
+		return err
+	}
+	return lastErr
 }
 
 func (r *withRetry) Copy(ctx context.Context, dst, src string) error {

@@ -87,6 +87,20 @@ func (f *flakyStore) List(ctx context.Context, prefix, startAfter, token, delimi
 	return f.ObjectStorage.List(ctx, prefix, startAfter, token, delimiter, limit, followLink)
 }
 
+type failRewindSeeker struct {
+	*strings.Reader
+	seeks int
+	err   error
+}
+
+func (s *failRewindSeeker) Seek(offset int64, whence int) (int64, error) {
+	s.seeks++
+	if whence == io.SeekStart {
+		return 0, s.err
+	}
+	return s.Reader.Seek(offset, whence)
+}
+
 func httpStatusErr(code int) error {
 	return &smithy.OperationError{ServiceID: "S3", OperationName: "GetObject", Err: &smithyhttp.ResponseError{
 		Response: &smithyhttp.Response{Response: &http.Response{StatusCode: code}},
@@ -190,6 +204,14 @@ func TestWithRetry(t *testing.T) {
 		err := WithRetry(f).Put(ctx, "k2", io.MultiReader(strings.NewReader("hello")))
 		if !errors.Is(err, transient) || f.calls != 1 {
 			t.Fatalf("put: %v with %d calls, want no retry", err, f.calls)
+		}
+
+		f = &flakyStore{ObjectStorage: mem, fails: 2, err: transient}
+		rewindErr := errors.New("rewind failed")
+		rs := &failRewindSeeker{Reader: strings.NewReader("hello"), err: rewindErr}
+		err = WithRetry(f).Put(ctx, "k3", rs)
+		if !errors.Is(err, transient) || !errors.Is(err, rewindErr) || f.calls != 1 || rs.seeks != 2 {
+			t.Fatalf("put with failed rewind: err=%v calls=%d seeks=%d", err, f.calls, rs.seeks)
 		}
 	})
 
