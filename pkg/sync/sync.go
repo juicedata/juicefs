@@ -30,6 +30,7 @@ import (
 	"os"
 	"path"
 	"runtime"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -75,7 +76,7 @@ var (
 
 type mixedLimiter struct {
 	global *globalLimit
-	local  *ratelimit.Bucket
+	local  *localLimit
 }
 
 func (l *mixedLimiter) Wait(ctx context.Context, count int64) error {
@@ -83,17 +84,25 @@ func (l *mixedLimiter) Wait(ctx context.Context, count int64) error {
 		return err
 	}
 	if l.global != nil && l.global.healthy.Load() {
-		if l.global.wait(ctx, count) {
-			return nil
-		}
-		if err := ctx.Err(); err != nil {
-			return err
+		if l.global.wait(ctx, count) || ctx.Err() != nil {
+			return ctx.Err()
 		}
 	}
 	if l.local == nil {
 		return nil
 	}
-	if d := l.local.Take(count); d > 0 {
+	return l.local.Wait(ctx, count)
+}
+
+type localLimit struct {
+	*ratelimit.Bucket
+}
+
+func (l *localLimit) Wait(ctx context.Context, count int64) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if d := l.Take(count); d > 0 {
 		timer := time.NewTimer(d)
 		select {
 		case <-ctx.Done():
@@ -199,31 +208,30 @@ func (l *globalLimit) wait(ctx context.Context, bytes int64) bool {
 		l.Unlock()
 	})
 	defer stop()
+	defer func() {
+		l.need -= bytes
+		if l.waiters[0] != me {
+			i := slices.Index(l.waiters, me)
+			l.waiters = slices.Delete(l.waiters, i, i+1)
+			return
+		}
+
+		l.waiters = l.waiters[1:]
+		if len(l.waiters) > 0 {
+			l.waiters[0].Signal()
+		}
+	}()
+
 	for l.waiters[0] != me && ctx.Err() == nil {
 		me.Wait()
 	}
 	if ctx.Err() != nil {
-		for i, w := range l.waiters {
-			if w == me {
-				l.waiters = append(l.waiters[:i], l.waiters[i+1:]...)
-				if i == 0 && len(l.waiters) > 0 {
-					l.waiters[0].Signal()
-				}
-				break
-			}
-		}
-		l.need -= bytes
 		return false
 	}
 
 	ok := l.balance >= bytes || l.requestMoreLocked(ctx, bytes)
 	if ok {
 		l.balance -= bytes
-	}
-	l.need -= bytes
-	l.waiters = l.waiters[1:]
-	if len(l.waiters) > 0 {
-		l.waiters[0].Signal()
 	}
 	return ok
 }
@@ -2474,10 +2482,10 @@ func Sync(ctx context.Context, src, dst object.ObjectStorage, config *Config) er
 	tasks := make(chan object.Object, bufferSize)
 	wg := sync.WaitGroup{}
 	concurrent = make(chan int, config.Threads)
-	var localLimit *ratelimit.Bucket
+	var lLimit *localLimit
 	if config.BWLimit > 0 {
 		bps := float64(config.BWLimit*1e6/8) * 0.85 // 15% overhead
-		localLimit = ratelimit.NewBucketWithRate(bps, int64(bps)/10)
+		lLimit = &localLimit{Bucket: ratelimit.NewBucketWithRate(bps, int64(bps)/10)}
 	}
 	var gLimit *globalLimit
 	if config.TrafficControlURL != "" {
@@ -2496,10 +2504,10 @@ func Sync(ctx context.Context, src, dst object.ObjectStorage, config *Config) er
 			}
 		}()
 	}
-	if localLimit != nil || gLimit != nil {
+	if lLimit != nil || gLimit != nil {
 		limiter = &mixedLimiter{
 			global: gLimit,
-			local:  localLimit,
+			local:  lLimit,
 		}
 	}
 

@@ -651,9 +651,6 @@ func unmarshalObjects(d []byte) ([]object.Object, error) {
 func fetchJobs(ctx context.Context, tasks chan<- object.Object, config *Config, uploads multipartUploads) {
 	defer close(tasks)
 	for {
-		if ctx.Err() != nil {
-			return
-		}
 		url := fmt.Sprintf("http://%s/fetch", config.Manager)
 		ans, err := httpRequest(ctx, url, nil)
 		if err != nil {
