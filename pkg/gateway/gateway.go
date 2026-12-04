@@ -1333,7 +1333,7 @@ func (n *jfsObjects) ListMultipartUploads(ctx context.Context, bucket string, pr
 }
 
 func (n *jfsObjects) checkUploadIDExists(ctx context.Context, bucket, object, uploadID string) (err error) {
-	if len(uploadID) < subDirPrefix {
+	if id, parseErr := uuid.Parse(uploadID); parseErr != nil || id.String() != uploadID {
 		return minio.InvalidUploadID{Bucket: bucket, Object: object, UploadID: uploadID}
 	}
 	if err = n.checkBucket(ctx, bucket); err != nil {
