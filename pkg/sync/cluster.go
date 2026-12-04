@@ -89,22 +89,25 @@ func updateStats(r *Stat) {
 	handled.IncrInt64(r.Copied + r.Deleted + r.Skipped + r.Failed)
 }
 
-func httpRequest(ctx context.Context, url string, body []byte) (ans []byte, err error) {
+const headerSyncCancelled = "X-Sync-Cancelled"
+
+func httpRequest(ctx context.Context, url string, body []byte) (ans []byte, cancelled bool, err error) {
 	method := "GET"
 	if body != nil {
 		method = "POST"
 	}
 	req, err := http.NewRequestWithContext(ctx, method, url, bytes.NewReader(body))
 	if err != nil {
-		return nil, err
+		return nil, false, err
 	}
 	var resp *http.Response
 	resp, err = http.DefaultClient.Do(req)
 	if err != nil {
-		return nil, err
+		return nil, false, err
 	}
 	defer resp.Body.Close()
-	return io.ReadAll(resp.Body)
+	ans, err = io.ReadAll(resp.Body)
+	return ans, resp.Header.Get(headerSyncCancelled) != "", err
 }
 
 var sendStatMu sync.Mutex
@@ -176,7 +179,7 @@ func clearSentMultipartParts(workerUploads *workerMultipartUploads, uploads map[
 	}
 }
 
-func sendStats(ctx context.Context, addr string, multipartUploads *workerMultipartUploads) bool {
+func sendStats(ctx context.Context, addr string, multipartUploads *workerMultipartUploads) (bool, bool) {
 	sendStatMu.Lock()
 	defer sendStatMu.Unlock()
 	var r Stat
@@ -206,7 +209,7 @@ func sendStats(ctx context.Context, addr string, multipartUploads *workerMultipa
 	}
 	r.MultipartUploads = getMultipartUploads(multipartUploads)
 	d, _ := json.Marshal(r)
-	ans, err := httpRequest(ctx, fmt.Sprintf("http://%s/stats", addr), d)
+	ans, cancelled, err := httpRequest(ctx, fmt.Sprintf("http://%s/stats", addr), d)
 	if err != nil || string(ans) != "OK" {
 		srcDelayDelMu.Lock()
 		srcDelayDel = append(srcDelayDel, r.DelayDelDir...)
@@ -217,13 +220,13 @@ func sendStats(ctx context.Context, addr string, multipartUploads *workerMultipa
 		completionMu.Unlock()
 		if errors.Is(err, syscall.ECONNREFUSED) {
 			logger.Errorf("the management process has been stopped, so the worker process now exits")
-			return false
+			return false, false
 		}
 		if ctx.Err() != nil {
 			if errors.Is(ctx.Err(), context.DeadlineExceeded) {
 				logger.Errorf("update stats timed out: %s", err)
 			}
-			return false
+			return false, false
 		}
 		logger.Errorf("update stats: %s %s", string(ans), err)
 	} else {
@@ -243,12 +246,17 @@ func sendStats(ctx context.Context, addr string, multipartUploads *workerMultipa
 		}
 		clearSentMultipartParts(multipartUploads, r.MultipartUploads)
 	}
-	return true
+	return true, cancelled
 }
 
 func startManager(ctx context.Context, config *Config, tasks <-chan object.Object, checkpointMgr *CheckpointManager) (string, func(), error) {
 	mux := http.NewServeMux()
 	mux.HandleFunc("/fetch", func(w http.ResponseWriter, req *http.Request) {
+		if ctx.Err() != nil {
+			w.Header().Set(headerSyncCancelled, "1")
+			_, _ = w.Write([]byte("[]"))
+			return
+		}
 		var objs []object.Object
 		var total int64
 		var obj object.Object
@@ -256,10 +264,14 @@ func startManager(ctx context.Context, config *Config, tasks <-chan object.Objec
 		select {
 		case obj, ok = <-tasks:
 			if !ok {
+				if ctx.Err() != nil {
+					w.Header().Set(headerSyncCancelled, "1")
+				}
 				_, _ = w.Write([]byte("[]"))
 				return
 			}
 		case <-ctx.Done():
+			w.Header().Set(headerSyncCancelled, "1")
 			_, _ = w.Write([]byte("[]"))
 			return
 		case <-req.Context().Done():
@@ -281,6 +293,11 @@ func startManager(ctx context.Context, config *Config, tasks <-chan object.Objec
 			default:
 				break LOOP
 			}
+		}
+		if ctx.Err() != nil {
+			w.Header().Set(headerSyncCancelled, "1")
+			_, _ = w.Write([]byte("[]"))
+			return
 		}
 		if checkpointMgr != nil {
 			for i, o := range objs {
@@ -333,6 +350,9 @@ func startManager(ctx context.Context, config *Config, tasks <-chan object.Objec
 			}
 		}
 		logger.Debugf("receive stats %+v from %s", r, req.RemoteAddr)
+		if ctx.Err() != nil {
+			w.Header().Set(headerSyncCancelled, "1")
+		}
 		_, _ = w.Write([]byte("OK"))
 	})
 	var addr string
@@ -368,26 +388,14 @@ func startManager(ctx context.Context, config *Config, tasks <-chan object.Objec
 	}
 	logger.Infof("Listen at %s", l.Addr())
 	srv := &http.Server{Handler: mux}
-	var stopOnce sync.Once
-	stopped := make(chan struct{})
-	stop := func() {
-		stopOnce.Do(func() {
-			close(stopped)
-			shutdownCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-			defer cancel()
-			if err := srv.Shutdown(shutdownCtx); err != nil {
-				_ = srv.Close()
-			}
-		})
-	}
-	go func() {
-		select {
-		case <-ctx.Done():
-			stop()
-		case <-stopped:
-		}
-	}()
 	go func() { _ = srv.Serve(l) }()
+	stop := func() {
+		shutdownCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		if err := srv.Shutdown(shutdownCtx); err != nil {
+			_ = srv.Close()
+		}
+	}
 	return l.Addr().String(), stop, nil
 }
 
@@ -541,6 +549,9 @@ func launchWorker(ctx context.Context, address string, config *Config, wg *sync.
 				logger.Errorf("copy itself to %q: %s", host, err)
 				return
 			}
+			if ctx.Err() != nil {
+				return
+			}
 			// launch itself
 			args, payload, err := prepareWorkerCommand(host, address, rpath, config)
 			if err != nil {
@@ -549,7 +560,7 @@ func launchWorker(ctx context.Context, address string, config *Config, wg *sync.
 			}
 			defer clear(payload)
 			logger.Debugf("launch worker command args: [ssh, %q]", strings.Join(args, ", "))
-			cmd = exec.CommandContext(ctx, "ssh", args...)
+			cmd = exec.Command("ssh", args...)
 			cmd.Stdin = bytes.NewReader(payload)
 			stderr, err := cmd.StderrPipe()
 			if err != nil {
@@ -648,11 +659,11 @@ func unmarshalObjects(d []byte) ([]object.Object, error) {
 	return objs, nil
 }
 
-func fetchJobs(ctx context.Context, tasks chan<- object.Object, config *Config, uploads multipartUploads) {
+func fetchJobs(ctx context.Context, cancel context.CancelFunc, tasks chan<- object.Object, config *Config, uploads multipartUploads) {
 	defer close(tasks)
 	for {
 		url := fmt.Sprintf("http://%s/fetch", config.Manager)
-		ans, err := httpRequest(ctx, url, nil)
+		ans, cancelled, err := httpRequest(ctx, url, nil)
 		if err != nil {
 			if ctx.Err() != nil {
 				return
@@ -664,6 +675,11 @@ func fetchJobs(ctx context.Context, tasks chan<- object.Object, config *Config, 
 			case <-time.After(time.Second):
 			}
 			continue
+		}
+		if cancelled {
+			logger.Infof("manager cancelled sync, stopping job fetch")
+			cancel()
+			return
 		}
 		var jobs []object.Object
 		jobs, err = unmarshalObjects(ans)

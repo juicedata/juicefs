@@ -41,8 +41,6 @@ import (
 	"github.com/juju/ratelimit"
 )
 
-var ctx = context.Background()
-
 func collectAll(c <-chan object.Object) []string {
 	r := make([]string, 0)
 	for s := range c {
@@ -59,7 +57,7 @@ func TestIterator(t *testing.T) {
 	m.Put(ctx, "aa", bytes.NewReader([]byte("a")))
 	m.Put(ctx, "c", bytes.NewReader([]byte("a")))
 
-	ch, _ := ListAll(ctx, m, "", "a", "b", true)
+	ch, _ := ListAll(m, "", "a", "b", true)
 	keys := collectAll(ch)
 	if len(keys) != 3 {
 		t.Fatalf("length should be 3, but got %d", len(keys))
@@ -71,7 +69,7 @@ func TestIterator(t *testing.T) {
 	// Single object
 	s, _ := object.CreateStorage("mem", "", "", "", "")
 	s.Put(ctx, "a", bytes.NewReader([]byte("a")))
-	ch, _ = ListAll(ctx, s, "", "", "", true)
+	ch, _ = ListAll(s, "", "", "", true)
 	keys = collectAll(ch)
 	if !reflect.DeepEqual(keys, []string{"a"}) {
 		t.Fatalf("result wrong: %s", keys)
@@ -90,7 +88,7 @@ func TestIeratorSingleEmptyKey(t *testing.T) {
 
 	// Simulate command line prefix in SRC or DST
 	s = object.WithPrefix(s, "abc")
-	ch, _ := ListAll(ctx, s, "", "", "", true)
+	ch, _ := ListAll(s, "", "", "", true)
 	keys := collectAll(ch)
 	if !reflect.DeepEqual(keys, []string{""}) {
 		t.Fatalf("result wrong: %s", keys)
@@ -163,8 +161,8 @@ func TestSync(t *testing.T) {
 		t.Fatalf("should copy 1 keys, but got %d", c)
 	}
 	// Now a: {"a1", "a2", "abc", "ba", "c1", "c2"}, b: {"a1", "a2", "ba"}
-	aRes, _ := ListAll(ctx, a, "", "", "", true)
-	bRes, _ := ListAll(ctx, b, "", "", "", true)
+	aRes, _ := ListAll(a, "", "", "", true)
+	bRes, _ := ListAll(b, "", "", "", true)
 
 	var aObjs, bObjs []object.Object
 	for obj := range aRes {
@@ -372,7 +370,7 @@ func TestSyncIncludeAndExclude(t *testing.T) {
 			t.Fatalf("sync: %s", err)
 		}
 
-		bRes, _ := ListAll(ctx, b, "", "", "", true)
+		bRes, _ := ListAll(b, "", "", "", true)
 		var bKeys []string
 		for obj := range bRes {
 			bKeys = append(bKeys, obj.Key())
@@ -728,7 +726,7 @@ func TestLimits(t *testing.T) {
 			t.Fatalf("sync: %s", err)
 		}
 
-		all, err := ListAll(ctx, tcase.dst, "", "", "", true)
+		all, err := ListAll(tcase.dst, "", "", "", true)
 		if err != nil {
 			t.Fatalf("list all b: %s", err)
 		}
@@ -775,7 +773,7 @@ func TestSyncLimitDeleteDstBoundary(t *testing.T) {
 		t.Fatalf("sync: %s", err)
 	}
 
-	all, err := ListAll(ctx, dst, "", "", "", true)
+	all, err := ListAll(dst, "", "", "", true)
 	if err != nil {
 		t.Fatalf("list all dst: %s", err)
 	}
@@ -817,7 +815,7 @@ func TestSyncLimitDeleteDstDefersNonEmptyDir(t *testing.T) {
 		t.Fatalf("sync with exhausted limit: %s", err)
 	}
 
-	all, err := ListAll(ctx, dst, "", "", "", true)
+	all, err := ListAll(dst, "", "", "", true)
 	if err != nil {
 		t.Fatalf("list all dst: %s", err)
 	}
@@ -867,7 +865,7 @@ func TestSyncLimitDeleteDstIgnoreExisting(t *testing.T) {
 		t.Fatalf("sync: %s", err)
 	}
 
-	all, err := ListAll(ctx, dst, "", "", "", true)
+	all, err := ListAll(dst, "", "", "", true)
 	if err != nil {
 		t.Fatalf("list all dst: %s", err)
 	}
@@ -928,7 +926,7 @@ func TestSyncLimitDeleteDstLeftoverIgnoreExisting(t *testing.T) {
 		t.Fatalf("sync: %s", err)
 	}
 
-	all, err := ListAll(ctx, dst, "", "", "", true)
+	all, err := ListAll(dst, "", "", "", true)
 	if err != nil {
 		t.Fatalf("list all dst: %s", err)
 	}
@@ -1246,7 +1244,7 @@ func TestSyncEncrypt(t *testing.T) {
 		Quiet:       true,
 	})
 	// Sync should complete but with failures (wrong key can't decrypt)
-	ch, _ := ListAll(ctx, dst3, "", "", "", true)
+	ch, _ := ListAll(dst3, "", "", "", true)
 	var count int
 	for range ch {
 		count++
@@ -1330,7 +1328,7 @@ func (f progressReaderFunc) Read(b []byte) (int, error) { return f(b) }
 
 func TestWithProgressLimitsActualBytes(t *testing.T) {
 	const readSize = 1 << 20
-	local := &localLimit{Bucket: ratelimit.NewBucket(time.Hour, 2*readSize)}
+	local := ratelimit.NewBucket(time.Hour, 2*readSize)
 	oldLimiter, oldCopiedBytes := limiter, copiedBytes
 	limiter, copiedBytes = &mixedLimiter{local: local}, nil
 	t.Cleanup(func() { limiter, copiedBytes = oldLimiter, oldCopiedBytes })
@@ -1339,7 +1337,7 @@ func TestWithProgressLimitsActualBytes(t *testing.T) {
 	source := bytes.NewReader(data)
 	readErr := errors.New("source read failed")
 	wantTokens := int64(2*readSize - len(data))
-	r := newProgressReader(ctx, progressReaderFunc(func(b []byte) (int, error) {
+	r := newProgressReader(progressReaderFunc(func(b []byte) (int, error) {
 		if got := local.Available(); got != wantTokens {
 			t.Fatalf("tokens before source read: got %d, want %d", got, wantTokens)
 		}
@@ -1379,7 +1377,7 @@ func TestCopyLimitsSmallObject(t *testing.T) {
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
-			local := &localLimit{Bucket: ratelimit.NewBucket(time.Hour, 2*readSize)}
+			local := ratelimit.NewBucket(time.Hour, 2*readSize)
 			oldLimiter, oldCopiedBytes := limiter, copiedBytes
 			limiter, copiedBytes = &mixedLimiter{local: local}, nil
 			t.Cleanup(func() { limiter, copiedBytes = oldLimiter, oldCopiedBytes })
@@ -1395,7 +1393,7 @@ func TestCopyLimitsSmallObject(t *testing.T) {
 			if err := src.Put(ctx, "key", strings.NewReader(c.body)); err != nil {
 				t.Fatal(err)
 			}
-			if _, err := doCopySingle0(ctx, src, dst, "key", c.size, false); err != nil {
+			if _, err := doCopySingle0(src, dst, "key", c.size, false); err != nil {
 				t.Fatal(err)
 			}
 
@@ -1448,11 +1446,11 @@ func TestMixedLimiterFailover(t *testing.T) {
 	gLimit.healthy.Store(true)
 	// a tiny local limit as fallback
 	bps := float64(1e6)
-	local := &localLimit{Bucket: ratelimit.NewBucketWithRate(bps, int64(bps))}
+	local := ratelimit.NewBucketWithRate(bps, int64(bps))
 	l := &mixedLimiter{global: gLimit, local: local}
 
 	// while healthy, the global service should be used
-	l.Wait(ctx, 1024)
+	l.Wait(1024)
 	if granted.Load() == 0 {
 		t.Fatalf("expected global service to be used while healthy")
 	}
@@ -1463,12 +1461,12 @@ func TestMixedLimiterFailover(t *testing.T) {
 	// take the service down: the next Wait should mark it unhealthy and fall back
 	up.Store(false)
 	before := granted.Load()
-	l.Wait(ctx, 1<<20) // exhausts remaining balance and triggers a failing request
+	l.Wait(1 << 20) // exhausts remaining balance and triggers a failing request
 	if gLimit.healthy.Load() {
 		t.Fatalf("expected global limit to become unhealthy after failure")
 	}
 	// subsequent waits must not increase granted (global is skipped)
-	l.Wait(ctx, 1024)
+	l.Wait(1024)
 	if granted.Load() != before {
 		t.Fatalf("expected global service to be skipped while unhealthy")
 	}
@@ -1476,7 +1474,7 @@ func TestMixedLimiterFailover(t *testing.T) {
 	// bring the service back and probe for recovery
 	up.Store(true)
 	gLimit.lastProbe = time.Time{} // allow immediate probe
-	gLimit.checkBalance(ctx)
+	gLimit.checkBalance()
 	if !gLimit.healthy.Load() {
 		t.Fatalf("expected global limit to recover after service is back")
 	}
@@ -1514,7 +1512,7 @@ func TestGlobalLimitDrainWaitersOnFailure(t *testing.T) {
 	const n = 5
 	results := make(chan bool, n)
 	for i := 0; i < n; i++ {
-		go func() { results <- g.wait(ctx, 1<<20) }()
+		go func() { results <- g.wait(1 << 20) }()
 	}
 
 	// wait until all goroutines are queued: the head is hung in request() while
@@ -1578,7 +1576,7 @@ func TestCopyDataWithoutProgress(t *testing.T) {
 
 	const cycles = 50
 	for i := 0; i < cycles; i++ {
-		chksum, err := CopyData(ctx, src, dst, "backup", int64(len(data)), true)
+		chksum, err := CopyData(src, dst, "backup", int64(len(data)), true)
 		if err != nil {
 			t.Fatalf("CopyData: %s", err)
 		}
@@ -1593,69 +1591,16 @@ func TestCopyDataWithoutProgress(t *testing.T) {
 	}
 }
 
-type cancelAwarePutStore struct {
+type hookPutStore struct {
 	object.ObjectStorage
-	onPut     func(ctx context.Context, key string)
-	putCtxErr atomic.Bool
+	onPut func(key string)
 }
 
-func (s *cancelAwarePutStore) Put(ctx context.Context, key string, in io.Reader, getters ...object.AttrGetter) error {
+func (s *hookPutStore) Put(ctx context.Context, key string, in io.Reader, getters ...object.AttrGetter) error {
 	if s.onPut != nil {
-		s.onPut(ctx, key)
-	}
-	if ctx.Err() != nil {
-		s.putCtxErr.Store(true)
-		return ctx.Err()
+		s.onPut(key)
 	}
 	return s.ObjectStorage.Put(ctx, key, in, getters...)
-}
-
-type mockMultipartCancelStore struct {
-	object.ObjectStorage
-	inFlight    atomic.Int32
-	partStarted chan struct{}
-	abortCalled atomic.Bool
-	abortHadErr atomic.Bool
-	abortActive atomic.Int32
-}
-
-func (s *mockMultipartCancelStore) Limits() object.Limits {
-	return object.Limits{
-		IsSupportMultipartUpload: true,
-		MinPartSize:              defaultPartSize,
-		MaxPartSize:              5 << 30,
-		MaxPartCount:             10000,
-	}
-}
-
-func (s *mockMultipartCancelStore) CreateMultipartUpload(ctx context.Context, key string) (*object.MultipartUpload, error) {
-	if ctx.Err() != nil {
-		return nil, ctx.Err()
-	}
-	return &object.MultipartUpload{
-		MinPartSize: defaultPartSize,
-		MaxCount:    10000,
-		UploadID:    "test-upload-id",
-	}, nil
-}
-
-func (s *mockMultipartCancelStore) UploadPartStream(ctx context.Context, key, uploadID string, num int, in io.Reader) (*object.Part, error) {
-	s.inFlight.Add(1)
-	defer s.inFlight.Add(-1)
-	select {
-	case s.partStarted <- struct{}{}:
-	default:
-	}
-	<-ctx.Done()
-	return nil, ctx.Err()
-}
-
-func (s *mockMultipartCancelStore) AbortUpload(ctx context.Context, key, uploadID string) {
-	s.abortActive.Store(s.inFlight.Load())
-	if ctx.Err() != nil {
-		s.abortHadErr.Store(true)
-	}
-	s.abortCalled.Store(true)
 }
 
 func TestSyncContextCancel(t *testing.T) {
@@ -1672,10 +1617,12 @@ func TestSyncContextCancel(t *testing.T) {
 	defer cancel()
 
 	var puts atomic.Int32
-	dst := &cancelAwarePutStore{
+	var firstKey string
+	dst := &hookPutStore{
 		ObjectStorage: dstBase,
-		onPut: func(callCtx context.Context, key string) {
+		onPut: func(key string) {
 			if puts.Add(1) == 1 {
+				firstKey = key
 				cancel()
 			}
 		},
@@ -1692,50 +1639,11 @@ func TestSyncContextCancel(t *testing.T) {
 	if !errors.Is(err, context.Canceled) {
 		t.Fatalf("expected context.Canceled, got %v", err)
 	}
-	if !dst.putCtxErr.Load() {
-		t.Fatalf("expected Put to receive cancelled context")
+	if n := puts.Load(); n != 1 {
+		t.Fatalf("expected only in-flight Put to run, got %d Puts", n)
 	}
-}
-
-func TestSyncContextCancelMultipartAbort(t *testing.T) {
-	src, _ := object.CreateStorage("mem", "", "", "", "")
-	dstBase, _ := object.CreateStorage("mem", "", "", "", "")
-	size := int64(defaultPartSize * 3)
-	if err := src.Put(ctx, "big", bytes.NewReader(make([]byte, size))); err != nil {
-		t.Fatalf("put big: %v", err)
-	}
-
-	dst := &mockMultipartCancelStore{
-		ObjectStorage: dstBase,
-		partStarted:   make(chan struct{}, 1),
-	}
-	syncCtx, cancel := context.WithCancel(context.Background())
-	defer cancel()
-
-	go func() {
-		<-dst.partStarted
-		cancel()
-	}()
-
-	cfg := &Config{
-		Threads:     4,
-		ListThreads: 1,
-		MaxSize:     math.MaxInt64,
-		Limit:       -1,
-		Quiet:       true,
-	}
-	err := Sync(syncCtx, src, dst, cfg)
-	if !errors.Is(err, context.Canceled) {
-		t.Fatalf("expected context.Canceled, got %v", err)
-	}
-	if !dst.abortCalled.Load() {
-		t.Fatalf("expected AbortUpload to be called on cancel")
-	}
-	if dst.abortHadErr.Load() {
-		t.Fatalf("expected AbortUpload to receive an active cleanup context")
-	}
-	if active := dst.abortActive.Load(); active != 0 {
-		t.Fatalf("expected all part uploads to exit before AbortUpload, got %d in-flight", active)
+	if _, err := dstBase.Head(ctx, firstKey); err != nil {
+		t.Fatalf("expected in-flight object %q to finish uploading, got err: %v", firstKey, err)
 	}
 }
 
@@ -1753,13 +1661,15 @@ func TestSyncContextCancelSavesCheckpoint(t *testing.T) {
 	defer cancel()
 
 	var puts atomic.Int32
-	dst := &cancelAwarePutStore{
+	var firstKey string
+	dst := &hookPutStore{
 		ObjectStorage: dstBase,
-		onPut: func(callCtx context.Context, key string) {
+		onPut: func(key string) {
 			if strings.HasPrefix(key, checkpointPrefix) {
 				return
 			}
 			if puts.Add(1) == 1 {
+				firstKey = key
 				cancel()
 			}
 		},
@@ -1778,10 +1688,27 @@ func TestSyncContextCancelSavesCheckpoint(t *testing.T) {
 	if !errors.Is(err, context.Canceled) {
 		t.Fatalf("expected context.Canceled, got %v", err)
 	}
+	if _, err := dstBase.Head(ctx, firstKey); err != nil {
+		t.Fatalf("expected in-flight object %q to complete, got err: %v", firstKey, err)
+	}
 
 	ckptKey := generateCheckpointKey(src.String(), dst.String(), cfg)
 	if _, err := dstBase.Head(ctx, ckptKey); err != nil {
 		t.Fatalf("expected checkpoint %q to be saved on cancel, got err: %v", ckptKey, err)
+	}
+
+	// Resuming from checkpoint should complete the remaining objects and remove the checkpoint.
+	if err := Sync(ctx, src, dstBase, cfg); err != nil {
+		t.Fatalf("resume Sync: %v", err)
+	}
+	for i := 0; i < 10; i++ {
+		key := fmt.Sprintf("f-%02d", i)
+		if _, err := dstBase.Head(ctx, key); err != nil {
+			t.Fatalf("expected resumed object %q in dst, got err: %v", key, err)
+		}
+	}
+	if _, err := dstBase.Head(ctx, ckptKey); !os.IsNotExist(err) {
+		t.Fatalf("expected checkpoint to be deleted after completion, got err: %v", err)
 	}
 }
 
@@ -1835,7 +1762,7 @@ func TestSendStatsReturnsFalseOnContextDone(t *testing.T) {
 	checked, checkedBytes, deleted, failed = nil, nil, nil, nil
 	defer progress.Done()
 
-	if ok := sendStats(doneCtx, "127.0.0.1:1", nil); ok {
+	if ok, _ := sendStats(doneCtx, "127.0.0.1:1", nil); ok {
 		t.Fatalf("expected sendStats to return false on cancelled context")
 	}
 }

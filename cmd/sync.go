@@ -669,9 +669,10 @@ func doSync(c *cli.Context) error {
 		close(done)
 	}()
 	go func() {
+		var firstSig os.Signal
 		select {
-		case sig := <-sigCh:
-			logger.Infof("Received signal %s, cancelling sync...", sig)
+		case firstSig = <-sigCh:
+			logger.Infof("Received signal %s, cancelling sync...", firstSig)
 			cancel()
 		case <-done:
 			return
@@ -681,7 +682,7 @@ func doSync(c *cli.Context) error {
 			select {
 			case sig := <-sigCh:
 				// the same signal may be delivered twice, e.g. by timeout(1) to the process group and relayed by sudo
-				if time.Since(first) < time.Second {
+				if sig == firstSig && time.Since(first) < time.Second {
 					continue
 				}
 				logger.Warnf("Received signal %s again, exiting immediately", sig)
