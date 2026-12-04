@@ -1247,6 +1247,42 @@ func TestDeleteObjects(t *testing.T) {
 	})
 }
 
+func TestMultipartUploadIDValidation(t *testing.T) {
+	g, _, bucket := newTestGateway(t, Config{})
+	ctx := context.Background()
+	const object = "object"
+	opts := minio.ObjectOptions{}
+
+	uploadID, err := g.NewMultipartUpload(ctx, bucket, object, opts)
+	if err != nil {
+		t.Fatalf("start upload: %v", err)
+	}
+	if _, err := g.GetMultipartInfo(ctx, bucket, object, uploadID, opts); err != nil {
+		t.Fatalf("look up server-issued upload ID: %v", err)
+	}
+
+	for _, tc := range []struct {
+		name     string
+		uploadID string
+	}{
+		{"empty", ""},
+		{"short", "ab"},
+		{"non-UUID", "not-a-uuid"},
+		{"path separator", "abc/def"},
+		{"uppercase UUID", "01234567-89AB-4CDE-8FAB-0123456789AB"},
+		{"UUID without hyphens", "0123456789ab4cde8fab0123456789ab"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			// A missing bucket makes an upload ID that reaches bucket lookup return BucketNotFound.
+			_, err := g.GetMultipartInfo(ctx, "missing-bucket", object, tc.uploadID, opts)
+			var invalid minio.InvalidUploadID
+			if !errors.As(err, &invalid) {
+				t.Fatalf("upload ID %q: got %v, want InvalidUploadID", tc.uploadID, err)
+			}
+		})
+	}
+}
+
 func TestMultipartListing(t *testing.T) {
 	jfsObj, _, bucket := newTestGateway(t, Config{})
 	ctx := context.Background()
