@@ -195,11 +195,20 @@ func (b *Bridge) Push() error {
 		}
 	}
 
+	var deadline time.Time
+	if b.timeout > 0 {
+		deadline = time.Now().Add(b.timeout)
+	}
 	conn, err := net.DialTimeout("tcp", b.url, b.timeout)
 	if err != nil {
 		return err
 	}
 	defer conn.Close()
+	if !deadline.IsZero() {
+		if err := conn.SetWriteDeadline(deadline); err != nil {
+			return err
+		}
+	}
 
 	return writeMetrics(conn, mfs, b.useTags, b.prefix, model.Now())
 }
