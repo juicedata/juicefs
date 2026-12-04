@@ -27,8 +27,6 @@ import (
 
 type parallelDownloader struct {
 	sync.Mutex
-	ctx        context.Context
-	cancel     context.CancelFunc
 	notify     *sync.Cond
 	src        object.ObjectStorage
 	key        string
@@ -49,9 +47,7 @@ func (r *parallelDownloader) hasErr() bool {
 func (r *parallelDownloader) setErr(err error) {
 	r.Lock()
 	defer r.Unlock()
-	if r.err == nil {
-		r.err = err
-	}
+	r.err = err
 }
 
 const downloadBufSize = 10 << 20
@@ -65,11 +61,7 @@ var downloadBufPool = sync.Pool{
 
 func (r *parallelDownloader) download() {
 	for off := int64(0); off < r.fsize; off += r.blockSize {
-		select {
-		case <-r.ctx.Done():
-			return
-		case r.concurrent <- 1:
-		}
+		r.concurrent <- 1
 		go func(off int64) {
 			var size = r.blockSize
 			if off+r.blockSize > r.fsize {
@@ -77,18 +69,15 @@ func (r *parallelDownloader) download() {
 			}
 			var saved bool
 			if !r.hasErr() {
-				var e error
 				if limiter != nil {
-					e = limiter.Wait(r.ctx, size)
+					limiter.Wait(size)
 				}
 				var in io.ReadCloser
-				if e == nil {
-					e = try(r.ctx, 3, func() error {
-						var err error
-						in, err = r.src.Get(r.ctx, r.key, off, size)
-						return err
-					})
-				}
+				e := try(3, func() error {
+					var err error
+					in, err = r.src.Get(context.Background(), r.key, off, size)
+					return err
+				})
 				if e != nil {
 					r.setErr(e)
 				} else { //nolint:typecheck
@@ -152,7 +141,6 @@ func (r *parallelDownloader) Read(b []byte) (int, error) {
 }
 
 func (r *parallelDownloader) Close() {
-	r.cancel()
 	r.Lock()
 	defer r.Unlock()
 	for _, p := range r.buffers {
@@ -164,14 +152,11 @@ func (r *parallelDownloader) Close() {
 	}
 }
 
-func newParallelDownloader(ctx context.Context, store object.ObjectStorage, key string, size int64, bSize int64, concurrent chan int) *parallelDownloader {
+func newParallelDownloader(store object.ObjectStorage, key string, size int64, bSize int64, concurrent chan int) *parallelDownloader {
 	if bSize < 1 {
 		panic("concurrent and blockSize must be positive integer")
 	}
-	dlCtx, cancel := context.WithCancel(ctx)
 	down := &parallelDownloader{
-		ctx:        dlCtx,
-		cancel:     cancel,
 		src:        store,
 		key:        key,
 		fsize:      size,
@@ -180,14 +165,6 @@ func newParallelDownloader(ctx context.Context, store object.ObjectStorage, key 
 		buffers:    make(map[int64]*[]byte),
 	}
 	down.notify = sync.NewCond(down)
-	context.AfterFunc(dlCtx, func() {
-		down.Lock()
-		if down.err == nil {
-			down.err = dlCtx.Err()
-		}
-		down.notify.Broadcast()
-		down.Unlock()
-	})
 	go down.download()
 	return down
 }

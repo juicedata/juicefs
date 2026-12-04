@@ -147,7 +147,7 @@ func TestSyncExternalSort(t *testing.T) {
 			Limit:           -1,
 			MaxSize:         math.MaxInt64,
 		})
-		ch, _ := ListAll(ctx, dst, "", "", "", true)
+		ch, _ := ListAll(dst, "", "", "", true)
 		keys := collectAll(ch)
 		updated := true
 		for _, k := range keys {

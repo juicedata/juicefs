@@ -18,7 +18,6 @@ package sync
 
 import (
 	"bytes"
-	"context"
 	"crypto/md5"
 	"encoding/json"
 	"errors"
@@ -215,17 +214,14 @@ func checkpointTmpPrefix(key string) string {
 	return path.Join(dir, prefix)
 }
 
-func (m *CheckpointManager) cleanupCheckpointTmp(ctx context.Context) {
+func (m *CheckpointManager) cleanupCheckpointTmp() {
 	tmpPrefix := checkpointTmpPrefix(m.checkpointKey)
-	objs, err := ListAll(ctx, m.dst, tmpPrefix, "", "", true)
+	objs, err := ListAll(m.dst, tmpPrefix, "", "", true)
 	if err != nil {
 		logger.Warnf("Failed to list checkpoint tmp files with prefix %q: %v", tmpPrefix, err)
 		return
 	}
 	for obj := range objs {
-		if ctx.Err() != nil {
-			return
-		}
 		if obj == nil {
 			logger.Warnf("Listing checkpoint tmp files with prefix %q failed", tmpPrefix)
 			return
@@ -237,8 +233,8 @@ func (m *CheckpointManager) cleanupCheckpointTmp(ctx context.Context) {
 }
 
 // Load loads checkpoint from object storage
-func (m *CheckpointManager) Load(ctx context.Context) (*Checkpoint, error) {
-	go m.cleanupCheckpointTmp(ctx)
+func (m *CheckpointManager) Load() (*Checkpoint, error) {
+	go m.cleanupCheckpointTmp()
 	obj, err := m.dst.Get(ctx, m.checkpointKey, 0, -1)
 	if err != nil {
 		// head to wrap 404 as os.ErrNotExist
@@ -268,7 +264,7 @@ func (m *CheckpointManager) Load(ctx context.Context) (*Checkpoint, error) {
 }
 
 // Save saves checkpoint to object storage
-func (m *CheckpointManager) Save(ctx context.Context, ckpt *Checkpoint) error {
+func (m *CheckpointManager) Save(ckpt *Checkpoint) error {
 	if ckpt.Config != nil && ckpt.Config.Dry {
 		return nil
 	}
@@ -784,7 +780,7 @@ func (m *CheckpointManager) Stop() {
 }
 
 // DeleteCheckpoint removes the checkpoint file from storage.
-func (m *CheckpointManager) DeleteCheckpoint(ctx context.Context) error {
+func (m *CheckpointManager) DeleteCheckpoint() error {
 	m.saveMu.Lock()
 	defer m.saveMu.Unlock()
 	return m.dst.Delete(ctx, m.checkpointKey)
@@ -797,7 +793,7 @@ func (m *CheckpointManager) Reset(config *Config) {
 	m.multipartUploadStore.reset(checkpoint.MultipartUploads)
 }
 
-func (m *CheckpointManager) StartPeriodicSave(ctx context.Context, interval time.Duration) {
+func (m *CheckpointManager) StartPeriodicSave(interval time.Duration) {
 	done := make(chan struct{})
 	m.periodicDone = done
 	go func() {
@@ -808,16 +804,11 @@ func (m *CheckpointManager) StartPeriodicSave(ctx context.Context, interval time
 		for {
 			select {
 			case <-ticker.C:
-				if err := m.Save(ctx, m.checkpoint); err != nil {
-					if ctx.Err() != nil {
-						return
-					}
+				if err := m.Save(m.checkpoint); err != nil {
 					logger.Errorf("Failed to save checkpoint: %v", err)
 				} else {
 					logger.Debugf("Checkpoint saved at %s", time.Now().Format(time.RFC3339))
 				}
-			case <-ctx.Done():
-				return
 			case <-m.stopChan:
 				return
 			}
