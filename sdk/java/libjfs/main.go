@@ -198,6 +198,7 @@ type wrapper struct {
 	superuser  string
 	supergroup string
 	conf       javaConf
+	cached     bool // retained in activefs after terminate=0 without a live handle
 }
 
 type logWriter struct {
@@ -472,7 +473,11 @@ func getOrCreate(name, user, groups, superuser, supergroup string, conf javaConf
 		}
 	}
 	updateCtx(w, w.currentGroups())
-	activefs[key] = append(ws, w)
+	if len(ws) == 1 && ws[0].cached {
+		activefs[key] = []*wrapper{w}
+	} else {
+		activefs[key] = append(ws, w)
+	}
 	nextFsHandle = nextFsHandle + 1
 	handlers[nextFsHandle] = w
 	return nextFsHandle
@@ -1089,6 +1094,7 @@ activeLoop:
 						delete(activefs, k)
 						closePushers = w.pushers
 					} else {
+						w.cached = true
 						flushPushers = w.pushers
 					}
 					// Otherwise, don't close the filesystem, so it can be re-used later
