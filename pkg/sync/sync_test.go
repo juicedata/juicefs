@@ -1330,7 +1330,7 @@ func (f progressReaderFunc) Read(b []byte) (int, error) { return f(b) }
 
 func TestWithProgressLimitsActualBytes(t *testing.T) {
 	const readSize = 1 << 20
-	local := ratelimit.NewBucket(time.Hour, 2*readSize)
+	local := &localLimit{Bucket: ratelimit.NewBucket(time.Hour, 2*readSize)}
 	oldLimiter, oldCopiedBytes := limiter, copiedBytes
 	limiter, copiedBytes = &mixedLimiter{local: local}, nil
 	t.Cleanup(func() { limiter, copiedBytes = oldLimiter, oldCopiedBytes })
@@ -1379,7 +1379,7 @@ func TestCopyLimitsSmallObject(t *testing.T) {
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
-			local := ratelimit.NewBucket(time.Hour, 2*readSize)
+			local := &localLimit{Bucket: ratelimit.NewBucket(time.Hour, 2*readSize)}
 			oldLimiter, oldCopiedBytes := limiter, copiedBytes
 			limiter, copiedBytes = &mixedLimiter{local: local}, nil
 			t.Cleanup(func() { limiter, copiedBytes = oldLimiter, oldCopiedBytes })
@@ -1448,7 +1448,7 @@ func TestMixedLimiterFailover(t *testing.T) {
 	gLimit.healthy.Store(true)
 	// a tiny local limit as fallback
 	bps := float64(1e6)
-	local := ratelimit.NewBucketWithRate(bps, int64(bps))
+	local := &localLimit{Bucket: ratelimit.NewBucketWithRate(bps, int64(bps))}
 	l := &mixedLimiter{global: gLimit, local: local}
 
 	// while healthy, the global service should be used
