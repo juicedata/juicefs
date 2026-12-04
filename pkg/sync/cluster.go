@@ -561,6 +561,7 @@ func launchWorker(ctx context.Context, address string, config *Config, wg *sync.
 			defer clear(payload)
 			logger.Debugf("launch worker command args: [ssh, %q]", strings.Join(args, ", "))
 			cmd = exec.Command("ssh", args...)
+			isolateWorkerProcess(cmd)
 			cmd.Stdin = bytes.NewReader(payload)
 			stderr, err := cmd.StderrPipe()
 			if err != nil {

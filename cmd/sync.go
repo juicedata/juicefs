@@ -661,6 +661,7 @@ func doSync(c *cli.Context) error {
 	ctx, cancel := context.WithCancel(baseCtx)
 	defer cancel()
 
+	signal.Ignore(syscall.SIGPIPE)
 	sigCh := make(chan os.Signal, 2)
 	signal.Notify(sigCh, syscall.SIGINT, syscall.SIGTERM)
 	done := make(chan struct{})
