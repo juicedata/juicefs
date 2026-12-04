@@ -17,6 +17,8 @@
 package vfs
 
 import (
+	"fmt"
+	"os"
 	"syscall"
 
 	"github.com/juicedata/juicefs/pkg/meta"
@@ -25,6 +27,27 @@ import (
 
 const O_ACCMODE = uint32(fuse.O_ACCMODE)
 const F_UNLCK = 0x01
+
+func currentEUID() uint32 {
+	return 0
+}
+
+func openStateFile(path string, _ uint32) (*os.File, error) {
+	f, err := os.Open(path)
+	if err != nil {
+		return nil, err
+	}
+	fi, err := f.Stat()
+	if err != nil {
+		_ = f.Close()
+		return nil, err
+	}
+	if !fi.Mode().IsRegular() {
+		_ = f.Close()
+		return nil, fmt.Errorf("state file %s is not a regular file", path)
+	}
+	return f, nil
+}
 
 func (v *VFS) ChFlags(ctx Context, ino Ino, flags uint8) (err syscall.Errno) {
 	defer func() {
