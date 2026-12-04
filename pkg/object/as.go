@@ -51,7 +51,7 @@ func ruleOf[T any]() capRule {
 			withPrefix: func(v any, p string) any {
 				return &prefixedUploadPartStream{ups: v.(SupportUploadPartStream), prefix: p}
 			}}
-	case *SupportTier, *Shutdownable:
+	case *SupportTier, *Shutdownable, **withRetry:
 		return capRule{acrossPrefix: true, acrossChunkedEncrypted: true, acrossEncrypted: true}
 	}
 	return capRule{}
