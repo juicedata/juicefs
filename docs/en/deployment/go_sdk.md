@@ -211,9 +211,9 @@ Metrics can also be pushed to a Pushgateway with `Config.PushGateway`.
 
 ## libjfs backend {#libjfs-backend}
 
-With the `libjfs` build tag, the SDK does not compile the code of JuiceFS. Instead, it calls the libjfs shared library through cgo, the same library used by the Python SDK and the Hadoop SDK. The API and its semantics are the same as in the default build. Use it when only the libjfs library is available without the source code, as in the Enterprise Edition.
+With the `libjfs` build tag, the SDK does not compile the JuiceFS source code. Instead, it uses cgo to call the libjfs shared library, which is also used by the Python and Hadoop SDKs. The API and its semantics are the same as in the default build. Use it when only the libjfs library is available without the source code, as in the Enterprise Edition.
 
-The libjfs used must contain the functions exported for the Go SDK, that is, be of the same version as the SDK or later. Build it from the source of the Community Edition:
+The libjfs library must export the functions required by the Go SDK and be built from the same or a later version of the SDK. For the Community Edition, you can build it from source.
 
 ```shell
 # Run from the root of the JuiceFS repository; on macOS, name the output libjfs.dylib
@@ -226,10 +226,10 @@ Pass the directory of the library with `CGO_LDFLAGS` to build the program. The `
 CGO_LDFLAGS="-L/opt/juicefs/lib" go build -tags libjfs ./...
 ```
 
-At run time, the dynamic linker must be able to find the library:
+At runtime, the dynamic linker must be able to find the library:
 
-- Linux: set `LD_LIBRARY_PATH`, or record the path at build time with `CGO_LDFLAGS="-L/opt/juicefs/lib -Wl,-rpath,/opt/juicefs/lib"`.
-- macOS: the system removes the `DYLD_*` environment variables from the `go` command and its child processes, so programs started by `go run` and `go test` cannot find the library. Build the program with `go build` and run it with `DYLD_LIBRARY_PATH=/opt/juicefs/lib`. Alternatively, build libjfs with `-ldflags=-extldflags=-Wl,-install_name,@rpath/libjfs.dylib` and record the path with `-Wl,-rpath` as on Linux; then `go run` and `go test` work as well.
+- Linux: Set `LD_LIBRARY_PATH`, or record the path at build time with `CGO_LDFLAGS="-L/opt/juicefs/lib -Wl,-rpath,/opt/juicefs/lib"`.
+- macOS: The system removes the `DYLD_*` environment variables from the `go` command and its child processes, so programs started by `go run` and `go test` cannot find the library. Build the program with `go build` and run it with `DYLD_LIBRARY_PATH=/opt/juicefs/lib`. Alternatively, build libjfs with `-ldflags=-extldflags=-Wl,-install_name,@rpath/libjfs.dylib` and record the path with `-Wl,-rpath` as on Linux; then `go run` and `go test` work as well.
 
 ## Benchmarks
 
