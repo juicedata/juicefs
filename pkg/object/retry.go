@@ -28,7 +28,6 @@ import (
 	"time"
 
 	"github.com/juicedata/juicefs/pkg/utils"
-	"github.com/prometheus/client_golang/prometheus"
 )
 
 const maxRetries = 3
@@ -36,19 +35,7 @@ const maxRetries = 3
 var (
 	retryMinBackoff = 100 * time.Millisecond
 	retryMaxBackoff = time.Second
-
-	retryCounter = prometheus.NewCounterVec(prometheus.CounterOpts{
-		Name: "object_request_retries",
-		Help: "retried requests to object store",
-	}, []string{"method"})
 )
-
-func InitMetrics(registerer prometheus.Registerer) {
-	if registerer == nil {
-		return
-	}
-	registerer.MustRegister(retryCounter)
-}
 
 type withRetry struct {
 	ObjectStorage
@@ -57,7 +44,7 @@ type withRetry struct {
 // WithRetry returns an object storage that retries requests failed with transient errors.
 // Optional capabilities of o resolved by As (FileSystem, SupportSymlink, ...) are not retried.
 func WithRetry(o ObjectStorage) ObjectStorage {
-	if _, ok := o.(*withRetry); ok {
+	if _, ok := As[*withRetry](o); ok {
 		return o
 	}
 	return &withRetry{o}
@@ -113,7 +100,6 @@ func (r *withRetry) run(ctx context.Context, method, key string, reqID *string, 
 			id = *reqID
 		}
 		logger.Warnf("%s %s (req_id: %q): %s, retry %d/%d after %s", method, key, id, err, i+1, maxRetries, d)
-		retryCounter.WithLabelValues(method).Inc()
 		t := time.NewTimer(d)
 		select {
 		case <-ctx.Done():
