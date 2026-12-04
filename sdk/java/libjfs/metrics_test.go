@@ -18,9 +18,11 @@ package main
 
 import (
 	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -403,7 +405,8 @@ func TestMetricsPusherPerFilesystemLifecycle(t *testing.T) {
 	time.Sleep(120 * time.Millisecond)
 	require.Equal(t, afterFinal, countOf("fast"), "pushing must stop after last sharing handle terminates")
 
-	// Closing with terminate=0 triggers a flush push and keeps the filesystem/pusher reusable.
+	// Closing with terminate=0 triggers a flush push and keeps the filesystem/pusher reusable;
+	// terminating the reopened handle with terminate=1 must close the filesystem and stop pushers.
 	require.Zero(t, jfs_term(0, hSlow, 0))
 	require.Equal(t, 1, countOf("slow"), "terminate=0 must flush once")
 	hSlowReuse := getOrCreate("slow", "u2", "g", "root", "root", slowConf, func() (*fs.FileSystem, []*metricsPusher) {
@@ -411,9 +414,22 @@ func TestMetricsPusherPerFilesystemLifecycle(t *testing.T) {
 		return nil, nil
 	})
 	require.NotZero(t, hSlowReuse)
+	t.Cleanup(func() { jfs_term(0, hSlowReuse, 1) })
+	slowPushers := F(hSlowReuse).pushers
+	require.Len(t, slowPushers, 1)
+
+	require.Zero(t, jfs_term(0, hSlowReuse, 1))
+	require.Equal(t, 2, countOf("slow"), "terminating reopened handle must run final push")
+	require.True(t, slowPushers[0].closing.Load(), "reopened handle's pusher must be closed on terminate=1")
+	select {
+	case <-slowPushers[0].done:
+	default:
+		t.Fatal("reopened handle's pusher goroutine must have exited")
+	}
 	fslock.Lock()
-	delete(handlers, hSlowReuse)
+	_, stillActive := activefs[slowKey]
 	fslock.Unlock()
+	require.False(t, stillActive, "activefs entry must be removed after terminating reopened handle")
 }
 
 func TestMetricsPusherInitFailureDoesNotStart(t *testing.T) {
@@ -445,4 +461,82 @@ func TestMetricsPusherInitFailureDoesNotStart(t *testing.T) {
 
 	time.Sleep(50 * time.Millisecond)
 	require.Zero(t, pushed.Load())
+}
+
+func TestMetricsPusherGraphiteStalledWriteClose(t *testing.T) {
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+	defer ln.Close()
+
+	accepted := make(chan struct{}, 8)
+	var mu sync.Mutex
+	var conns []net.Conn
+	t.Cleanup(func() {
+		mu.Lock()
+		for _, c := range conns {
+			_ = c.Close()
+		}
+		mu.Unlock()
+	})
+	go func() {
+		for {
+			c, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			if tc, ok := c.(*net.TCPConn); ok {
+				_ = tc.SetReadBuffer(4096)
+			}
+			mu.Lock()
+			conns = append(conns, c)
+			mu.Unlock()
+			select {
+			case accepted <- struct{}{}:
+			default:
+			}
+		}
+	}()
+
+	// Register enough metric payload (~4 MiB) to fill TCP send/receive buffers on a non-reading peer.
+	reg := prometheus.NewRegistry()
+	gv := prometheus.NewGaugeVec(prometheus.GaugeOpts{Name: "juicefs_stalled_write_test"}, []string{"k", "pad"})
+	reg.MustRegister(gv)
+	pad := strings.Repeat("x", 2048)
+	for i := 0; i < 2000; i++ {
+		gv.WithLabelValues(strconv.Itoa(i), pad).Set(float64(i))
+	}
+
+	bridge, err := NewBridge(&Config{
+		URL:           ln.Addr().String(),
+		Gatherer:      reg,
+		UseTags:       true,
+		Timeout:       50 * time.Millisecond,
+		ErrorHandling: ContinueOnError,
+	})
+	require.NoError(t, err)
+
+	err = bridge.Push()
+	var netErr net.Error
+	require.ErrorAs(t, err, &netErr)
+	require.True(t, netErr.Timeout(), "expected write timeout error, got: %v", err)
+	<-accepted
+
+	p := newMetricsPusher("Graphite", 10*time.Millisecond, bridge.Push)
+	p.start()
+	select {
+	case <-accepted:
+	case <-time.After(time.Second):
+		t.Fatal("timed out waiting for periodic Graphite push to connect")
+	}
+
+	closeDone := make(chan struct{})
+	go func() {
+		defer close(closeDone)
+		p.close()
+	}()
+	select {
+	case <-closeDone:
+	case <-time.After(time.Second):
+		t.Fatal("metricsPusher.close blocked on stalled Graphite write")
+	}
 }
