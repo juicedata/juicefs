@@ -103,12 +103,10 @@ func (l *localLimit) Wait(ctx context.Context, count int64) error {
 		return err
 	}
 	if d := l.Take(count); d > 0 {
-		timer := time.NewTimer(d)
 		select {
 		case <-ctx.Done():
-			timer.Stop()
 			return ctx.Err()
-		case <-timer.C:
+		case <-time.After(d):
 		}
 	}
 	return nil
@@ -428,12 +426,10 @@ func listAll(ctx context.Context, store object.ObjectStorage, prefix, start, end
 			for err != nil && count < 3 && ctx.Err() == nil {
 				logger.Warnf("Fail to list: %s, retry again", err.Error())
 				// slow down
-				timer := time.NewTimer(time.Millisecond * 100)
 				select {
 				case <-ctx.Done():
-					timer.Stop()
 					break END
-				case <-timer.C:
+				case <-time.After(time.Millisecond * 100):
 				}
 
 				objs, hasMore, nextToken2, err = store.List(ctx, prefix, marker, nextToken, "", maxResults, followLink)
@@ -502,12 +498,10 @@ func try(ctx context.Context, n int, f func() error) (err error) {
 		}
 		logger.Debugf("Try %d failed: %s", i+1, err)
 		if d := time.Second * time.Duration(i*i); d > 0 {
-			timer := time.NewTimer(d)
 			select {
 			case <-ctx.Done():
-				timer.Stop()
 				return ctx.Err()
-			case <-timer.C:
+			case <-time.After(d):
 			}
 		}
 	}

@@ -658,12 +658,10 @@ func fetchJobs(ctx context.Context, tasks chan<- object.Object, config *Config, 
 				return
 			}
 			logger.Errorf("fetch jobs: %s", err)
-			timer := time.NewTimer(time.Second)
 			select {
 			case <-ctx.Done():
-				timer.Stop()
 				return
-			case <-timer.C:
+			case <-time.After(time.Second):
 			}
 			continue
 		}
@@ -671,12 +669,10 @@ func fetchJobs(ctx context.Context, tasks chan<- object.Object, config *Config, 
 		jobs, err = unmarshalObjects(ans)
 		if err != nil {
 			logger.Errorf("Unmarshal %s: %s", string(ans), err)
-			timer := time.NewTimer(time.Second)
 			select {
 			case <-ctx.Done():
-				timer.Stop()
 				return
-			case <-timer.C:
+			case <-time.After(time.Second):
 			}
 			continue
 		}
