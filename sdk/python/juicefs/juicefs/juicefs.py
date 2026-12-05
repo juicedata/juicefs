@@ -549,6 +549,7 @@ class _File(object):
         self._check_closed()
         if self.flag & MODE_READ == 0:
             raise io.UnsupportedOperation('not readable')
+        size = -1 if size is None else operator.index(size)
         # read directly
         rs = []
         got = 0

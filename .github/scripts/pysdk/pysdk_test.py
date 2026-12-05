@@ -62,6 +62,24 @@ class FileTests(unittest.TestCase):
 
 
 class ReadAllTests(FileTests):
+    def test_read_size(self):
+        class Size:
+            def __index__(self):
+                return 2
+
+        self.create_file(TESTFILE, b'spam')
+        for buffering in (0, -1):
+            for size, expected in ((None, b'spam'), (Size(), b'sp'), (-1.0, TypeError)):
+                with self.subTest(buffering=buffering, size=size):
+                    with self.v.open(TESTFILE, 'rb', buffering) as stream:
+                        if expected is TypeError:
+                            with self.assertRaises(TypeError):
+                                stream.read(size)
+                            self.assertEqual(stream.tell(), 0)
+                        else:
+                            self.assertEqual(stream.read(size), expected)
+                            self.assertEqual(stream.tell(), len(expected))
+
     def test_small_json_readall_temporary_memory(self):
         content = {'name': '小文件', 'text': 'abcdef' * 700}
         with self.v.open(TESTFILE, 'w', encoding='utf-8') as stream:
