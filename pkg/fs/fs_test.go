@@ -312,6 +312,41 @@ func TestFileSystem(t *testing.T) {
 	}
 }
 
+type readdirTestMeta struct{ meta.Meta }
+
+func (readdirTestMeta) Readdir(_ meta.Context, _ Ino, _ uint8, entries *[]*meta.Entry) syscall.Errno {
+	*entries = []*meta.Entry{
+		{Name: []byte("."), Attr: &Attr{Typ: meta.TypeDirectory}},
+		{Name: []byte(".."), Attr: &Attr{Typ: meta.TypeDirectory}},
+		{Name: []byte("b"), Attr: &Attr{Typ: meta.TypeFile}},
+		{Name: []byte("a"), Attr: &Attr{Typ: meta.TypeFile}},
+	}
+	return 0
+}
+
+func TestReaddirSortDir(t *testing.T) {
+	fs := createTestFS(t)
+	fs.conf.Meta.SortDir = true
+	fs.m = readdirTestMeta{fs.m}
+	ctx := meta.Background()
+	d, err := fs.Open(ctx, "/", 0)
+	if err != 0 {
+		t.Fatal(err)
+	}
+	defer d.Close(ctx)
+
+	entries, err := d.Readdir(ctx, 0)
+	if err != 0 {
+		t.Fatal(err)
+	}
+	if len(entries) != 2 {
+		t.Fatalf("Readdir returned %d entries, want 2", len(entries))
+	}
+	if first, second := entries[0].Name(), entries[1].Name(); first != "a" || second != "b" {
+		t.Fatalf("Readdir returned [%q %q], want [a b]", first, second)
+	}
+}
+
 func TestCopyFileRangeFlushesBufferedWrites(t *testing.T) {
 	fs := createTestFS(t)
 	ctx := meta.NewContext(1, 1, []uint32{2})
