@@ -1262,3 +1262,39 @@ func TestCloseStopsGoroutines(t *testing.T) {
 	}
 	_ = jfs.Close() // closing twice should be safe
 }
+
+func TestDeleteFileTrailingSlash(t *testing.T) {
+	fs := createTestFS(t)
+	fs.rotateAccessLog = 1 << 30 // avoid rotating access log during TempDir cleanup
+	ctx := meta.NewContext(1, 0, []uint32{0})
+	if err := fs.Mkdir(ctx, "/dir", 0755, 0); err != 0 {
+		t.Fatal(err)
+	}
+	f, err := fs.Create(ctx, "/foo", 0644, 0)
+	if err != 0 {
+		t.Fatal(err)
+	}
+	_ = f.Close(ctx)
+
+	// a trailing slash names a directory: like unlink(2) and Delete0,
+	// nothing is removed
+	for _, c := range []struct {
+		path string
+		want syscall.Errno
+	}{{"/foo/", syscall.ENOTDIR}, {"/dir/", syscall.EISDIR}, {"/missing/", syscall.ENOENT}} {
+		if err := fs.Delete0(ctx, c.path, true); err != c.want {
+			t.Fatalf("Delete0 %s: %s, want %s", c.path, err, c.want)
+		}
+		if _, _, err := fs.DeleteFile(ctx, c.path); err != c.want {
+			t.Fatalf("DeleteFile %s: %s, want %s", c.path, err, c.want)
+		}
+	}
+	for _, p := range []string{"/foo", "/dir"} {
+		if _, err := fs.Stat(ctx, p); err != 0 {
+			t.Fatalf("%s was removed: %s", p, err)
+		}
+	}
+	if _, attr, err := fs.DeleteFile(ctx, "/foo"); err != 0 || attr.Typ != meta.TypeFile {
+		t.Fatalf("DeleteFile /foo: %s, type %d", err, attr.Typ)
+	}
+}

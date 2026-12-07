@@ -87,6 +87,8 @@ type juice struct {
 	logBuffer chan string
 
 	attrCacheTimeout time.Duration
+
+	tunnel nameTunnel // see creation time support below
 }
 
 // Init is called when the file system is created.
@@ -94,6 +96,7 @@ func (j *juice) Init() {
 	j.handlers = make(map[uint64]handleInfo)
 	j.badfd = make(map[uint64]uint64)
 	j.inoHandleMap = make(map[meta.Ino][]uint64)
+	j.tunnel.caseSensitive = j.conf != nil && j.conf.Meta != nil && !j.conf.Meta.CaseInsensi
 }
 
 func (j *juice) newContext() vfs.LogContext {
@@ -210,10 +213,11 @@ func (j *juice) Mknod(p string, mode uint32, dev uint64) (e int) {
 		e = errorconv(err)
 		return
 	}
-	_, errno := j.vfs.Mknod(ctx, parent.Inode(), path.Base(p), uint16(mode), 0, uint32(dev))
+	entry, errno := j.vfs.Mknod(ctx, parent.Inode(), path.Base(p), uint16(mode), 0, uint32(dev))
 	e = errorconv(errno)
 	if e == 0 {
 		j.fs.InvalidateEntry(parent.Inode(), path.Base(p))
+		j.restoreIno(ctx, parent.Inode(), path.Base(p), entry.Inode)
 	}
 	return
 }
@@ -235,7 +239,12 @@ func (j *juice) Mkdir(path string, mode uint32) (e int) {
 func (j *juice) Unlink(path string) (e int) {
 	ctx := j.newContext()
 	defer func() { j.log(ctx, "Unlink (%s): %d", path, e) }()
-	e = errorconv(j.fs.Delete(ctx, path))
+	parent, attr, err := j.fs.DeleteFile(ctx, path)
+	e = errorconv(err)
+	if e == 0 && attr.Typ != 0 && attr.Typ != meta.TypeDirectory {
+		// the entry actually removed, which may differ from a cached lookup
+		j.tunnel.put(parent, baseName(path), attr.Atime, int64(attr.Atimensec))
+	}
 	return
 }
 
@@ -283,7 +292,27 @@ func (j *juice) Readlink(path string) (e int, target string) {
 func (j *juice) Rename(oldpath string, newpath string) (e int) {
 	ctx := j.newContext()
 	defer func() { j.log(ctx, "Rename (%s, %s): %d", oldpath, newpath, e) }()
-	e = errorconv(j.fs.Rename(ctx, oldpath, newpath, 0))
+	var info fs.RenameInfo // what the metadata engine actually did
+	e = errorconv(j.fs.Rename2(ctx, oldpath, newpath, 0, &info))
+	if e != 0 || info.Inode == 0 || info.ReplacedInode == info.Inode || info.Attr.Typ == meta.TypeDirectory {
+		// nothing moved, two links of the same file (a no-op), or a directory:
+		// directories do not take part in tunneling, like NTFS
+		return
+	}
+	oldName, newName := baseName(oldpath), baseName(newpath)
+	if j.tunnel.key(info.SrcParent, oldName) == j.tunnel.key(info.DstParent, newName) {
+		return // only the case changed
+	}
+	j.tunnel.put(info.SrcParent, oldName, info.Attr.Atime, int64(info.Attr.Atimensec))
+	if info.ReplacedInode != 0 && info.Replaced.Typ != 0 && info.Replaced.Typ != meta.TypeDirectory {
+		// replaced an existing file: keep its creation time
+		j.tunnel.take(info.DstParent, newName)
+		if e2 := j.setCrtimeIno(ctx, info.Inode, info.Replaced.Atime, int64(info.Replaced.Atimensec)); e2 != 0 {
+			logger.Debugf("keep creation time of %s: %d", newpath, e2)
+		}
+	} else {
+		j.restoreIno(ctx, info.DstParent, newName, info.Inode)
+	}
 	return
 }
 
@@ -320,7 +349,8 @@ func (j *juice) Chown(path string, uid uint32, gid uint32) (e int) {
 	return
 }
 
-// Utimens changes the access and modification times of a file.
+// Utimens changes the modification time of a file; the access time is kept
+// because it stores the creation time on Windows.
 func (j *juice) Utimens(path string, tmsp []fuse.Timespec) (e int) {
 	ctx := j.newContext()
 	defer func() { j.log(ctx, "Utimens (%s, %v): %d", path, tmsp, e) }()
@@ -328,7 +358,13 @@ func (j *juice) Utimens(path string, tmsp []fuse.Timespec) (e int) {
 	if err != 0 {
 		e = errorconv(err)
 	} else {
-		e = errorconv(f.Utime2(ctx, tmsp[0].Sec, tmsp[0].Nsec, tmsp[1].Sec, tmsp[1].Nsec))
+		// commit data still buffered for this file first, otherwise committing it
+		// later would reset mtime to now (CopyFile sets LastWriteTime before close)
+		e = errorconv(j.vfs.FlushInode(ctx, f.Inode()))
+		if e == 0 {
+			// atime holds the Windows creation time (see creation time support below), only mtime is changed here
+			e = errorconv(f.Utime2(ctx, -1, -1, tmsp[1].Sec, tmsp[1].Nsec))
+		}
 		if e == 0 {
 			j.invalidateAttrCache(f.Inode())
 		}
@@ -361,6 +397,7 @@ func (j *juice) Create(p string, flags int, mode uint32) (e int, fh uint64) {
 	e = errorconv(errno)
 	if e == 0 {
 		j.fs.InvalidateEntry(parent.Inode(), path.Base(p))
+		j.restoreIno(ctx, parent.Inode(), path.Base(p), entry.Inode)
 	}
 	return
 }
@@ -446,8 +483,9 @@ func (j *juice) attrToStat(inode Ino, attr *meta.Attr, stat *fuse.Stat_t) {
 
 	stat.Birthtim.Sec = attr.Atime
 	stat.Birthtim.Nsec = int64(attr.Atimensec)
-	stat.Atim.Sec = attr.Atime
-	stat.Atim.Nsec = int64(attr.Atimensec)
+	// atime stores the creation time, report LastAccessTime as the modification time
+	stat.Atim.Sec = attr.Mtime
+	stat.Atim.Nsec = int64(attr.Mtimensec)
 	stat.Mtim.Sec = attr.Mtime
 	stat.Mtim.Nsec = int64(attr.Mtimensec)
 	stat.Ctim.Sec = attr.Ctime
@@ -559,6 +597,28 @@ func (j *juice) invalidateAttrCache(ino meta.Ino) {
 	}
 }
 
+// touchCachedMtime makes the attributes cached for the handles of ino show the
+// mtime of a write that just happened: the data may be committed in the
+// background before the cache expires, and WinFsp uses the cached mtime when an
+// application sets only LastAccessTime.
+func (j *juice) touchCachedMtime(ino Ino) {
+	if j.attrCacheTimeout == 0 {
+		return
+	}
+	now := time.Now()
+	j.fs.InvalidateAttr(ino)
+	j.Lock()
+	defer j.Unlock()
+	for _, fh := range j.inoHandleMap[ino] {
+		if cache, ok := j.handlers[fh]; ok && cache.cacheAttr != nil {
+			a := *cache.cacheAttr
+			a.Mtime, a.Mtimensec = now.Unix(), uint32(now.Nanosecond())
+			cache.cacheAttr = &a
+			j.handlers[fh] = cache
+		}
+	}
+}
+
 func (j *juice) getAttrFromCache(fh uint64) (entry *meta.Entry) {
 	if j.attrCacheTimeout == 0 || fh == invalidFileHandle {
 		return nil
@@ -567,9 +627,10 @@ func (j *juice) getAttrFromCache(fh uint64) (entry *meta.Entry) {
 	defer j.RUnlock()
 	if cache, ok := j.handlers[fh]; ok && cache.cacheAttr != nil {
 		if time.Now().Before(cache.attrExpiredAt) {
+			attr := *cache.cacheAttr // callers modify it (UpdateLength, UpdateBufferedMtime)
 			entry = &meta.Entry{
 				Inode: cache.ino,
-				Attr:  cache.cacheAttr,
+				Attr:  &attr,
 			}
 			return entry
 		}
@@ -586,7 +647,8 @@ func (j *juice) setAttrCache(fh uint64, attr *meta.Attr) {
 	defer j.Unlock()
 
 	if cache, ok := j.handlers[fh]; ok {
-		cache.cacheAttr = attr
+		a := *attr // the caller keeps modifying attr
+		cache.cacheAttr = &a
 		cache.attrExpiredAt = time.Now().Add(j.attrCacheTimeout)
 		j.handlers[fh] = cache
 	}
@@ -634,6 +696,7 @@ func (j *juice) Getattr(p string, stat *fuse.Stat_t, fh uint64) (e int) {
 		entry := fi.Attr()
 		if entry != nil {
 			j.vfs.UpdateLength(ino, entry)
+			j.vfs.UpdateBufferedMtime(ino, entry)
 			j.attrToStat(ino, entry, stat)
 			return
 		}
@@ -645,6 +708,7 @@ func (j *juice) Getattr(p string, stat *fuse.Stat_t, fh uint64) (e int) {
 		return
 	}
 	j.vfs.UpdateLength(entry.Inode, entry.Attr)
+	j.vfs.UpdateBufferedMtime(entry.Inode, entry.Attr)
 	j.attrToStat(entry.Inode, entry.Attr, stat)
 	return
 }
@@ -704,6 +768,7 @@ func (j *juice) Write(path string, buff []byte, off int64, fh uint64) (e int) {
 		e = errorconv(errno)
 	} else {
 		e = len(buff)
+		j.touchCachedMtime(ino)
 	}
 
 	return
@@ -848,6 +913,7 @@ func (j *juice) Readdir(path string,
 					}
 				}
 				j.vfs.UpdateLength(e.Inode, e.Attr)
+				j.vfs.UpdateBufferedMtime(e.Inode, e.Attr)
 				j.attrToStat(e.Inode, e.Attr, &st)
 				ok = fill(name, &st, 0)
 			} else {
@@ -1483,4 +1549,132 @@ func RunAsSystemService(name string, mountpoint string, logPath string, defaultC
 	logger.Info("Juicefs mount process started successfully.")
 
 	return nil
+}
+
+// Windows creation time (birth time) support.
+//
+// JuiceFS metadata has no birth-time field. The Windows mount already reports
+// attr.Atime as the file's CreationTime, so the code below makes atime behave like
+// a creation time on Windows:
+//
+//   - Utimens never changes atime (Windows SetBasicInfo would otherwise copy
+//     the source file's LastAccessTime into it on every copy/overwrite).
+//   - Setcrtime (SetFileTime / SetBasicInfo CreationTime) writes atime.
+//   - NTFS-style name tunneling: when a name is deleted or renamed away and
+//     the same name is created again within tunnelTTL (the "write temp file,
+//     delete/rename original, rename temp to original" save pattern used by
+//     Office, MATLAB, editors...), the new file inherits the old creation time.
+//
+// This relies on atime not being updated by reads, i.e. every client of the
+// volume must use --atime-mode=noatime (the default).
+
+// Same default as NTFS (MaximumTunnelEntryAgeInSeconds = 15).
+const tunnelTTL = 15 * time.Second
+const tunnelMaxEntries = 4096
+
+type tunnelEntry struct {
+	sec, nsec int64
+	expire    time.Time
+}
+
+type nameTunnel struct {
+	sync.Mutex
+	entries       map[string]tunnelEntry
+	caseSensitive bool // mounted with --case-sensitive
+}
+
+// key identifies a name in its parent directory, by the parent inode as
+// resolved by this mount (the mount root is 1, also with --subdir): like NTFS
+// the entry follows the directory when it is renamed, and a new directory
+// never matches it.
+func (t *nameTunnel) key(parent Ino, name string) string {
+	if !t.caseSensitive {
+		name = strings.ToLower(name)
+	}
+	return strconv.FormatUint(uint64(parent), 10) + "/" + name
+}
+
+func (t *nameTunnel) put(parent Ino, name string, sec, nsec int64) {
+	now := time.Now()
+	t.Lock()
+	defer t.Unlock()
+	if t.entries == nil {
+		t.entries = make(map[string]tunnelEntry)
+	}
+	if len(t.entries) >= tunnelMaxEntries {
+		for k, v := range t.entries {
+			if now.After(v.expire) {
+				delete(t.entries, k)
+			}
+		}
+		if len(t.entries) >= tunnelMaxEntries {
+			// still full: forget the oldest name, like NTFS does
+			var oldest string
+			for k, v := range t.entries {
+				if oldest == "" || v.expire.Before(t.entries[oldest].expire) {
+					oldest = k
+				}
+			}
+			delete(t.entries, oldest)
+		}
+	}
+	t.entries[t.key(parent, name)] = tunnelEntry{sec, nsec, now.Add(tunnelTTL)}
+}
+
+// take returns and removes a live entry for name in parent.
+func (t *nameTunnel) take(parent Ino, name string) (sec, nsec int64, ok bool) {
+	t.Lock()
+	defer t.Unlock()
+	k := t.key(parent, name)
+	e, found := t.entries[k]
+	if !found {
+		return
+	}
+	delete(t.entries, k)
+	if time.Now().After(e.expire) {
+		return
+	}
+	return e.sec, e.nsec, true
+}
+
+func baseName(p string) string { return path.Base(p) }
+
+// setCrtime stores the creation time of p into atime, leaving mtime untouched.
+// A symlink is not followed: the time is set on the link itself.
+func (j *juice) setCrtime(ctx vfs.LogContext, p string, sec, nsec int64) (e int) {
+	fi, err := j.fs.Lstat(ctx, p)
+	if err != 0 {
+		return errorconv(err)
+	}
+	return j.setCrtimeIno(ctx, fi.Inode(), sec, nsec)
+}
+
+// setCrtimeIno stores the creation time of inode into atime.
+func (j *juice) setCrtimeIno(ctx vfs.LogContext, ino Ino, sec, nsec int64) (e int) {
+	if nsec < 0 { // times before 1970 come with a negative nanosecond part
+		sec, nsec = sec-1, nsec+1e9
+	}
+	attr := meta.Attr{Atime: sec, Atimensec: uint32(nsec)}
+	if e = errorconv(j.vfs.Meta.SetAttr(ctx, ino, meta.SetAttrAtime, 0, &attr)); e == 0 {
+		j.fs.InvalidateAttr(ino)
+		j.invalidateAttrCache(ino)
+	}
+	return
+}
+
+// restoreIno applies a tunneled creation time to the new file ino named name in parent.
+func (j *juice) restoreIno(ctx vfs.LogContext, parent Ino, name string, ino Ino) {
+	if sec, nsec, ok := j.tunnel.take(parent, name); ok {
+		if e := j.setCrtimeIno(ctx, ino, sec, nsec); e != 0 {
+			logger.Debugf("restore creation time of %s: %d", name, e)
+		}
+	}
+}
+
+// Setcrtime changes the file creation (birth) time.
+func (j *juice) Setcrtime(p string, tmsp fuse.Timespec) (e int) {
+	ctx := j.newContext()
+	defer func() { j.log(ctx, "Setcrtime (%s, %v): %d", p, tmsp, e) }()
+	e = j.setCrtime(ctx, p, tmsp.Sec, tmsp.Nsec)
+	return
 }
