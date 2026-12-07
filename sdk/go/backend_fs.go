@@ -460,7 +460,7 @@ func (c *Config) chunkConfig(format *meta.Format) *chunk.Config {
 		BlockSize:         format.BlockSize * 1024,
 		Compress:          format.Compression,
 		CacheDir:          c.CacheDir,
-		CacheMode:         0644,
+		CacheMode:         c.CacheMode,
 		CacheSize:         c.CacheSize,
 		FreeSpace:         float32(c.FreeSpaceRatio),
 		AutoCreate:        true,

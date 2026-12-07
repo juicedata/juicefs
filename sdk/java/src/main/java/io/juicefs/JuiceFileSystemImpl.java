@@ -469,6 +469,7 @@ public class JuiceFileSystemImpl extends FileSystem {
     obj.put("noSession", Boolean.valueOf(getConf(conf, "no-session", "false")));
     obj.put("noBGJob", Boolean.valueOf(getConf(conf, "no-bgjob", "false")));
     obj.put("cacheDir", getConf(conf, "cache-dir", "memory"));
+    obj.put("cacheMode", getConf(conf, "cache-mode", "0600"));
     obj.put("cacheSize", getConf(conf, "cache-size", "100"));
     obj.put("cacheItems", Integer.valueOf(getConf(conf, "cache-items", "0")));
     obj.put("openCache", getConf(conf, "open-cache", "0.0"));

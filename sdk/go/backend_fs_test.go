@@ -169,11 +169,15 @@ func TestConfigConversion(t *testing.T) {
 	if cc.BlockSize != 4<<20 || cc.Compress != "lz4" || !cc.HashPrefix {
 		t.Fatalf("chunk config from format: %+v", cc)
 	}
-	if cc.CacheDir != "memory" || cc.CacheMode != 0644 || cc.CacheSize != 100<<20 ||
+	if cc.CacheDir != "memory" || cc.CacheMode != 0600 || cc.CacheSize != 100<<20 ||
 		cc.FreeSpace != float32(0.1) || !cc.AutoCreate || cc.CacheFullBlock ||
 		cc.CacheChecksum != "extend" || cc.CacheEviction != "2-random" ||
 		cc.CacheScanInterval != time.Hour || cc.CacheExpire != 0 || !cc.OSCache {
 		t.Fatalf("chunk cache config: %+v", cc)
+	}
+	conf.CacheMode = 0640
+	if got := conf.chunkConfig(format).CacheMode; got != 0640 {
+		t.Fatalf("custom CacheMode: got %o, want 0640", got)
 	}
 	if cc.MaxUpload != 20 || cc.MaxDownload != 200 || cc.MaxRetries != 10 ||
 		cc.Prefetch != 1 || cc.Writeback || cc.GetTimeout != 5*time.Second ||
@@ -291,5 +295,72 @@ func TestToVolumeSetting(t *testing.T) {
 	want.EncryptAlgo = "aes256gcm-rsa"
 	if got := toVolumeSetting(f); got != want {
 		t.Fatalf("encrypted: got %+v, want %+v", got, want)
+	}
+}
+
+func TestDiskCacheMode(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		mode     fs.FileMode
+		wantDir  fs.FileMode
+		wantFile fs.FileMode
+	}{
+		{"default", 0, 0700, 0600},
+		{"group", 0640, 0770, 0640},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			metaURL := newTestVolume(t)
+			cacheRoot := t.TempDir()
+			conf := testConfig()
+			conf.CacheDir = cacheRoot
+			if tc.mode != 0 {
+				conf.CacheMode = tc.mode
+			}
+			c, err := New("test", metaURL, conf)
+			if err != nil {
+				t.Fatalf("New: %s", err)
+			}
+			defer func() { _ = c.Close() }()
+
+			if err := c.WriteFile("data", []byte("hello disk cache"), 0600); err != nil {
+				t.Fatalf("WriteFile: %s", err)
+			}
+			if _, err := c.ReadFile("data"); err != nil {
+				t.Fatalf("ReadFile: %s", err)
+			}
+
+			var cachedFile string
+			deadline := time.Now().Add(5 * time.Second)
+			for cachedFile == "" && time.Now().Before(deadline) {
+				_ = filepath.WalkDir(cacheRoot, func(p string, d fs.DirEntry, err error) error {
+					if err == nil && !d.IsDir() && strings.Contains(p, filepath.Join("raw", "chunks")) && !strings.HasSuffix(p, ".tmp") {
+						cachedFile = p
+					}
+					return nil
+				})
+				if cachedFile == "" {
+					time.Sleep(10 * time.Millisecond)
+				}
+			}
+			if cachedFile == "" {
+				t.Fatal("cached block file not found")
+			}
+
+			st, err := os.Stat(cachedFile)
+			if err != nil {
+				t.Fatalf("stat cached file: %s", err)
+			}
+			wantFile := tc.wantFile &^ fs.FileMode(c.umask)
+			if got := st.Mode().Perm(); got != wantFile {
+				t.Errorf("cached file mode = %04o, want %04o", got, wantFile)
+			}
+			dirSt, err := os.Stat(filepath.Dir(cachedFile))
+			if err != nil {
+				t.Fatalf("stat cache dir: %s", err)
+			}
+			if got := dirSt.Mode().Perm(); got != tc.wantDir {
+				t.Errorf("cache dir mode = %04o, want %04o", got, tc.wantDir)
+			}
+		})
 	}
 }
