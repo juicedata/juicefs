@@ -82,7 +82,7 @@ Let's assume there is a pre-created file system named `myfs` with metadata engin
 
 ### Using the Client
 
-The `Client` class implementation is similar to Python's io module. `read(None)` reads to EOF; read sizes also accept objects implementing `__index__`.
+The `Client` class follows an implementation pattern similar to Python's io module. `read(None)` reads to EOF; read sizes also accept objects implementing `__index__`.
 
 You can instantiate a JuiceFS client with the following code, where the `name` parameter is the file system name and the `meta` parameter is the URL of the metadata engine. The `name` parameter must exist but can be an empty string or `None`.
 
