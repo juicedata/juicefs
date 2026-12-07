@@ -259,6 +259,30 @@ func (n *jfsObjects) path(p ...string) string {
 	return sep + minio.PathJoin(p...)
 }
 
+func (n *jfsObjects) isReservedObject(bucket, object string) bool {
+	if n.gConf.MultiBucket || bucket != n.gConf.Bucket {
+		return false
+	}
+	clean := path.Clean(sep + object)
+	for _, reserved := range []string{metaBucket, minio.MinioMetaBucket} {
+		prefix := sep + reserved
+		if clean == prefix || strings.HasPrefix(clean, prefix+sep) {
+			return true
+		}
+	}
+	return false
+}
+
+func (n *jfsObjects) checkObject(ctx context.Context, bucket, object string) error {
+	if err := n.checkBucket(ctx, bucket); err != nil {
+		return err
+	}
+	if n.isReservedObject(bucket, object) {
+		return minio.PrefixAccessDenied{Bucket: bucket, Object: object}
+	}
+	return nil
+}
+
 func (n *jfsObjects) tpath(p ...string) string {
 	return sep + metaBucket + n.path(p...)
 }
@@ -415,6 +439,9 @@ func (n *jfsObjects) isLeaf(bucket, leafPath string) bool {
 
 func (n *jfsObjects) listDirFactory() minio.ListDirFunc {
 	return func(bucket, prefixDir, prefixEntry string) (emptyDir bool, entries []*minio.Entry, delayIsLeaf bool) {
+		if n.isReservedObject(bucket, prefixDir) {
+			return true, nil, false
+		}
 		f, eno := n.fs.Open(mctx, n.path(bucket, prefixDir), 0)
 		if eno != 0 {
 			return fs.IsNotExist(eno), nil, false
@@ -579,7 +606,7 @@ func (n *jfsObjects) setFileAtime(p string, atime int64) {
 }
 
 func (n *jfsObjects) DeleteObject(ctx context.Context, bucket, object string, options minio.ObjectOptions) (info minio.ObjectInfo, err error) {
-	if err = n.checkBucket(ctx, bucket); err != nil {
+	if err = n.checkObject(ctx, bucket, object); err != nil {
 		return
 	}
 	err = n.delObj(bucket, object)
@@ -669,6 +696,10 @@ func (n *jfsObjects) DeleteObjects(ctx context.Context, bucket string, objects [
 	}
 	delMap := make(map[string][]int)
 	for idx, o := range objects {
+		if n.isReservedObject(bucket, o.ObjectName) {
+			errs[idx] = minio.PrefixAccessDenied{Bucket: bucket, Object: o.ObjectName}
+			continue
+		}
 		if strings.HasSuffix(o.ObjectName, sep) {
 			continue
 		}
@@ -705,7 +736,7 @@ func (n *jfsObjects) DeleteObjects(ctx context.Context, bucket string, objects [
 	_ = g.Wait()
 	// A directory emptied by the file batch needs no marker update.
 	for idx, o := range objects {
-		if strings.HasSuffix(o.ObjectName, sep) {
+		if errs[idx] == nil && strings.HasSuffix(o.ObjectName, sep) {
 			errs[idx] = jfsToObjectErr(ctx, n.delObj(bucket, o.ObjectName), bucket, o.ObjectName)
 		}
 	}
@@ -745,10 +776,10 @@ func (n *jfsObjects) CopyObject(ctx context.Context, srcBucket, srcObject, dstBu
 	unlock := n.writeLocks.lock(dstBucket, dstObject)
 	defer unlock()
 
-	if err = n.checkBucket(ctx, srcBucket); err != nil {
+	if err = n.checkObject(ctx, srcBucket, srcObject); err != nil {
 		return
 	}
-	if err = n.checkBucket(ctx, dstBucket); err != nil {
+	if err = n.checkObject(ctx, dstBucket, dstObject); err != nil {
 		return
 	}
 	dst := n.path(dstBucket, dstObject)
@@ -857,7 +888,7 @@ var buffPool = sync.Pool{
 }
 
 func (n *jfsObjects) GetObjectInfo(ctx context.Context, bucket, object string, opts minio.ObjectOptions) (objInfo minio.ObjectInfo, err error) {
-	if err = n.checkBucket(ctx, bucket); err != nil {
+	if err = n.checkObject(ctx, bucket, object); err != nil {
 		return
 	}
 	fi, eno := n.fs.Stat(mctx, n.path(bucket, object))
@@ -1047,7 +1078,7 @@ func (n *jfsObjects) PutObject(ctx context.Context, bucket string, object string
 	unlock := n.writeLocks.lock(bucket, object)
 	defer unlock()
 
-	if err = n.checkBucket(ctx, bucket); err != nil {
+	if err = n.checkObject(ctx, bucket, object); err != nil {
 		return
 	}
 	var tagStr string
@@ -1114,7 +1145,7 @@ func (n *jfsObjects) PutObject(ctx context.Context, bucket string, object string
 }
 
 func (n *jfsObjects) NewMultipartUpload(ctx context.Context, bucket string, object string, opts minio.ObjectOptions) (uploadID string, err error) {
-	if err = n.checkBucket(ctx, bucket); err != nil {
+	if err = n.checkObject(ctx, bucket, object); err != nil {
 		return
 	}
 	uploadID = minio.MustGetUUID()
@@ -1256,7 +1287,7 @@ func (n *jfsObjects) ListMultipartUploads(ctx context.Context, bucket string, pr
 				continue
 			}
 			object := string(object_)
-			if !strings.HasPrefix(object, prefix) {
+			if n.isReservedObject(bucket, object) || !strings.HasPrefix(object, prefix) {
 				continue
 			}
 			if keyMarker != "" && (object < keyMarker || (object == keyMarker && (uploadIDMarker == "" || uploadID <= uploadIDMarker))) {
@@ -1336,7 +1367,7 @@ func (n *jfsObjects) checkUploadIDExists(ctx context.Context, bucket, object, up
 	if id, parseErr := uuid.Parse(uploadID); parseErr != nil || id.String() != uploadID {
 		return minio.InvalidUploadID{Bucket: bucket, Object: object, UploadID: uploadID}
 	}
-	if err = n.checkBucket(ctx, bucket); err != nil {
+	if err = n.checkObject(ctx, bucket, object); err != nil {
 		return
 	}
 	_, eno := n.fs.Stat(mctx, n.upath(bucket, uploadID))
@@ -1394,7 +1425,7 @@ func (n *jfsObjects) ListObjectParts(ctx context.Context, bucket, object, upload
 
 func (n *jfsObjects) CopyObjectPart(ctx context.Context, srcBucket, srcObject, dstBucket, dstObject, uploadID string, partID int,
 	startOffset int64, length int64, srcInfo minio.ObjectInfo, srcOpts, dstOpts minio.ObjectOptions) (result minio.PartInfo, err error) {
-	if err = n.isValidBucketName(srcBucket); err != nil {
+	if err = n.checkObject(ctx, srcBucket, srcObject); err != nil {
 		return
 	}
 	if err = n.checkUploadIDExists(ctx, dstBucket, dstObject, uploadID); err != nil {
@@ -1928,6 +1959,9 @@ func (n *jfsObjects) PutObjectTags(ctx context.Context, bucket, object string, t
 	if !n.gConf.ObjTag {
 		return minio.ObjectInfo{}, minio.NotImplemented{}
 	}
+	if err := n.checkObject(ctx, bucket, object); err != nil {
+		return minio.ObjectInfo{}, err
+	}
 	if eno := n.fs.SetXattr(mctx, n.path(bucket, object), s3Tags, []byte(tags), 0); eno != 0 {
 		return minio.ObjectInfo{}, eno
 	}
@@ -1949,6 +1983,9 @@ func (n *jfsObjects) GetObjectTags(ctx context.Context, bucket, object string, o
 func (n *jfsObjects) DeleteObjectTags(ctx context.Context, bucket, object string, opts minio.ObjectOptions) (minio.ObjectInfo, error) {
 	if !n.gConf.ObjTag {
 		return minio.ObjectInfo{}, minio.NotImplemented{}
+	}
+	if err := n.checkObject(ctx, bucket, object); err != nil {
+		return minio.ObjectInfo{}, err
 	}
 	if errno := n.fs.RemoveXattr(mctx, n.path(bucket, object), s3Tags); errno != 0 && errno != meta.ENOATTR {
 		return minio.ObjectInfo{}, errno
