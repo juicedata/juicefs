@@ -143,6 +143,8 @@ class Client(object):
                  entry_cache="0s", dir_entry_cache="1s", debug=False, no_usage_report=False, access_log="",
                  push_gateway="", push_interval="10", push_auth="", push_labels="", push_graphite="", push_remote_write="",
                  push_remote_write_auth=""):
+        if isinstance(cache_mode, bool) or not isinstance(cache_mode, (int, str)):
+            raise TypeError(f"cache_mode must be str or int, not {type(cache_mode).__name__}")
         self.lib = JuiceFSLib()
         kwargs = {}
         kwargs["meta"] = meta
@@ -157,7 +159,7 @@ class Client(object):
         kwargs["heartbeat"] = heartbeat
         kwargs["sessionTimeout"] = session_timeout
         kwargs["cacheDir"] = cache_dir
-        kwargs["cacheMode"] = format(cache_mode, "o") if isinstance(cache_mode, int) and not isinstance(cache_mode, bool) else cache_mode
+        kwargs["cacheMode"] = format(cache_mode, "o") if isinstance(cache_mode, int) else cache_mode
         kwargs["cacheSize"] = cache_size
         kwargs["freeSpace"] = free_space_ratio
         kwargs["autoCreate"] = True

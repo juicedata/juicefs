@@ -577,6 +577,7 @@ func (cache *diskCache) createDir(dir string) {
 		var st os.FileInfo
 		var err error
 		dir = filepath.Clean(dir) // `CacheManager` appends "/" to dir, remove it so that following `filepath.Dir` returns the parent dir
+		baseDir := filepath.Clean(cache.dir)
 		if st, err = os.Stat(dir); os.IsNotExist(err) {
 			if filepath.Dir(dir) != dir {
 				cache.createDir(filepath.Dir(dir))
@@ -584,7 +585,7 @@ func (cache *diskCache) createDir(dir string) {
 			_ = os.Mkdir(dir, mode)
 			// umask may remove some permissions
 			return os.Chmod(dir, mode)
-		} else if strings.HasPrefix(dir, cache.dir) && err == nil && st.Mode().Perm() != mode.Perm() { // check permission only
+		} else if (dir == baseDir || strings.HasPrefix(dir, baseDir+string(filepath.Separator))) && err == nil && st.Mode().Perm() != mode.Perm() { // check permission only
 			changeMode(dir, st, mode)
 		}
 		return err
