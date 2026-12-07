@@ -5602,13 +5602,11 @@ func (m *redisMeta) doCloneEntry(ctx Context, srcIno Ino, parent Ino, name strin
 
 			switch attr.Typ {
 			case TypeDirectory:
-				sfield := srcIno.String()
+				// the cloned entries are counted as they are cloned
 				field := ino.String()
-				if v, err := tx.HGet(ctx, m.dirUsedInodesKey(), sfield).Result(); err == nil {
-					p.HSet(ctx, m.dirUsedInodesKey(), field, v)
-					p.HSet(ctx, m.dirDataLengthKey(), field, tx.HGet(ctx, m.dirDataLengthKey(), sfield).Val())
-					p.HSet(ctx, m.dirUsedSpaceKey(), field, tx.HGet(ctx, m.dirUsedSpaceKey(), sfield).Val())
-				}
+				p.HSet(ctx, m.dirUsedInodesKey(), field, "0")
+				p.HSet(ctx, m.dirDataLengthKey(), field, "0")
+				p.HSet(ctx, m.dirUsedSpaceKey(), field, "0")
 			case TypeFile:
 				// copy chunks
 				if attr.Length != 0 {

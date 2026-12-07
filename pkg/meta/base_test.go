@@ -5388,6 +5388,20 @@ func testBatchClone(t *testing.T, m Meta) {
 	m.Remove(ctx, RootInode, "batchDst2", false, RmrDefaultThreads, nil)
 }
 
+type failingAttachEngine struct {
+	engine
+	top, sub Ino
+}
+
+func (e *failingAttachEngine) doAttachDirNode(ctx Context, parent Ino, dstIno Ino, name string) syscall.Errno {
+	e.top = dstIno
+	var attr Attr
+	if st := e.engine.doLookup(ctx, dstIno, "sub", &e.sub, &attr); st != 0 {
+		return st
+	}
+	return syscall.EIO
+}
+
 func testClone(t *testing.T, m Meta) {
 	// $ tree cloneDir
 	// .
@@ -5505,6 +5519,116 @@ func testClone(t *testing.T, m Meta) {
 					t.Errorf("parent stat after removing clone: %s", err)
 				}
 			})
+		}
+	})
+
+	t.Run("ClonedDirStat", func(t *testing.T) {
+		// $ tree cloneStatSrc
+		// .
+		// ├── empty
+		// ├── file
+		// ├── sub
+		// │   ├── empty
+		// │   └── file
+		// └── symlink -> file
+		ctx := Background()
+		base := m.getBase()
+		var src, dst, sub, ino Ino
+		if st := m.Mkdir(ctx, RootInode, "cloneStatSrc", 0777, 022, 0, &src, nil); st != 0 {
+			t.Fatalf("mkdir: %s", st)
+		}
+		if st := m.Mkdir(ctx, RootInode, "cloneStatDst", 0777, 022, 0, &dst, nil); st != 0 {
+			t.Fatalf("mkdir: %s", st)
+		}
+		if st := m.Mkdir(ctx, src, "empty", 0777, 022, 0, &ino, nil); st != 0 {
+			t.Fatalf("mkdir: %s", st)
+		}
+		if st := m.Mkdir(ctx, src, "sub", 0777, 022, 0, &sub, nil); st != 0 {
+			t.Fatalf("mkdir: %s", st)
+		}
+		if st := m.Mknod(ctx, sub, "empty", TypeFile, 0644, 022, 0, "", &ino, nil); st != 0 {
+			t.Fatalf("mknod: %s", st)
+		}
+		for _, f := range []struct {
+			parent Ino
+			size   uint64
+		}{{src, 5000}, {sub, 10000}} {
+			if st := m.Mknod(ctx, f.parent, "file", TypeFile, 0644, 022, 0, "", &ino, nil); st != 0 {
+				t.Fatalf("mknod: %s", st)
+			}
+			if st := m.Fallocate(ctx, ino, 0, 0, f.size, nil); st != 0 {
+				t.Fatalf("fallocate: %s", st)
+			}
+		}
+		if st := m.Symlink(ctx, src, "symlink", "file", &ino, nil); st != 0 {
+			t.Fatalf("symlink: %s", st)
+		}
+		base.doFlushDirStat()
+		// The persisted stats of the source may miss updates, e.g. those pending in another client.
+		if err := base.en.doUpdateDirStat(ctx, map[Ino]dirStat{src: {100, 4096, 1}, sub: {100, 4096, 1}}); err != nil {
+			t.Fatalf("update dir stat: %s", err)
+		}
+
+		checkStat := func(ino Ino, expect *dirStat) {
+			t.Helper()
+			stat, st := base.en.doGetDirStat(ctx, ino, false)
+			if st != 0 || (stat == nil) != (expect == nil) || stat != nil && *stat != *expect {
+				t.Fatalf("dir stat of %d: expect %+v, got %+v (%s)", ino, expect, stat, st)
+			}
+		}
+		var count, total uint64
+		if st := m.Clone(ctx, RootInode, src, dst, "clone", 0, 022, 4, &count, &total); st != 0 {
+			t.Fatalf("clone: %s", st)
+		}
+		base.doFlushDirStat()
+		var clone, cloneEmpty, cloneSub Ino
+		var attr Attr
+		for _, e := range []struct {
+			parent *Ino
+			name   string
+			ino    *Ino
+		}{{&dst, "clone", &clone}, {&clone, "empty", &cloneEmpty}, {&clone, "sub", &cloneSub}} {
+			if st := m.Lookup(ctx, *e.parent, e.name, e.ino, &attr, false); st != 0 {
+				t.Fatalf("lookup %s: %s", e.name, st)
+			}
+		}
+		checkStat(dst, &dirStat{0, align4K(0), 1})
+		checkStat(clone, &dirStat{5000, align4K(5000) + 3*align4K(0), 4})
+		checkStat(cloneEmpty, &dirStat{})
+		checkStat(cloneSub, &dirStat{10000, align4K(10000) + align4K(0), 2})
+		var fast, strict Summary
+		if st := m.GetSummary(ctx, clone, &fast, true, false); st != 0 {
+			t.Fatalf("summary: %s", st)
+		}
+		if st := m.GetSummary(ctx, clone, &strict, true, true); st != 0 {
+			t.Fatalf("strict summary: %s", st)
+		}
+		if fast != strict {
+			t.Fatalf("summary %+v != strict summary %+v", fast, strict)
+		}
+		if st := m.Remove(ctx, dst, "clone", true, RmrDefaultThreads, nil); st != 0 {
+			t.Fatalf("remove clone: %s", st)
+		}
+		base.doFlushDirStat()
+		checkStat(dst, &dirStat{})
+
+		// a failed clone leaves no stats behind
+		failing := &failingAttachEngine{engine: base.en}
+		base.en = failing
+		st := m.Clone(ctx, RootInode, src, dst, "failed", 0, 022, 4, &count, &total)
+		base.en = failing.engine
+		if st != syscall.EIO {
+			t.Fatalf("clone with failed attach: %s", st)
+		}
+		base.doFlushDirStat()
+		checkStat(dst, &dirStat{})
+		checkStat(failing.top, nil)
+		checkStat(failing.sub, nil)
+
+		for _, name := range []string{"cloneStatSrc", "cloneStatDst"} {
+			if st := m.Remove(ctx, RootInode, name, true, RmrDefaultThreads, nil); st != 0 {
+				t.Fatalf("remove %s: %s", name, st)
+			}
 		}
 	})
 

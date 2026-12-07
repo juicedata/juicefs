@@ -1957,6 +1957,7 @@ func (m *baseMeta) BatchClone(ctx Context, srcParent Ino, dstParent Ino, entries
 	st := m.en.doBatchClone(ctx, srcParent, dstParent, entries, cmode, cumask, &r)
 	if st == 0 {
 		m.en.updateStats(r.space, r.inodes)
+		m.updateDirStat(ctx, dstParent, r.length, r.space, r.inodes)
 		m.updateDirQuota(ctx, dstParent, r.space, r.inodes)
 		for _, q := range r.deltas {
 			m.updateUserGroupStat(ctx, q.Uid, q.Gid, q.Space, q.Inodes)
@@ -3570,20 +3571,29 @@ func (m *baseMeta) Clone(ctx Context, srcParentIno, srcIno, parent Ino, name str
 	} else {
 		eno = m.cloneEntry(ctx, srcIno, parent, name, nil, cmode, cumask, count, true, concurrent)
 	}
-	if eno == 0 {
-		var length uint64
-		if attr.Typ == TypeFile {
-			length = attr.Length
-		}
-		m.updateDirStat(ctx, parent, int64(length), align4K(attr.Length), 1)
-		if attr.Typ == TypeDirectory {
-			// the entries inside were counted while they were cloned
-			m.updateDirQuota(ctx, parent, align4K(attr.Length), 1)
-		} else {
-			m.updateDirQuota(ctx, parent, int64(sum.Size), int64(sum.Dirs)+int64(sum.Files))
-		}
+	if eno == 0 && attr.Typ == TypeDirectory {
+		// the entries inside were counted while they were cloned
+		m.updateDirStat(ctx, parent, 0, align4K(attr.Length), 1)
+		m.updateDirQuota(ctx, parent, align4K(attr.Length), 1)
 	}
 	return eno
+}
+
+// updateCloneStats counts a cloned entry; a top directory is counted in its parent after it's attached.
+func (m *baseMeta) updateCloneStats(ctx Context, parent Ino, attr *Attr, top bool) {
+	space := align4K(attr.Length)
+	m.en.updateStats(space, 1)
+	m.updateUserGroupStat(ctx, attr.Uid, attr.Gid, space, 1)
+	if top && attr.Typ == TypeDirectory {
+		return
+	}
+	var length int64
+	if attr.Typ == TypeFile {
+		length = int64(attr.Length)
+	}
+	// Count each entry as it's cloned, so that cleaning up a failed clone balances the usage.
+	m.updateDirStat(ctx, parent, length, space, 1)
+	m.updateDirQuota(ctx, parent, space, 1)
 }
 
 func (m *baseMeta) cloneEntry(ctx Context, srcIno Ino, parent Ino, name string, dstIno *Ino, cmode uint8, cumask uint16, count *uint64, top bool, concurrent chan struct{}) syscall.Errno {
@@ -3599,13 +3609,8 @@ func (m *baseMeta) cloneEntry(ctx Context, srcIno Ino, parent Ino, name string, 
 	if eno != 0 {
 		return eno
 	}
-	m.en.updateStats(align4K(attr.Length), 1)
+	m.updateCloneStats(ctx, parent, &attr, top)
 	atomic.AddUint64(count, 1)
-	m.updateUserGroupStat(ctx, attr.Uid, attr.Gid, align4K(attr.Length), 1)
-	if attr.Typ == TypeDirectory && !top {
-		// Count subdirectories now so failed-clone cleanup balances quota usage.
-		m.updateDirQuota(ctx, parent, align4K(attr.Length), 1)
-	}
 	if attr.Typ != TypeDirectory {
 		return 0
 	}

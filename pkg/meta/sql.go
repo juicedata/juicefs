@@ -5732,14 +5732,9 @@ func (m *dbMeta) doCloneEntry(ctx Context, srcIno Ino, parent Ino, name string, 
 		}
 		switch n.Type {
 		case TypeDirectory:
-			var st = dirStats{Inode: srcIno}
-			if exist, err := s.Get(&st); err != nil {
+			// the cloned entries are counted as they are cloned
+			if err := mustInsert(s, &dirStats{Inode: ino}); err != nil {
 				return err
-			} else if exist {
-				st.Inode = ino
-				if err := mustInsert(s, &st); err != nil {
-					return err
-				}
 			}
 		case TypeFile:
 			// copy chunks

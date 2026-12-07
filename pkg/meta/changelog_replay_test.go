@@ -151,6 +151,63 @@ func TestReplayMoveDuringDirStatFlush(t *testing.T) {
 	}
 }
 
+func TestReplayCloneStats(t *testing.T) {
+	r, dst := newTestReplayer(t)
+	ctx := Background()
+	var s, d, f, l, q Ino
+	var attr Attr
+	if st := dst.Mkdir(ctx, RootInode, "s", 0755, 0, 0, &s, &attr); st != 0 {
+		t.Fatalf("mkdir s: %s", st)
+	}
+	if st := dst.Mkdir(ctx, s, "d", 0755, 0, 0, &d, &attr); st != 0 {
+		t.Fatalf("mkdir d: %s", st)
+	}
+	if st := dst.Mknod(ctx, s, "f", TypeFile, 0644, 0, 0, "", &f, &attr); st != 0 {
+		t.Fatalf("mknod f: %s", st)
+	}
+	if st := dst.Fallocate(ctx, f, 0, 0, 5000, nil); st != 0 {
+		t.Fatalf("fallocate f: %s", st)
+	}
+	if st := dst.Symlink(ctx, s, "l", "f", &l, &attr); st != 0 {
+		t.Fatalf("symlink l: %s", st)
+	}
+	if st := dst.Mkdir(ctx, RootInode, "q", 0755, 0, 0, &q, &attr); st != 0 {
+		t.Fatalf("mkdir q: %s", st)
+	}
+	if _, err := dst.en.doSetQuota(ctx, DirQuotaType, uint64(q), &Quota{MaxSpace: -1, MaxInodes: -1}); err != nil {
+		t.Fatalf("set quota: %s", err)
+	}
+	dst.loadQuotas()
+	dst.doFlushDirStat()
+
+	// clone s to q/c, and l to q/lc
+	replayEntry(t, r, fmt.Sprintf("CLONE(%d,%d,c,6000,0,0,true,0,0):6000", s, q))
+	replayEntry(t, r, fmt.Sprintf("CLONEBATCH(6000,0,0,0,0,%d,f,%d,l):6001,6002", f, l))
+	replayEntry(t, r, fmt.Sprintf("CLONE(%d,6000,d,6003,0,0,false,0,0):6003", d))
+	replayEntry(t, r, fmt.Sprintf("ATTACH(6000,%d,c)", q))
+	replayEntry(t, r, fmt.Sprintf("CLONE(%d,%d,lc,6004,0,0,true,0,0):6004", l, q))
+	dst.doFlushDirStat()
+	dst.doFlushQuotas()
+
+	for ino, expect := range map[Ino]dirStat{
+		q:    {0, 2 * align4K(0), 2},
+		6000: {5000, align4K(5000) + 2*align4K(0), 3},
+		6003: {},
+	} {
+		if st, eno := dst.en.doGetDirStat(ctx, ino, false); eno != 0 || st == nil || *st != expect {
+			t.Fatalf("dir stat of %d: expect %+v, got %+v (%s)", ino, expect, st, eno)
+		}
+	}
+	quotas, _, _, err := dst.en.doLoadQuotas(ctx)
+	if err != nil {
+		t.Fatalf("load quotas: %s", err)
+	}
+	// c, c/d, c/f, c/l and lc
+	if got := quotas[uint64(q)]; got.UsedSpace != 4*align4K(0)+align4K(5000) || got.UsedInodes != 5 {
+		t.Fatalf("quota usage of q: %+v", got)
+	}
+}
+
 func TestReplayTruncateAndFallocateBounds(t *testing.T) {
 	r, dst := newTestReplayer(t)
 	ctx := Background()
