@@ -457,7 +457,7 @@ func (n *jfsObjects) listDirFactory() minio.ListDirFunc {
 		if eno != 0 {
 			return
 		}
-		root := n.path(bucket, prefixDir) == "/"
+		root := path.Clean(n.path(bucket, prefixDir)) == sep
 		for _, fi := range fis {
 			if root && (fi.Name() == metaBucket || fi.Name() == minio.MinioMetaBucket) {
 				continue
