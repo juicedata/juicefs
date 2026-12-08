@@ -61,6 +61,47 @@ class FileTests(unittest.TestCase):
             self.assertEqual(fobj.read().splitlines(), [b"bacon"])
 
 
+class BufferWriteTests(FileTests):
+    def test_write_buffer_protocol(self):
+        for buffering in (0, 8192):
+            with self.subTest(buffering=buffering):
+                with self.v.open(TESTFILE, 'w+b', buffering) as stream:
+                    expected = b''
+                    for data in (b'bytes', bytearray(b'mutable'),
+                                 array('I', [0x12345678, 0x90abcdef]), bytearray()):
+                        with self.subTest(buffer=type(data).__name__):
+                            payload = memoryview(data).tobytes()
+                            self.assertEqual(stream.write(data), len(payload))
+                            expected += payload
+                            self.assertEqual(stream.tell(), len(expected))
+                    stream.seek(0)
+                    self.assertEqual(stream.read(), expected)
+
+    def test_write_preserves_buffer_ownership(self):
+        data = bytearray(b'abcdef')
+        with self.v.open(TESTFILE, 'wb', 0) as stream:
+            self.assertEqual(stream.write(data), 6)
+            data.extend(b'g')
+            with memoryview(data)[::2] as view:
+                self.assertEqual(stream.write(view), 4)
+                self.assertEqual(view.tobytes(), b'aceg')
+        data.extend(b'h')
+        with self.v.open(TESTFILE, 'rb', 0) as stream:
+            for buffer in (data, bytearray((4 << 20) + 1),
+                           array('I', [0]) * ((4 << 20) // array('I').itemsize + 1)):
+                with self.subTest(buffer=type(buffer).__name__, size=len(buffer)):
+                    failure = None
+                    try:
+                        stream.write(buffer)
+                    except io.UnsupportedOperation as exc:
+                        failure = exc
+                    self.assertIsNotNone(failure)
+                    # A retained traceback must not keep our temporary views exported.
+                    buffer.append(0)
+            self.assertEqual(stream.tell(), 0)
+            self.assertEqual(stream.read(), b'abcdefaceg')
+
+
 class ReadAllTests(FileTests):
     def test_read_size(self):
         class Size:
