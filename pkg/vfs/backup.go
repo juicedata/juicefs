@@ -45,7 +45,6 @@ var (
 
 // Backup metadata periodically in the object storage
 func Backup(m meta.Meta, blob object.ObjectStorage, interval time.Duration, skipTrash bool) {
-	blob = object.WithRetry(blob)
 	ctx := meta.Background()
 	key := "lastBackup"
 	for {
@@ -138,7 +137,7 @@ func backup(m meta.Meta, blob object.ObjectStorage, now time.Time, fast, skipTra
 }
 
 func cleanupBackups(blob object.ObjectStorage, now time.Time) {
-	blob = object.WithPrefix(blob, "meta/")
+	blob = object.WithPrefix(object.WithRetry(blob), "meta/")
 	ch, err := object.ListAll(object.WithUnorderedList(context.TODO()), blob, "", "", true)
 	if err != nil {
 		logger.Warnf("listAll prefix meta/: %s", err)

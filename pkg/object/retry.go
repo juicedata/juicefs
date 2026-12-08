@@ -67,8 +67,8 @@ func shouldRetry(err error) bool {
 	} else if errors.As(err, &s2) {
 		code = s2.HttpStatusCode()
 	}
-	if code >= 400 {
-		return code == 408 || code == 429 || code >= 500 && code != 501
+	if code != 0 {
+		return code != 404 && code != 405 && code != 501
 	}
 	var opErr *net.OpError
 	if errors.As(err, &opErr) {

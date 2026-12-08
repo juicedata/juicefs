@@ -121,9 +121,11 @@ func TestShouldRetry(t *testing.T) {
 		{&os.PathError{Op: "write", Path: "/x", Err: syscall.ENOSPC}, false},
 		{fmt.Errorf("list: %w", utils.ErrNotSUP), false},
 		{fmt.Errorf("put: %w", utils.ErrUnsafeKey), false},
-		{httpStatusErr(403), false},
 		{httpStatusErr(404), false},
+		{httpStatusErr(405), false},
 		{httpStatusErr(501), false},
+		{httpStatusErr(400), true}, // e.g. S3 RequestTimeout
+		{httpStatusErr(403), true}, // e.g. expired STS token
 		{httpStatusErr(408), true},
 		{httpStatusErr(429), true},
 		{httpStatusErr(500), true},
@@ -189,7 +191,7 @@ func TestWithRetry(t *testing.T) {
 	})
 
 	t.Run("permanent", func(t *testing.T) {
-		f := &flakyStore{ObjectStorage: mem, fails: 10, err: httpStatusErr(403)}
+		f := &flakyStore{ObjectStorage: mem, fails: 10, err: httpStatusErr(405)}
 		if _, err := WithRetry(f).Head(ctx, "k"); err == nil || f.calls != 1 {
 			t.Fatalf("head: %v with %d calls, want 1 call", err, f.calls)
 		}

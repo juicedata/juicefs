@@ -107,9 +107,9 @@ func gc(ctx *cli.Context) error {
 	if err != nil {
 		logger.Fatalf("object storage: %s", err)
 	}
-	blob = object.WithRetry(blob)
 	logger.Infof("Data use %s", blob)
-	store := chunk.NewCachedStore(blob, chunkConf, nil)
+	store := chunk.NewCachedStore(blob, chunkConf, nil) // cachedStore retries by itself
+	blob = object.WithRetry(blob)
 
 	// Scan all chunks first and do compaction if necessary
 	progress := utils.NewProgress(false)
