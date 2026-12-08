@@ -1823,8 +1823,8 @@ func (f *File) Readdir(ctx meta.Context, count int) (fi []os.FileInfo, err sysca
 			return
 		}
 		if f.fs.conf.Meta.SortDir {
-			sort.Slice(inodes[2:], func(i, j int) bool {
-				return string(inodes[i].Name) < string(inodes[j].Name)
+			slices.SortFunc(inodes[2:], func(a, b *meta.Entry) int {
+				return bytes.Compare(a.Name, b.Name)
 			})
 		}
 		// skip . and ..
