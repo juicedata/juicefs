@@ -120,10 +120,10 @@ jobs:
 
       - name: Test
         run: |
-          git clone https://github.com/iustin/pyxattr.git
+          git clone --depth 1 --branch v0.8.2 https://github.com/iustin/pyxattr.git
           cd pyxattr
           pip3 install pytest
-          pip3 install pyxattr
+          pip3 install pyxattr==0.8.2
           stat /tmp/jfs/
           if [[ "${{matrix.meta}}" == "tikv" || "${{matrix.meta}}" == "badger" ]]; then
             TEST_DIR=/tmp/jfs/ python3 -m pytest tests -k "not test_empty_value"
