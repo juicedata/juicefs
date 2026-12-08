@@ -1069,6 +1069,10 @@ func jfs_is_superuser(h int64, user *C.char, groups *C.char) int32 {
 
 //export jfs_term
 func jfs_term(pid int64, h int64, terminate C.int) int32 {
+	return term(pid, h, terminate != 0)
+}
+
+func term(pid int64, h int64, terminate bool) int32 {
 	w := F(h)
 	if w == nil {
 		return 0
@@ -1099,6 +1103,7 @@ func jfs_term(pid int64, h int64, terminate C.int) int32 {
 
 	fslock.Lock()
 	delete(handlers, h)
+	var ret int32
 activeLoop:
 	for k, ws := range activefs {
 		for i := range ws {
@@ -1109,11 +1114,22 @@ activeLoop:
 					flushPushers = w.pushers
 				} else {
 					_ = w.Flush()
-					if terminate != 0 {
+					if terminate {
 						for _, p := range w.pushers {
 							p.markClosing()
 						}
-						w.Close()
+						if err := w.Close(); err != nil {
+							logger.Warnf("close filesystem: %s", err)
+							ret = errno(err)
+						}
+						if m := w.Meta(); m != nil {
+							if err := m.Shutdown(); err != nil {
+								logger.Warnf("shutdown meta: %s", err)
+								if ret == 0 {
+									ret = errno(err)
+								}
+							}
+						}
 						delete(activefs, k)
 						delete(registries, w.FileSystem)
 						closePushers = w.pushers
@@ -1134,7 +1150,7 @@ activeLoop:
 	} else if len(flushPushers) > 0 {
 		runPushers(flushPushers, (*metricsPusher).flush)
 	}
-	return 0
+	return ret
 }
 
 //export jfs_open
