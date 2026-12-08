@@ -679,13 +679,7 @@ func (r *Replayer) clone(ctx Context, e *ChangeEntry) error {
 	if err := changelogCall(e, m.en.doCloneEntry(ctx, srcIno, parent, name, ino, &attr, cmode, cumask, top)); err != nil {
 		return err
 	}
-	m.en.updateStats(align4K(attr.Length), 1)
-	m.updateUserGroupStat(ctx, attr.Uid, attr.Gid, align4K(attr.Length), 1)
-	if top && attr.Typ != TypeDirectory {
-		// Clone accounts the new entry in its parent; directories do it after ATTACH.
-		m.updateDirStat(ctx, parent, int64(attr.Length), align4K(attr.Length), 1)
-		m.updateDirQuota(ctx, parent, align4K(attr.Length), 1)
-	}
+	m.updateCloneStats(ctx, parent, &attr, top)
 	return nil
 }
 
@@ -757,17 +751,13 @@ func (r *Replayer) attach(ctx Context, e *ChangeEntry) error {
 	if err := changelogCall(e, r.dst.GetAttr(ctx, dstIno, &attr)); err != nil {
 		return err
 	}
-	// Clone accounts the whole cloned tree in the quotas of the destination parent.
-	var sum Summary
-	if err := changelogCall(e, r.dst.GetSummary(ctx, dstIno, &sum, true, false)); err != nil {
-		return err
-	}
 	m := r.dst.getBase()
 	if err := changelogCall(e, m.en.doAttachDirNode(ctx, parent, dstIno, name)); err != nil {
 		return err
 	}
-	m.updateDirStat(ctx, parent, int64(attr.Length), align4K(attr.Length), 1)
-	m.updateDirQuota(ctx, parent, int64(sum.Size), int64(sum.Dirs)+int64(sum.Files))
+	// the entries inside were counted while they were cloned
+	m.updateDirStat(ctx, parent, 0, align4K(attr.Length), 1)
+	m.updateDirQuota(ctx, parent, align4K(attr.Length), 1)
 	return nil
 }
 

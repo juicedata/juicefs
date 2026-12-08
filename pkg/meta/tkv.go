@@ -4623,7 +4623,8 @@ func (m *kvMeta) doCloneEntry(ctx Context, srcIno Ino, parent Ino, name string, 
 
 		switch attr.Typ {
 		case TypeDirectory:
-			tx.set(m.dirStatKey(ino), tx.get(m.dirStatKey(srcIno)))
+			// the cloned entries are counted as they are cloned
+			tx.set(m.dirStatKey(ino), m.packDirStat(&dirStat{}))
 		case TypeFile:
 			if attr.Length != 0 {
 				vals := make(map[string][]byte)
