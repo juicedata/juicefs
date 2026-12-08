@@ -113,19 +113,53 @@ func MarshalObject(o Object) map[string]interface{} {
 	return m
 }
 
-func UnmarshalObject(m map[string]interface{}) Object {
-	mtime_int64, _ := strconv.ParseInt(m["mtime"].(string), 10, 64)
-	mtime := time.Unix(0, mtime_int64)
-	o := obj{
-		key:   m["key"].(string),
-		size:  int64(m["size"].(float64)),
-		mtime: mtime,
-		isDir: m["isdir"].(bool)}
-	if _, ok := m["mode"]; ok {
-		f := file{o, m["owner"].(string), m["group"].(string), os.FileMode(m["mode"].(float64)), m["isSymlink"].(bool)}
-		return &f
+func UnmarshalObject(m map[string]interface{}) (Object, error) {
+	key, ok := m["key"].(string)
+	if !ok {
+		return nil, fmt.Errorf("invalid object field %q: %T", "key", m["key"])
 	}
-	return &o
+	size, ok := m["size"].(float64)
+	if !ok {
+		return nil, fmt.Errorf("invalid object field %q: %T", "size", m["size"])
+	}
+	mtimeStr, ok := m["mtime"].(string)
+	if !ok {
+		return nil, fmt.Errorf("invalid object field %q: %T", "mtime", m["mtime"])
+	}
+	mtimeInt, err := strconv.ParseInt(mtimeStr, 10, 64)
+	if err != nil {
+		return nil, fmt.Errorf("invalid object field %q: %w", "mtime", err)
+	}
+	isDir, ok := m["isdir"].(bool)
+	if !ok {
+		return nil, fmt.Errorf("invalid object field %q: %T", "isdir", m["isdir"])
+	}
+	o := obj{
+		key:   key,
+		size:  int64(size),
+		mtime: time.Unix(0, mtimeInt),
+		isDir: isDir}
+	if v, ok := m["mode"]; ok {
+		mode, ok := v.(float64)
+		if !ok {
+			return nil, fmt.Errorf("invalid object field %q: %T", "mode", v)
+		}
+		owner, ok := m["owner"].(string)
+		if !ok {
+			return nil, fmt.Errorf("invalid object field %q: %T", "owner", m["owner"])
+		}
+		group, ok := m["group"].(string)
+		if !ok {
+			return nil, fmt.Errorf("invalid object field %q: %T", "group", m["group"])
+		}
+		isSymlink, ok := m["isSymlink"].(bool)
+		if !ok {
+			return nil, fmt.Errorf("invalid object field %q: %T", "isSymlink", m["isSymlink"])
+		}
+		f := file{o, owner, group, os.FileMode(mode), isSymlink}
+		return &f, nil
+	}
+	return &o, nil
 }
 
 type FileSystem interface {

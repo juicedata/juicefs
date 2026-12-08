@@ -592,10 +592,17 @@ func unmarshalObjects(d []byte) ([]object.Object, error) {
 		return nil, err
 	}
 	var objs []object.Object
-	for _, m := range arr {
-		obj := object.UnmarshalObject(m)
+	for i, m := range arr {
+		obj, err := object.UnmarshalObject(m)
+		if err != nil {
+			return nil, fmt.Errorf("invalid object %d: %w", i, err)
+		}
 		if nsize, ok := m["nsize"]; ok {
-			obj = withSize(obj, int64(nsize.(float64)))
+			size, ok := nsize.(float64)
+			if !ok {
+				return nil, fmt.Errorf("invalid object %d: invalid field %q: %T", i, "nsize", nsize)
+			}
+			obj = withSize(obj, int64(size))
 		}
 		if cpRaw, ok := m["multipart_checkpoint"]; ok {
 			cpBytes, err := json.Marshal(cpRaw)

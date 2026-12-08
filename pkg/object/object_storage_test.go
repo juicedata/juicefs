@@ -31,6 +31,7 @@ import (
 	"reflect"
 	"regexp"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -1010,13 +1011,79 @@ func TestMarsharl(t *testing.T) {
 	if err := json.Unmarshal(d, &m2); err != nil {
 		t.Fatalf("unmarshal: %s", err)
 	}
-	o2 := UnmarshalObject(m2)
+	o2, err := UnmarshalObject(m2)
+	if err != nil {
+		t.Fatalf("unmarshal object: %s", err)
+	}
 	if math.Abs(float64(o2.Mtime().UnixNano()-o.Mtime().UnixNano())) > 1000 {
 		t.Fatalf("mtime %s != %s", o2.Mtime(), o.Mtime())
 	}
 	o2.(*file).mtime = o.Mtime()
 	if !reflect.DeepEqual(o, o2) {
 		t.Fatalf("%+v != %+v", o2, o)
+	}
+}
+
+func TestUnmarshalObject(t *testing.T) {
+	validMtime := strconv.FormatInt(time.Unix(1700000000, 0).UnixNano(), 10)
+	validObj := map[string]interface{}{
+		"key":   "obj",
+		"size":  float64(42),
+		"mtime": validMtime,
+		"isdir": false,
+	}
+	validFile := map[string]interface{}{
+		"key":       "file",
+		"size":      float64(7),
+		"mtime":     validMtime,
+		"isdir":     false,
+		"mode":      float64(0644),
+		"owner":     "user",
+		"group":     "group",
+		"isSymlink": false,
+	}
+	tests := []struct {
+		name string
+		m    map[string]interface{}
+	}{
+		{"empty map", map[string]interface{}{}},
+		{"key missing", map[string]interface{}{"size": float64(1), "mtime": validMtime, "isdir": false}},
+		{"size not a number", map[string]interface{}{"key": "k", "size": "1", "mtime": validMtime, "isdir": false}},
+		{"mtime not a string", map[string]interface{}{"key": "k", "size": float64(1), "mtime": float64(1), "isdir": false}},
+		{"mtime not numeric", map[string]interface{}{"key": "k", "size": float64(1), "mtime": "not-a-time", "isdir": false}},
+		{"isdir missing", map[string]interface{}{"key": "k", "size": float64(1), "mtime": validMtime}},
+		{"mode without owner", map[string]interface{}{"key": "k", "size": float64(1), "mtime": validMtime, "isdir": false, "mode": float64(0644), "group": "g", "isSymlink": false}},
+		{"isSymlink not a bool", map[string]interface{}{"key": "k", "size": float64(1), "mtime": validMtime, "isdir": false, "mode": float64(0644), "owner": "u", "group": "g", "isSymlink": "false"}},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			if _, err := UnmarshalObject(tc.m); err == nil {
+				t.Fatalf("expected an error for %+v", tc.m)
+			}
+		})
+	}
+
+	o, err := UnmarshalObject(validObj)
+	if err != nil {
+		t.Fatalf("unmarshal valid object: %s", err)
+	}
+	if o.Key() != "obj" || o.Size() != 42 || o.IsDir() || !o.Mtime().Equal(time.Unix(1700000000, 0)) {
+		t.Fatalf("unexpected object: %+v", o)
+	}
+	if _, ok := o.(File); ok {
+		t.Fatalf("plain object should not be a File: %+v", o)
+	}
+
+	f, err := UnmarshalObject(validFile)
+	if err != nil {
+		t.Fatalf("unmarshal valid file: %s", err)
+	}
+	fileObj, ok := f.(File)
+	if !ok {
+		t.Fatalf("expected a File: %+v", f)
+	}
+	if f.Key() != "file" || f.Size() != 7 || fileObj.Mode() != 0644 || fileObj.Owner() != "user" || fileObj.Group() != "group" || fileObj.IsSymlink() {
+		t.Fatalf("unexpected file: %+v", fileObj)
 	}
 }
 

@@ -24,6 +24,7 @@ import (
 	_ "net/http/pprof"
 	"os"
 	"os/user"
+	"strconv"
 	"strings"
 	"syscall"
 	"testing"
@@ -254,6 +255,25 @@ func TestMarshal(t *testing.T) {
 	}
 	if objs2[3].Key() != "test3" || objs2[3].Size() != -1 || withoutSize(objs2[3]).Size() != 200 && objs2[3].IsSymlink() != true {
 		t.Fatalf("expect withFSize but got %s", objs2[3].Key())
+	}
+}
+
+func TestUnmarshalObjectsInvalid(t *testing.T) {
+	validMtime := strconv.FormatInt(time.Now().UnixNano(), 10)
+	cases := []struct {
+		name string
+		data string
+	}{
+		{"empty object", `[{}]`},
+		{"non-string key", `[{"key":1,"size":1,"mtime":"` + validMtime + `","isdir":false}]`},
+		{"non-number nsize", `[{"key":"k","size":1,"mtime":"` + validMtime + `","isdir":false,"nsize":"1"}]`},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if _, err := unmarshalObjects([]byte(tc.data)); err == nil {
+				t.Fatalf("expected an error for %s", tc.data)
+			}
+		})
 	}
 }
 

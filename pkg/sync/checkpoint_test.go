@@ -18,6 +18,8 @@ package sync
 
 import (
 	"bytes"
+	"encoding/json"
+	"io"
 	"math"
 	"os"
 	"reflect"
@@ -618,6 +620,61 @@ func TestSyncCheckpointForceResetStartsFresh(t *testing.T) {
 	assertDstHasKeys(t, dst, "dir/a", "dir/b", "dir/sub/x", "dir/sub/pending")
 	if _, err := dst.Head(ctx, generateCheckpointKey(src.String(), dst.String(), config)); !os.IsNotExist(err) {
 		t.Fatalf("checkpoint file should be removed after successful force-reset sync, got err=%v", err)
+	}
+}
+
+func TestCheckpointUnmarshalMalformed(t *testing.T) {
+	cases := []struct {
+		name string
+		data string
+	}{
+		{"invalid pending key", `{"prefix_state":{"p":{"pending_keys":{"k":{}}}}}`},
+		{"invalid failed key", `{"prefix_state":{"p":{"failed_keys":{"k":{"mtime":123,"key":"k"}}}}}`},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			var ckpt Checkpoint
+			if err := json.Unmarshal([]byte(tc.data), &ckpt); err == nil {
+				t.Fatalf("expected an error for %s", tc.data)
+			}
+		})
+	}
+}
+
+func TestSyncMalformedCheckpointReturnsError(t *testing.T) {
+	src, _ := object.CreateStorage("mem", "malformed-ckpt-src", "", "", "")
+	dst, _ := object.CreateStorage("mem", "malformed-ckpt-dst", "", "", "")
+
+	putObjects(t, src, "dir/a", "dir/b")
+
+	config := newTestConfig()
+	key := generateCheckpointKey(src.String(), dst.String(), config)
+	malformed := []byte(`{"prefix_state":{"p":{"pending_keys":{"k":{}}}}}`)
+	if err := dst.Put(ctx, key, bytes.NewReader(malformed)); err != nil {
+		t.Fatalf("put malformed checkpoint: %v", err)
+	}
+
+	if err := Sync(src, dst, config); err == nil {
+		t.Fatal("expected Sync to fail on a malformed checkpoint")
+	}
+
+	obj, err := dst.Get(ctx, key, 0, -1)
+	if err != nil {
+		t.Fatalf("checkpoint should be untouched: %v", err)
+	}
+	got, err := io.ReadAll(obj)
+	_ = obj.Close()
+	if err != nil {
+		t.Fatalf("read checkpoint: %v", err)
+	}
+	if !bytes.Equal(got, malformed) {
+		t.Fatalf("checkpoint changed: got %q, want %q", got, malformed)
+	}
+
+	for _, k := range []string{"dir/a", "dir/b"} {
+		if _, err := dst.Head(ctx, k); err == nil {
+			t.Errorf("source object %q should not have been copied to dst", k)
+		}
 	}
 }
 

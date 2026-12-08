@@ -2182,10 +2182,9 @@ func Sync(src, dst object.ObjectStorage, config *Config) error {
 				}
 			} else {
 				if !errors.Is(err, os.ErrNotExist) {
-					logger.Warnf("Failed to load checkpoint: %v", err)
-				} else {
-					logger.Infof("No checkpoint found, starting fresh")
+					return fmt.Errorf("load checkpoint %s: %w (fix or remove it, or rerun with --checkpoint-force-reset to start fresh)", checkpointMgr.checkpointKey, err)
 				}
+				logger.Infof("No checkpoint found, starting fresh")
 			}
 
 			checkpointMgr.StartPeriodicSave(config.CheckpointInterval)
