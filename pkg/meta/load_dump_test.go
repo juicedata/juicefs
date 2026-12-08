@@ -474,6 +474,23 @@ func testLoadDumpedCounters(t *testing.T, addr string) {
 	}
 }
 
+func TestLoadTruncatedJSON(t *testing.T) {
+	const header = `{"Setting":{},"Counters":{}`
+	const extension = `,"Extension":{}`
+	const tree = `,"FSTree":{"Extension":{},"attr":{"inode":1,"type":"directory"}}`
+	load := func(*DumpedEntry) {}
+	for _, prefix := range []string{header, header + extension, header + extension + tree} {
+		if _, _, _, _, err := loadEntries(strings.NewReader(prefix), load, nil); err == nil {
+			t.Errorf("accepted truncated JSON dump: %s", prefix)
+		}
+	}
+	var roots int
+	_, _, _, _, err := loadEntries(strings.NewReader(header+extension+tree+"}"), func(*DumpedEntry) { roots++ }, nil)
+	if err != nil || roots != 1 {
+		t.Fatalf("complete dump: loaded %d entries, error %v", roots, err)
+	}
+}
+
 func TestLoadDump(t *testing.T) { //skip mutate
 	testLoadDump(t, "redis", "redis://127.0.0.1/10")
 	testLoadDump(t, "sqlite3", "sqlite3://"+path.Join(t.TempDir(), "jfs-load-dump-sqlite3.db"))

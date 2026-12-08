@@ -4458,6 +4458,7 @@ func (m *kvMeta) LoadMeta(r io.Reader) error {
 		batch = 128
 	}
 	var wg sync.WaitGroup
+	var flushRemainder bool
 	for i := 0; i < 10; i++ {
 		wg.Add(1)
 		go func() {
@@ -4481,7 +4482,7 @@ func (m *kvMeta) LoadMeta(r io.Reader) error {
 					total = 0
 				}
 			}
-			if len(buffer) > 0 {
+			if flushRemainder && len(buffer) > 0 {
 				err := m.txn(Background(), func(tx *kvTxn) error {
 					for _, p := range buffer {
 						tx.set(p.key, p.value)
@@ -4495,14 +4496,22 @@ func (m *kvMeta) LoadMeta(r io.Reader) error {
 		}()
 	}
 
+	finishWrites := func(flush bool) {
+		flushRemainder = flush
+		close(kv)
+		wg.Wait()
+	}
+
 	var aclMaxId uint32
 	dm, counters, parents, refs, err := loadEntries(r, func(e *DumpedEntry) { m.loadEntry(e, kv, &aclMaxId) }, nil)
 	if err != nil {
+		finishWrites(false)
 		return err
 	}
 	m.setFormat(&dm.Setting)
 
 	if err = m.loadDumpedACLs(Background()); err != nil {
+		finishWrites(false)
 		return err
 	}
 
@@ -4522,8 +4531,7 @@ func (m *kvMeta) LoadMeta(r io.Reader) error {
 			kv <- &pair{m.sliceKey(k.id, k.size), packCounter(v - 1)}
 		}
 	}
-	close(kv)
-	wg.Wait()
+	finishWrites(true)
 
 	// update nlinks and parents for hardlinks
 	st := make(map[Ino]int64)
