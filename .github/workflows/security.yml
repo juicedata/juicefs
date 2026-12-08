@@ -1,7 +1,8 @@
 name: security
 
 # Runs deterministic security scans and regression tests on PRs and pushes touching Go code,
-# dependencies, or security checks; runs extended random fuzzing nightly and via workflow_dispatch.
+# dependencies, or security checks; runs short fuzzing on PRs that touch fuzz tests/corpora/infra,
+# and extended random fuzzing nightly and via workflow_dispatch.
 on:
   push:
     branches:
@@ -123,21 +124,55 @@ jobs:
       targets: ${{ steps.list.outputs.targets }}
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: ${{ github.event_name == 'pull_request' && 2 || 1 }}
       - uses: actions/setup-go@v5
         with:
           go-version: '1.25'
           cache: true
       - name: List security tests and fuzz targets
         id: list
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          BASE_REF: ${{ github.base_ref }}
         run: |
-          targets=$(grep -rHoE --include='*_test.go' '^func Fuzz[A-Za-z0-9_]+\(f \*testing\.F\)' cmd pkg sdk \
-            | sed -E 's#^(.*)/[^/]+_test\.go:func (Fuzz[A-Za-z0-9_]+).*#{"pkg":"./\1","target":"\2"}#' \
+          all_targets=$(grep -rHoE --include='*_test.go' '^func Fuzz[A-Za-z0-9_]+\(f \*testing\.F\)' cmd pkg sdk \
+            | sed -E 's#^(.*)/([^/]+_test\.go):func (Fuzz[A-Za-z0-9_]+).*#{"file":"\1/\2","pkg":"./\1","target":"\3"}#' \
             | jq -sc .)
+          if [ "$EVENT_NAME" = "schedule" ] || [ "$EVENT_NAME" = "workflow_dispatch" ]; then
+            targets=$(echo "$all_targets" | jq -c 'map({pkg, target})')
+          elif [ "$EVENT_NAME" = "pull_request" ]; then
+            if git rev-parse --verify --quiet HEAD^2 >/dev/null; then
+              changed=$(git diff --name-only HEAD^1 HEAD)
+            else
+              git fetch --no-tags --unshallow origin 2>/dev/null || true
+              git fetch --no-tags origin "$BASE_REF"
+              changed=$(git diff --name-only FETCH_HEAD...HEAD)
+            fi
+            echo "PR changed files:"
+            printf '%s\n' "$changed"
+            if printf '%s\n' "$changed" | grep -qE '^(\.github/workflows/security\.yml|pkg/securitytest/)'; then
+              targets=$(echo "$all_targets" | jq -c 'map({pkg, target})')
+            else
+              targets=$(printf '%s\n' "$changed" | jq -Rsc --argjson all "$all_targets" '
+                split("\n") | map(select(length > 0)) as $files |
+                [ $all[] |
+                  ((.pkg | ltrimstr("./")) + "/testdata/fuzz/" + .target + "/") as $corpus |
+                  select(
+                    (.file as $f | $files | index($f) != null) or
+                    ([ $files[] | select(startswith($corpus)) ] | length > 0)
+                  ) | {pkg, target}
+                ] | unique
+              ')
+            fi
+          else
+            targets='[]'
+          fi
           echo "targets=$targets" >> "$GITHUB_OUTPUT"
           pkgs=$(grep -rlE --include='*_test.go' '^func (TestSecurity|Fuzz)[A-Za-z0-9_]*\(' cmd pkg sdk \
             | xargs -n1 dirname | sort -u | sed 's#^#./#' | tr '\n' ' ')
           echo "pkgs=$pkgs" >> "$GITHUB_OUTPUT"
-          echo "fuzz targets: $targets"
+          echo "selected fuzz targets: $targets"
           echo "packages: $pkgs"
       - name: Run security regression tests
         run: |
@@ -156,7 +191,7 @@ jobs:
 
   fuzz:
     needs: regression
-    if: (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch') && needs.regression.outputs.targets != '[]'
+    if: (github.event_name == 'pull_request' || github.event_name == 'schedule' || github.event_name == 'workflow_dispatch') && needs.regression.outputs.targets != '[]'
     strategy:
       fail-fast: false
       matrix:
@@ -179,7 +214,7 @@ jobs:
       - name: Fuzz
         run: |
           go test ${{ matrix.pkg }} -tags ${TEST_TAGS} -gcflags=${TEST_GCFLAGS} -run '^$' -fuzz '^${{ matrix.target }}$' \
-            -fuzztime ${{ inputs.fuzztime || '15m' }}
+            -fuzztime ${{ inputs.fuzztime || (github.event_name == 'pull_request' && '3m') || '15m' }}
       - name: Upload failing input
         if: failure()
         uses: actions/upload-artifact@v4

@@ -2,10 +2,12 @@
 
 `.github/workflows/security.yml` runs deterministic baseline scans (`govulncheck`,
 `gosec`) and `-race` security regression / seed-corpus tests on PRs and pushes
-touching Go code, dependencies, security checks, or fuzz corpora. Extended
-random fuzzing (15m per target by default) runs nightly on `main` via `schedule`
-and on demand via `workflow_dispatch`. Static semantic taint analysis across Go,
-Java (`sdk/java`), and Python (`sdk/python`) also runs in
+touching Go code, dependencies, security checks, or fuzz corpora. Short random
+fuzzing (3m per affected target) also runs on PRs that modify fuzz test files,
+fuzz corpora, or shared fuzz infrastructure (`pkg/securitytest/`, `security.yml`);
+extended random fuzzing (15m per target by default) runs nightly on `main` via
+`schedule` and on demand via `workflow_dispatch`. Static semantic taint analysis
+across Go, Java (`sdk/java`), and Python (`sdk/python`) also runs in
 `.github/workflows/codeql-analysis.yml` using the `security-extended` query
 suite.
 
@@ -14,7 +16,7 @@ suite.
 | govulncheck | Known CVEs reachable from our code | Findings missing from `govulncheck-baseline.txt`, or an empty/truncated report |
 | gosec | High-signal rules only (see `GOSEC_RULES`) | Findings exceeding per-`(rule, file)` counts in `gosec-baseline.txt`, or a report with package load errors / no scanned files |
 | regression | `TestSecurity*` tests and checked-in fuzz corpora (with `-race`) | Any failure or data race |
-| fuzz | Every `Fuzz*` target (nightly / manual `workflow_dispatch`), corpus cached across runs | Any invariant violation or panic |
+| fuzz | Affected `Fuzz*` targets on fuzz-related PRs (3m), or every `Fuzz*` target nightly / via `workflow_dispatch` (15m), corpus cached across runs | Any invariant violation or panic |
 
 Regenerate a baseline after fixing or accepting findings:
 
