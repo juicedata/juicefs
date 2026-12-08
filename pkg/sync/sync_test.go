@@ -31,6 +31,7 @@ import (
 	"os"
 	"reflect"
 	"runtime"
+	"strconv"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -1710,6 +1711,125 @@ func TestSyncContextCancelSavesCheckpoint(t *testing.T) {
 	if _, err := dstBase.Head(ctx, ckptKey); !os.IsNotExist(err) {
 		t.Fatalf("expected checkpoint to be deleted after completion, got err: %v", err)
 	}
+}
+
+type zeroReader struct{}
+
+func (zeroReader) Read(p []byte) (int, error) {
+	clear(p)
+	return len(p), nil
+}
+
+type zeroStore struct{ object.ObjectStorage }
+
+func (s *zeroStore) Get(ctx context.Context, key string, off, limit int64, getters ...object.AttrGetter) (io.ReadCloser, error) {
+	return io.NopCloser(io.LimitReader(zeroReader{}, limit)), nil
+}
+
+type multipartHookStore struct {
+	object.ObjectStorage
+	onUploadPart                      func()
+	creates, parts, aborts, completes atomic.Int32
+}
+
+func (s *multipartHookStore) Limits() object.Limits {
+	return object.Limits{IsSupportMultipartUpload: true, MinPartSize: defaultPartSize, MaxPartSize: 5 << 30, MaxPartCount: 10000}
+}
+
+func (s *multipartHookStore) CreateMultipartUpload(ctx context.Context, key string) (*object.MultipartUpload, error) {
+	s.creates.Add(1)
+	return &object.MultipartUpload{MinPartSize: defaultPartSize, MaxCount: 10000, UploadID: "upload"}, nil
+}
+
+func (s *multipartHookStore) UploadPart(ctx context.Context, key string, uploadID string, num int, body []byte) (*object.Part, error) {
+	s.parts.Add(1)
+	if s.onUploadPart != nil {
+		s.onUploadPart()
+	}
+	return &object.Part{Num: num, Size: len(body), ETag: strconv.Itoa(num)}, nil
+}
+
+func (s *multipartHookStore) AbortUpload(ctx context.Context, key string, uploadID string) {
+	s.aborts.Add(1)
+}
+
+func (s *multipartHookStore) CompleteUpload(ctx context.Context, key string, uploadID string, parts []*object.Part) error {
+	s.completes.Add(1)
+	return nil
+}
+
+func TestCopyDataStopsMultipartOnCancel(t *testing.T) {
+	oldConcurrent := concurrent
+	concurrent = make(chan int, 1)
+	t.Cleanup(func() { concurrent = oldConcurrent })
+
+	t.Run("abort without checkpoint", func(t *testing.T) {
+		src, _ := object.CreateStorage("mem", "", "", "", "")
+		dstBase, _ := object.CreateStorage("mem", "", "", "", "")
+		size := int64(3 * defaultPartSize)
+		if err := src.Put(ctx, "k", bytes.NewReader(make([]byte, size))); err != nil {
+			t.Fatalf("put: %v", err)
+		}
+		stopCtx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		dst := &multipartHookStore{ObjectStorage: dstBase, onUploadPart: cancel}
+
+		if _, err := copyData(stopCtx, src, dst, "k", size, time.Now(), false, nil); !errors.Is(err, context.Canceled) {
+			t.Fatalf("expected context.Canceled, got %v", err)
+		}
+		if p, c, a := dst.parts.Load(), dst.completes.Load(), dst.aborts.Load(); p != 1 || c != 0 || a != 1 {
+			t.Fatalf("expected 1 part, 0 complete and 1 abort, got %d parts, %d completes, %d aborts", p, c, a)
+		}
+	})
+
+	t.Run("keep upload with checkpoint", func(t *testing.T) {
+		mem, _ := object.CreateStorage("mem", "", "", "", "")
+		if err := mem.Put(ctx, "k", bytes.NewReader(nil)); err != nil {
+			t.Fatalf("put: %v", err)
+		}
+		src := &zeroStore{mem}
+		dstBase, _ := object.CreateStorage("mem", "", "", "", "")
+		dst := &multipartHookStore{ObjectStorage: dstBase}
+		size := int64(multipartCheckpointThreshold + defaultPartSize)
+		mtime := time.Now()
+		uploads := newWorkerMultipartUploads()
+
+		// the second round resumes the upload kept by the first one
+		for round := int32(1); round <= 2; round++ {
+			stopCtx, cancel := context.WithCancel(context.Background())
+			dst.onUploadPart = cancel
+			_, err := copyData(stopCtx, src, dst, "k", size, mtime, false, uploads)
+			cancel()
+			if !errors.Is(err, context.Canceled) {
+				t.Fatalf("round %d: expected context.Canceled, got %v", round, err)
+			}
+			if p, c, a, cr := dst.parts.Load(), dst.completes.Load(), dst.aborts.Load(), dst.creates.Load(); p != round || c != 0 || a != 0 || cr != 1 {
+				t.Fatalf("round %d: got %d parts, %d completes, %d aborts, %d creates", round, p, c, a, cr)
+			}
+			if uploads.FindMultipartUpload("k", size, mtime) == nil {
+				t.Fatalf("round %d: expected multipart upload to be kept for resume", round)
+			}
+		}
+	})
+
+	t.Run("interrupted object is not failed", func(t *testing.T) {
+		src, _ := object.CreateStorage("mem", "", "", "", "")
+		dstBase, _ := object.CreateStorage("mem", "", "", "", "")
+		if err := src.Put(ctx, "k", bytes.NewReader(make([]byte, 3*defaultPartSize))); err != nil {
+			t.Fatalf("put: %v", err)
+		}
+		syncCtx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		dst := &multipartHookStore{ObjectStorage: dstBase, onUploadPart: cancel}
+
+		cfg := &Config{Threads: 1, ListThreads: 1, MaxSize: math.MaxInt64, Limit: -1, Quiet: true}
+		if err := Sync(syncCtx, src, dst, cfg); !errors.Is(err, context.Canceled) {
+			t.Fatalf("expected context.Canceled, got %v", err)
+		}
+		if n := failed.Current(); n != 0 {
+			t.Fatalf("expected no failed objects, got %d", n)
+		}
+	})
 }
 
 type failDelimiterListStore struct {

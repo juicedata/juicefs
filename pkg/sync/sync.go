@@ -886,7 +886,7 @@ func choosePartSize(upload *object.MultipartUpload, size int64) int64 {
 	return partSize
 }
 
-func doCopyRange(src, dst object.ObjectStorage, key string, off, size int64, upload *object.MultipartUpload, num int, abort chan struct{}, calChksum bool) (*object.Part, uint32, error) {
+func doCopyRange(stopCtx context.Context, src, dst object.ObjectStorage, key string, off, size int64, upload *object.MultipartUpload, num int, abort chan struct{}, calChksum bool) (*object.Part, uint32, error) {
 	select {
 	case <-abort:
 		return nil, 0, fmt.Errorf("aborted")
@@ -894,6 +894,9 @@ func doCopyRange(src, dst object.ObjectStorage, key string, off, size int64, upl
 		defer func() {
 			<-concurrent
 		}()
+	}
+	if err := stopCtx.Err(); err != nil {
+		return nil, 0, err
 	}
 
 	limits := dst.Limits()
@@ -960,7 +963,7 @@ func doCopyRange(src, dst object.ObjectStorage, key string, off, size int64, upl
 	return part, tmpChksum, err
 }
 
-func doCopyMultiple(src, dst object.ObjectStorage, key string, size int64, mtime time.Time, upload *object.MultipartUpload, calChksum bool, uploads multipartUploads) (uint32, error) {
+func doCopyMultiple(stopCtx context.Context, src, dst object.ObjectStorage, key string, size int64, mtime time.Time, upload *object.MultipartUpload, calChksum bool, uploads multipartUploads) (uint32, error) {
 	limits := dst.Limits()
 	if size > limits.MaxPartSize*int64(upload.MaxCount) {
 		return 0, fmt.Errorf("object size %d is too large to copy", size)
@@ -997,7 +1000,7 @@ func doCopyMultiple(src, dst object.ObjectStorage, key string, size int64, mtime
 		go func(num int) {
 			var copyErr error
 			var chksum uint32
-			parts[num], chksum, copyErr = doCopyRange(src, dst, key, int64(num)*partSize, sz, upload, num, abort, calChksum)
+			parts[num], chksum, copyErr = doCopyRange(stopCtx, src, dst, key, int64(num)*partSize, sz, upload, num, abort, calChksum)
 			chksums[num] = chksumWithSz{chksum, sz}
 			if copyErr == nil {
 				if state != nil {
@@ -1008,10 +1011,11 @@ func doCopyMultiple(src, dst object.ObjectStorage, key string, size int64, mtime
 		}(i)
 	}
 
+	// wait for all parts so that in-flight ones are recorded before the upload is kept or aborted
 	for i := 0; i < n; i++ {
-		if err = <-errs; err != nil {
+		if e := <-errs; e != nil && err == nil {
+			err = e
 			close(abort)
-			break
 		}
 	}
 	if err == nil {
@@ -1024,7 +1028,7 @@ func doCopyMultiple(src, dst object.ObjectStorage, key string, size int64, mtime
 			dst.AbortUpload(ctx, key, upload.UploadID)
 			uploads.FinishMultipartUpload(key)
 		}
-		return 0, fmt.Errorf("multipart: %s", err)
+		return 0, fmt.Errorf("multipart: %w", err)
 	}
 	if uploads != nil {
 		uploads.FinishMultipartUpload(key)
@@ -1041,10 +1045,12 @@ func doCopyMultiple(src, dst object.ObjectStorage, key string, size int64, mtime
 }
 
 func CopyData(src, dst object.ObjectStorage, key string, size int64, calChksum bool) (uint32, error) {
-	return copyData(src, dst, key, size, time.Time{}, calChksum, nil)
+	return copyData(context.Background(), src, dst, key, size, time.Time{}, calChksum, nil)
 }
 
-func copyData(src, dst object.ObjectStorage, key string, size int64, mtime time.Time, calChksum bool, uploads multipartUploads) (uint32, error) {
+// copyData stops scheduling new parts of a multipart upload once stopCtx is cancelled,
+// while in-flight requests keep using the background ctx and run to completion.
+func copyData(stopCtx context.Context, src, dst object.ObjectStorage, key string, size int64, mtime time.Time, calChksum bool, uploads multipartUploads) (uint32, error) {
 	start := time.Now()
 	var err error
 	var srcChksum uint32
@@ -1062,8 +1068,8 @@ func copyData(src, dst object.ObjectStorage, key string, size int64, mtime time.
 			upload = uploads.FindMultipartUpload(key, size, mtime)
 		}
 		if upload != nil {
-			srcChksum, err = doCopyMultiple(src, dst, key, size, mtime, upload, calChksum, uploads)
-			if err != nil {
+			srcChksum, err = doCopyMultiple(stopCtx, src, dst, key, size, mtime, upload, calChksum, uploads)
+			if err != nil && stopCtx.Err() == nil {
 				dst.AbortUpload(ctx, key, upload.UploadID)
 				uploads.FinishMultipartUpload(key)
 				upload = nil
@@ -1071,7 +1077,7 @@ func copyData(src, dst object.ObjectStorage, key string, size int64, mtime time.
 		}
 		if upload == nil {
 			if upload, err = dst.CreateMultipartUpload(ctx, key); err == nil {
-				srcChksum, err = doCopyMultiple(src, dst, key, size, mtime, upload, calChksum, uploads)
+				srcChksum, err = doCopyMultiple(stopCtx, src, dst, key, size, mtime, upload, calChksum, uploads)
 			} else if err == utils.ErrNotSUP {
 				err = try(3, func() (err error) {
 					srcChksum, err = doCopySingle(src, dst, key, size, calChksum)
@@ -1082,7 +1088,7 @@ func copyData(src, dst object.ObjectStorage, key string, size int64, mtime time.
 					upload, err = dst.CreateMultipartUpload(ctx, key)
 					return err
 				}); err == nil {
-					srcChksum, err = doCopyMultiple(src, dst, key, size, mtime, upload, calChksum, uploads)
+					srcChksum, err = doCopyMultiple(stopCtx, src, dst, key, size, mtime, upload, calChksum, uploads)
 				}
 			}
 		}
@@ -1090,6 +1096,8 @@ func copyData(src, dst object.ObjectStorage, key string, size int64, mtime time.
 
 	if err == nil {
 		logger.Debugf("Copied data of %s (%d bytes) in %s", key, size, time.Since(start))
+	} else if errors.Is(err, context.Canceled) {
+		logger.Infof("Stopped copying data of %s in %s: %s", key, time.Since(start), err)
 	} else {
 		if _, e := src.Head(ctx, key); os.IsNotExist(e) {
 			logger.Debugf("Head src %s: %s", key, err)
@@ -1229,7 +1237,12 @@ func worker(ctx context.Context, tasks chan object.Object, src, dst object.Objec
 					logger.Errorf("copy link %s failed: %s", key, err)
 				}
 			} else {
-				srcChksum, err = copyData(src, dst, key, obj.Size(), obj.Mtime(), config.CheckAll || config.CheckNew, uploads)
+				srcChksum, err = copyData(ctx, src, dst, key, obj.Size(), obj.Mtime(), config.CheckAll || config.CheckNew, uploads)
+			}
+			if errors.Is(err, context.Canceled) {
+				// keep it pending in the checkpoint, so it will be resumed by the next run
+				done()
+				continue
 			}
 			if errors.Is(err, utils.ErrExtlink) {
 				logger.Warnf("Skip external link %s: %s", key, err)
