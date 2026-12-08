@@ -438,6 +438,8 @@ If `--traffic-control-url` is set without `--bwlimit`, there is no local fallbac
 
 When using `sync` to transfer large files, the progress bar might move slowly or get stuck. If this happens, you can observe the progress using other methods.
 
+When a copy using parallel downloads fails, `sync` releases the concurrency slots held by unread prefetched data so eligible retries and other copies can continue.
+
 `sync` is designed for scenarios involving a large number of files. Its progress bar only updates when a file has been transferred. In a large file scenario, each file is transferred slowly, so the progress bar updates infrequently or even appears stuck. This is worse for destinations without multipart upload support (such as `file`, `sftp`, and `jfs` schemes), where each file uses a single copy task. SFTP uploads still pipeline multiple write requests within that task to reduce the impact of network latency.
 
 If you notice the progress bar is not changing, use the methods below for monitoring and troubleshooting:

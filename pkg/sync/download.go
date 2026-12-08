@@ -33,6 +33,7 @@ type parallelDownloader struct {
 	fsize      int64
 	blockSize  int64
 	concurrent chan int
+	done       chan struct{}
 	buffers    map[int64]*[]byte
 	off        int64
 	err        error
@@ -61,7 +62,14 @@ var downloadBufPool = sync.Pool{
 
 func (r *parallelDownloader) download() {
 	for off := int64(0); off < r.fsize; off += r.blockSize {
-		r.concurrent <- 1
+		if r.hasErr() {
+			return
+		}
+		select {
+		case r.concurrent <- 1:
+		case <-r.done:
+			return
+		}
 		go func(off int64) {
 			var size = r.blockSize
 			if off+r.blockSize > r.fsize {
@@ -121,9 +129,10 @@ func (r *parallelDownloader) Read(b []byte) (int, error) {
 		r.notify.Wait()
 	}
 	p := r.buffers[off]
+	err := r.err
 	r.Unlock()
 	if p == nil {
-		return 0, r.err
+		return 0, err
 	}
 	n := copy(b, (*p)[r.off-off:])
 	r.off += int64(n)
@@ -143,8 +152,13 @@ func (r *parallelDownloader) Read(b []byte) (int, error) {
 func (r *parallelDownloader) Close() {
 	r.Lock()
 	defer r.Unlock()
+	if r.buffers == nil {
+		return
+	}
+	close(r.done)
 	for _, p := range r.buffers {
 		downloadBufPool.Put(p)
+		<-r.concurrent
 	}
 	r.buffers = nil
 	if r.err == nil {
@@ -162,6 +176,7 @@ func newParallelDownloader(store object.ObjectStorage, key string, size int64, b
 		fsize:      size,
 		blockSize:  bSize,
 		concurrent: concurrent,
+		done:       make(chan struct{}),
 		buffers:    make(map[int64]*[]byte),
 	}
 	down.notify = sync.NewCond(down)
