@@ -1713,6 +1713,60 @@ func TestSyncContextCancelSavesCheckpoint(t *testing.T) {
 	}
 }
 
+func TestSyncCancelBeforeParentPrefixHasPendingKeys(t *testing.T) {
+	src, _ := object.CreateStorage("mem", "", "", "", "")
+	dstBase, _ := object.CreateStorage("mem", "", "", "", "")
+	// enough sub-directories to need several listing pages, so the cancel lands before the root listing is done
+	var keys []string
+	for i := 0; i < 3*maxResults; i++ {
+		keys = append(keys, fmt.Sprintf("d%04d/f", i))
+	}
+	keys = append(keys, "root-file")
+	for _, key := range keys {
+		if err := src.Put(ctx, key, bytes.NewReader([]byte("x"))); err != nil {
+			t.Fatalf("put %s: %v", key, err)
+		}
+	}
+
+	syncCtx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	var puts atomic.Int32
+	dst := &hookPutStore{
+		ObjectStorage: dstBase,
+		onPut: func(key string) {
+			if !strings.HasPrefix(key, checkpointPrefix) && puts.Add(1) == 1 {
+				cancel()
+			}
+		},
+	}
+	cfg := &Config{
+		Threads:            1,
+		ListThreads:        4,
+		ListDepth:          1,
+		MaxSize:            math.MaxInt64,
+		Limit:              -1,
+		Quiet:              true,
+		EnableCheckpoint:   true,
+		CheckpointInterval: time.Hour,
+	}
+	if err := Sync(syncCtx, src, dst, cfg); !errors.Is(err, context.Canceled) {
+		t.Fatalf("expected context.Canceled, got %v", err)
+	}
+
+	if err := Sync(ctx, src, dstBase, cfg); err != nil {
+		t.Fatalf("resume Sync: %v", err)
+	}
+	var missing int
+	for _, key := range keys {
+		if _, err := dstBase.Head(ctx, key); err != nil {
+			missing++
+		}
+	}
+	if missing > 0 {
+		t.Fatalf("expected all objects to be synced after resume, %d of %d are missing", missing, len(keys))
+	}
+}
+
 type zeroReader struct{}
 
 func (zeroReader) Read(p []byte) (int, error) {

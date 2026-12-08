@@ -2145,6 +2145,9 @@ func startProducer(ctx context.Context, tasks chan<- object.Object, src, dst obj
 	defer func() {
 		<-config.concurrentList
 	}()
+	// register the prefix before listing, otherwise a checkpoint saved before its first pending key
+	// only has the discovered child prefixes, and the rest of this prefix is skipped on resume
+	checkpointMgr.RegisterChildPrefix(prefix, listDepth)
 	if config.Limit == 1 && len(config.rules) == 0 {
 		if produceSingleObject(ctx, tasks, src, dst, prefix, config, checkpointMgr) == nil {
 			return nil
