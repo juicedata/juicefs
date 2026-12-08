@@ -11,8 +11,8 @@ suite.
 
 | Job | What it does | Fails on |
 |-----|--------------|----------|
-| govulncheck | Known CVEs reachable from our code | Findings missing from `govulncheck-baseline.txt` |
-| gosec | High-signal rules only (see `GOSEC_RULES`) | Findings exceeding per-`(rule, file)` counts in `gosec-baseline.txt` |
+| govulncheck | Known CVEs reachable from our code | Findings missing from `govulncheck-baseline.txt`, or an empty/truncated report |
+| gosec | High-signal rules only (see `GOSEC_RULES`) | Findings exceeding per-`(rule, file)` counts in `gosec-baseline.txt`, or a report with package load errors / no scanned files |
 | regression | `TestSecurity*` tests and checked-in fuzz corpora (with `-race`) | Any failure or data race |
 | fuzz | Every `Fuzz*` target (nightly / manual `workflow_dispatch`), corpus cached across runs | Any invariant violation or panic |
 
@@ -22,6 +22,13 @@ Regenerate a baseline after fixing or accepting findings:
 python3 .github/scripts/security/check_baseline.py gosec gosec.json .github/scripts/security/gosec-baseline.txt --update
 python3 .github/scripts/security/check_baseline.py govulncheck govulncheck.json .github/scripts/security/govulncheck-baseline.txt --update
 ```
+
+Baseline maintenance: entries are keyed by OSV ID (govulncheck) and by
+`(rule, file)` count (gosec), so unrelated edits do not churn them. Entries that
+are no longer reported do not fail the build, but are listed in the job summary
+and annotated as a warning; remove them with `--update` in the same PR that
+fixes the finding, so the baseline only ever shrinks. `check_baseline.py` has
+unit tests (`check_baseline_test.py`) that run in the gosec job.
 
 ## Where the tests live
 

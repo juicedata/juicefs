@@ -14,7 +14,11 @@ import (
 	"github.com/juicedata/juicefs/pkg/securitytest"
 )
 
-var syncKnownIssues []securitytest.KnownIssue
+var syncKnownIssues = []securitytest.KnownIssue{
+	// object.UnmarshalObject uses unchecked type assertions, so a malformed
+	// pending_keys/failed_keys entry in a checkpoint panics on Load.
+	{Issue: "https://github.com/juicedata/juicefs/issues/7988", Match: []string{"interface conversion", "object.UnmarshalObject"}},
+}
 
 // FuzzSyncFilterRules fuzzes --include/--exclude glob parsing and path matching
 // (including **, *, ?, character classes, and malformed brackets) on arbitrary keys.

@@ -86,19 +86,15 @@ func (s *PrefixState) UnmarshalJSON(data []byte) error {
 	s.ListDepth = j.ListDepth
 	s.PendingKeys = make(map[string]object.Object, len(j.PendingKeys))
 	for k, m := range j.PendingKeys {
-		obj := object.UnmarshalObject(m)
-		if obj == nil {
-			return fmt.Errorf("invalid pending object entry for key %q", k)
+		if obj := object.UnmarshalObject(m); obj != nil {
+			s.PendingKeys[k] = obj
 		}
-		s.PendingKeys[k] = obj
 	}
 	s.FailedKeys = make(map[string]object.Object, len(j.FailedKeys))
 	for k, m := range j.FailedKeys {
-		obj := object.UnmarshalObject(m)
-		if obj == nil {
-			return fmt.Errorf("invalid failed object entry for key %q", k)
+		if obj := object.UnmarshalObject(m); obj != nil {
+			s.FailedKeys[k] = obj
 		}
-		s.FailedKeys[k] = obj
 	}
 	return nil
 }

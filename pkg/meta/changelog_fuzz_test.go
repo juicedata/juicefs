@@ -69,16 +69,20 @@ func openReplayerFromTemplate(tb testing.TB, srcBytes, dstBytes []byte) (*Replay
 		_ = src.Shutdown()
 		tb.Fatalf("new replayer: %s", err)
 	}
+	// Replayer.Close only closes the destination session; also shut down the
+	// destination client so repeated fuzz iterations do not leak its SQL pool
+	// and background goroutines.
+	cleanup := func() {
+		_ = r.Close()
+		_ = r.dst.Shutdown()
+		_ = src.Shutdown()
+	}
 	r.progressLog, err = os.Create(filepath.Join(dir, "progress.log"))
 	if err != nil {
-		_ = r.Close()
-		_ = src.Shutdown()
+		cleanup()
 		tb.Fatalf("create progress log: %s", err)
 	}
-	tb.Cleanup(func() {
-		_ = r.Close()
-		_ = src.Shutdown()
-	})
+	tb.Cleanup(cleanup)
 	return r, r.dst.getBase()
 }
 

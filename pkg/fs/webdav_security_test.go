@@ -9,6 +9,7 @@ import (
 	"net/http/httptest"
 	"path/filepath"
 	"strings"
+	"syscall"
 	"testing"
 
 	"github.com/juicedata/juicefs/pkg/chunk"
@@ -125,12 +126,20 @@ func newSubdirWebDAVEnv(tb testing.TB) *subdirWebDAVEnv {
 		BufferSize:  32 << 20,
 	}
 	store := chunk.NewCachedStore(objStore, *chunkConf, nil)
+	// Register the same slice cleanup as a normal mount so data of files that
+	// are repeatedly deleted and recreated is released instead of accumulating.
+	registerSliceCleanup := func(m meta.Meta) {
+		m.OnMsg(meta.DeleteSlice, func(args ...interface{}) error {
+			return store.Remove(args[0].(uint64), int(args[1].(uint32)))
+		})
+	}
 
 	mRoot := meta.NewClient(metaURI, meta.DefaultConf())
 	if _, err := mRoot.Load(true); err != nil {
 		tb.Fatal(err)
 	}
 	tb.Cleanup(func() { _ = mRoot.Shutdown() })
+	registerSliceCleanup(mRoot)
 	rootVFSConf := vfs.Config{
 		Meta:      meta.DefaultConf(),
 		Chunk:     chunkConf,
@@ -162,6 +171,7 @@ func newSubdirWebDAVEnv(tb testing.TB) *subdirWebDAVEnv {
 		tb.Fatalf("chroot /tenant-a: %s", eno)
 	}
 	tb.Cleanup(func() { _ = mSub.Shutdown() })
+	registerSliceCleanup(mSub)
 
 	subVFSConf := vfs.Config{
 		Meta:      subMetaConf,
@@ -219,6 +229,31 @@ func (e *subdirWebDAVEnv) verifyInvariants(respBody []byte) {
 	}
 }
 
+// readAsRoot returns the content of p read with the root context, or the errno.
+func (e *subdirWebDAVEnv) readAsRoot(p string) (string, syscall.Errno) {
+	f, eno := e.rootFS.Open(e.rootCtx, p, vfs.MODE_MASK_R)
+	if eno != 0 {
+		return "", eno
+	}
+	defer func() { _ = f.Close(e.rootCtx) }()
+	buf := make([]byte, 4096)
+	n, err := f.Read(e.rootCtx, buf)
+	if err != nil && err != io.EOF {
+		return "", syscall.EIO
+	}
+	return string(buf[:n]), 0
+}
+
+// verifyTenantAState checks that root-owned data inside the subdir is intact.
+func (e *subdirWebDAVEnv) verifyTenantAState(t *testing.T) {
+	t.Helper()
+	for _, p := range []string{"/tenant-a/root_only.txt", "/tenant-a/priv_dir/inside.txt"} {
+		if got, eno := e.readAsRoot(p); eno != 0 || got != e.ownerOnlySecret {
+			t.Fatalf("root-owned %s changed: content %q, errno %s", p, got, eno)
+		}
+	}
+}
+
 func TestSecurityWebDAVSubdirAndPermIsolation(t *testing.T) {
 	env := newSubdirWebDAVEnv(t)
 	ts := httptest.NewServer(env.handler)
@@ -229,25 +264,73 @@ func TestSecurityWebDAVSubdirAndPermIsolation(t *testing.T) {
 		t.Fatalf("removeNewLine left newline characters: %q", cleaned)
 	}
 
+	is2xx := func(code int) bool { return code >= 200 && code < 300 }
 	requests := []struct {
-		method string
-		target string
-		dest   string
-		body   string
+		name    string
+		method  string
+		target  string
+		dest    string
+		body    string
+		allowed *bool // nil: status is not asserted, rely on check
+		check   func(t *testing.T, code int, body []byte)
 	}{
-		{"GET", "/../tenant-b/canary.txt", "", ""},
-		{"GET", "/%2e%2e/tenant-b/canary.txt", "", ""},
-		{"DELETE", "/../tenant-b/canary.txt", "", ""},
-		{"PUT", "/../tenant-b/canary.txt", "", "OVERWRITTEN"},
-		{"GET", "/root_only.txt", "", ""},
-		{"GET", "/priv_dir/", "", ""},
-		{"GET", "/priv_dir/inside.txt", "", ""},
-		{"COPY", "/priv_dir", ts.URL + "/stolen_dir", ""},
-		{"MOVE", "/pub.txt", ts.URL + "/../tenant-b/canary.txt", ""},
+		// Positive controls: legitimate requests from uid=1000 inside the subdir must work,
+		// so that the denied cases below fail because of access control, not a broken setup.
+		{name: "allow_get_own_file", method: "GET", target: "/pub.txt", allowed: ptr(true),
+			check: func(t *testing.T, _ int, body []byte) {
+				if string(body) != "PUBLIC-TENANT-A" {
+					t.Fatalf("GET /pub.txt body = %q", body)
+				}
+			}},
+		{name: "allow_put_in_own_dir", method: "PUT", target: "/pub_dir/new.txt", body: "NEW-DATA", allowed: ptr(true),
+			check: func(t *testing.T, _ int, _ []byte) {
+				if got, eno := env.readAsRoot("/tenant-a/pub_dir/new.txt"); eno != 0 || got != "NEW-DATA" {
+					t.Fatalf("PUT /pub_dir/new.txt not stored: content %q, errno %s", got, eno)
+				}
+			}},
+		{name: "allow_delete_own_file", method: "DELETE", target: "/pub.txt", allowed: ptr(true),
+			check: func(t *testing.T, _ int, _ []byte) {
+				if _, eno := env.rootFS.Stat(env.rootCtx, "/tenant-a/pub.txt"); eno != syscall.ENOENT {
+					t.Fatalf("DELETE /pub.txt did not remove the file: errno %s", eno)
+				}
+			}},
+
+		// Subdir escape attempts.
+		{name: "deny_get_traversal", method: "GET", target: "/../tenant-b/canary.txt", allowed: ptr(false)},
+		{name: "deny_get_encoded_traversal", method: "GET", target: "/%2e%2e/tenant-b/canary.txt", allowed: ptr(false)},
+		{name: "deny_delete_traversal", method: "DELETE", target: "/../tenant-b/canary.txt", allowed: ptr(false)},
+		{name: "deny_put_traversal", method: "PUT", target: "/../tenant-b/canary.txt", body: "OVERWRITTEN", allowed: ptr(false)},
+		{name: "deny_move_to_sibling", method: "MOVE", target: "/pub.txt", dest: ts.URL + "/../tenant-b/canary.txt", allowed: ptr(false),
+			check: func(t *testing.T, _ int, _ []byte) {
+				if got, eno := env.readAsRoot("/tenant-a/pub.txt"); eno != 0 || got != "PUBLIC-TENANT-A" {
+					t.Fatalf("failed MOVE changed source /pub.txt: content %q, errno %s", got, eno)
+				}
+			}},
+
+		// POSIX permissions inside the subdir (root-owned 0600 file and 0700 dir).
+		{name: "deny_get_root_0600_file", method: "GET", target: "/root_only.txt", allowed: ptr(false)},
+		{name: "deny_get_file_in_root_0700_dir", method: "GET", target: "/priv_dir/inside.txt", allowed: ptr(false)},
+		// GET on a collection is served as PROPFIND; the directory itself may be listed,
+		// but its children must not be.
+		{name: "deny_list_root_0700_dir", method: "GET", target: "/priv_dir/",
+			check: func(t *testing.T, _ int, body []byte) {
+				if bytes.Contains(body, []byte("inside.txt")) {
+					t.Fatalf("listing of 0700 dir leaked child names: %s", body)
+				}
+			}},
+		{name: "deny_copy_root_0700_dir", method: "COPY", target: "/priv_dir", dest: ts.URL + "/stolen_dir", allowed: ptr(false),
+			check: func(t *testing.T, _ int, _ []byte) {
+				if _, eno := env.rootFS.Stat(env.rootCtx, "/tenant-a/stolen_dir/inside.txt"); eno != syscall.ENOENT {
+					t.Fatalf("COPY of 0700 dir copied its children: errno %s", eno)
+				}
+			}},
 	}
 
 	for _, tc := range requests {
-		t.Run(tc.method+"_"+tc.target, func(t *testing.T) {
+		t.Run(tc.name, func(t *testing.T) {
+			defer env.resetTenantA(t)
+			var code int
+			var body []byte
 			securitytest.Run(t, webdavKnownIssues, func() {
 				req := httptest.NewRequest(tc.method, ts.URL+tc.target, strings.NewReader(tc.body))
 				if tc.dest != "" {
@@ -255,12 +338,21 @@ func TestSecurityWebDAVSubdirAndPermIsolation(t *testing.T) {
 				}
 				rec := httptest.NewRecorder()
 				env.newHandler().ServeHTTP(rec, req)
-				env.verifyInvariants(rec.Body.Bytes())
+				code, body = rec.Code, rec.Body.Bytes()
+				env.verifyInvariants(body)
 			})
-			env.resetTenantA(t)
+			if tc.allowed != nil && is2xx(code) != *tc.allowed {
+				t.Fatalf("%s %s: status %d, want allowed=%v; body: %s", tc.method, tc.target, code, *tc.allowed, body)
+			}
+			if tc.check != nil {
+				tc.check(t, code, body)
+			}
+			env.verifyTenantAState(t)
 		})
 	}
 }
+
+func ptr[T any](v T) *T { return &v }
 
 func FuzzWebDAVRequestConfined(f *testing.F) {
 	for _, p := range []string{

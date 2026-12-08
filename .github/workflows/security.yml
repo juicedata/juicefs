@@ -94,6 +94,8 @@ jobs:
         with:
           go-version: '1.25'
           cache: true
+      - name: Test baseline checker
+        run: python3 -m unittest discover -s .github/scripts/security -p '*_test.py' -v
       - name: gosec
         run: |
           GOTOOLCHAIN=auto go install github.com/securego/gosec/v2/cmd/gosec@${GOSEC_VERSION}

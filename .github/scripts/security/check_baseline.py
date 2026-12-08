@@ -25,29 +25,69 @@ def iter_json_stream(text):
         yield obj
 
 
+class ReportError(Exception):
+    """The scanner report is missing, truncated, or the scan did not cover the code."""
+
+
 def govulncheck_findings(path):
     """Vulnerabilities whose vulnerable symbol is reachable from our code."""
     found = {}
     with open(path) as f:
-        for obj in iter_json_stream(f.read()):
-            finding = obj.get("finding")
-            if not finding or not finding.get("trace"):
-                continue
-            frame = finding["trace"][0]
-            if not frame.get("function"):
-                continue  # module/package-level only, not called
-            osv = finding["osv"]
-            desc = "%s@%s (fixed in %s)" % (
-                frame.get("module", "?"), frame.get("version", "?"),
-                finding.get("fixed_version") or "none")
-            found.setdefault(osv, desc)
+        text = f.read()
+    try:
+        objs = list(iter_json_stream(text))
+    except ValueError as e:
+        raise ReportError("govulncheck report is not a valid JSON stream: %s" % e)
+    # A complete run always starts with a config message; an empty or truncated
+    # report would otherwise look like "no findings".
+    if not any("config" in obj for obj in objs if isinstance(obj, dict)):
+        raise ReportError("govulncheck report has no config message (empty or truncated report)")
+    for obj in objs:
+        finding = obj.get("finding") if isinstance(obj, dict) else None
+        if not finding or not finding.get("trace"):
+            continue
+        frame = finding["trace"][0]
+        if not frame.get("function"):
+            continue  # module/package-level only, not called
+        osv = finding["osv"]
+        desc = "%s@%s (fixed in %s)" % (
+            frame.get("module", "?"), frame.get("version", "?"),
+            finding.get("fixed_version") or "none")
+        found.setdefault(osv, desc)
     return found
+
+
+def load_gosec_report(path):
+    """Load a gosec JSON report and reject reports that did not scan the code.
+
+    gosec runs with -no-fail and still writes a report when packages fail to
+    load or type-check; those packages are silently skipped. Treat such a
+    report as a failure instead of "no new findings".
+    """
+    try:
+        with open(path) as f:
+            data = json.load(f)
+    except ValueError as e:
+        raise ReportError("gosec report is not valid JSON: %s" % e)
+    if not isinstance(data, dict) or "Issues" not in data or "Stats" not in data:
+        raise ReportError("gosec report is missing Issues/Stats (truncated or wrong format)")
+    errors = data.get("Golang errors") or {}
+    if errors:
+        details = []
+        for fpath, errs in sorted(errors.items()):
+            for e in errs or []:
+                details.append("%s:%s: %s" % (fpath, e.get("line", "?"), e.get("error", e)))
+        raise ReportError("gosec could not load %d file(s), they were not scanned:\n  %s" % (
+            len(errors), "\n  ".join(details[:20])))
+    stats = data.get("Stats") or {}
+    if not stats.get("files"):
+        raise ReportError("gosec scanned 0 files")
+    return data
 
 
 def gosec_findings(path, root):
     """Group findings by (rule_id, file) so refactoring a baselined line does not break CI."""
-    with open(path) as f:
-        data = json.load(f)
+    data = load_gosec_report(path)
     found = {}
     for issue in data.get("Issues") or []:
         fpath = os.path.realpath(issue["file"])
@@ -102,15 +142,32 @@ def summary(lines):
             f.write("\n".join(lines) + "\n")
 
 
-def main():
+def warn_stale(tool, baseline, items):
+    """Annotate baseline entries that are no longer reported so they get removed."""
+    if items and os.environ.get("GITHUB_ACTIONS"):
+        print("::warning file=%s::%s baseline has %d stale entr%s; run check_baseline.py --update "
+              "and commit the result to keep the baseline tight" % (
+                  baseline, tool, len(items), "y" if len(items) == 1 else "ies"))
+
+
+def main(argv=None):
     ap = argparse.ArgumentParser()
     ap.add_argument("tool", choices=["govulncheck", "gosec"])
     ap.add_argument("report")
     ap.add_argument("baseline")
     ap.add_argument("--root", default=os.getcwd())
     ap.add_argument("--update", action="store_true", help="rewrite baseline with current findings")
-    args = ap.parse_args()
+    args = ap.parse_args(argv)
+    try:
+        return run(args)
+    except ReportError as e:
+        lines = ["### %s: invalid report" % args.tool, "- %s" % e]
+        print("\n".join(lines), file=sys.stderr)
+        summary(lines)
+        return 2
 
+
+def run(args):
     if args.tool == "govulncheck":
         found = govulncheck_findings(args.report)
         if args.update:
@@ -133,6 +190,7 @@ def main():
             lines.append("- fixed (remove from baseline) `%s`" % k)
         print("\n".join(lines))
         summary(lines)
+        warn_stale("govulncheck", args.baseline, fixed)
         return 1 if new else 0
 
     found = gosec_findings(args.report, os.path.realpath(args.root))
@@ -174,6 +232,7 @@ def main():
     lines.extend(fixed_items)
     print("\n".join(lines))
     summary(lines)
+    warn_stale("gosec", args.baseline, fixed_items)
     return 1 if new_items else 0
 
 

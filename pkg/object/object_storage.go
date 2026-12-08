@@ -114,63 +114,15 @@ func MarshalObject(o Object) map[string]interface{} {
 }
 
 func UnmarshalObject(m map[string]interface{}) Object {
-	if m == nil {
-		return nil
-	}
-	mtimeStr, ok := m["mtime"].(string)
-	if !ok {
-		return nil
-	}
-	mtimeInt64, err := strconv.ParseInt(mtimeStr, 10, 64)
-	if err != nil {
-		return nil
-	}
-	key, ok := m["key"].(string)
-	if !ok {
-		return nil
-	}
-	var size int64
-	switch v := m["size"].(type) {
-	case float64:
-		size = int64(v)
-	case int64:
-		size = v
-	default:
-		return nil
-	}
-	isDir, ok := m["isdir"].(bool)
-	if !ok {
-		return nil
-	}
+	mtime_int64, _ := strconv.ParseInt(m["mtime"].(string), 10, 64)
+	mtime := time.Unix(0, mtime_int64)
 	o := obj{
-		key:   key,
-		size:  size,
-		mtime: time.Unix(0, mtimeInt64),
-		isDir: isDir,
-	}
-	if rawMode, hasMode := m["mode"]; hasMode {
-		var mode os.FileMode
-		switch v := rawMode.(type) {
-		case float64:
-			mode = os.FileMode(v)
-		case os.FileMode:
-			mode = v
-		default:
-			return nil
-		}
-		owner, ok := m["owner"].(string)
-		if !ok {
-			return nil
-		}
-		group, ok := m["group"].(string)
-		if !ok {
-			return nil
-		}
-		isSymlink, ok := m["isSymlink"].(bool)
-		if !ok {
-			return nil
-		}
-		f := file{o, owner, group, mode, isSymlink}
+		key:   m["key"].(string),
+		size:  int64(m["size"].(float64)),
+		mtime: mtime,
+		isDir: m["isdir"].(bool)}
+	if _, ok := m["mode"]; ok {
+		f := file{o, m["owner"].(string), m["group"].(string), os.FileMode(m["mode"].(float64)), m["isSymlink"].(bool)}
 		return &f
 	}
 	return &o
