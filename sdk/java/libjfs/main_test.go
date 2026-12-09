@@ -22,7 +22,11 @@ import (
 	"testing"
 	"unsafe"
 
+	"github.com/juicedata/juicefs/pkg/chunk"
 	"github.com/juicedata/juicefs/pkg/fs"
+	"github.com/juicedata/juicefs/pkg/meta"
+	"github.com/juicedata/juicefs/pkg/vfs"
+	"github.com/prometheus/client_golang/prometheus"
 )
 
 func TestHandleGroupIsolation(t *testing.T) {
@@ -106,5 +110,46 @@ func TestParseCacheMode(t *testing.T) {
 		if got := parseCacheMode(tc.in); got != tc.want {
 			t.Errorf("parseCacheMode(%q) = %04o, want %04o", tc.in, got, tc.want)
 		}
+	}
+}
+
+type rollbackRecordingMeta struct {
+	meta.Meta
+	calls []string
+}
+
+func (m *rollbackRecordingMeta) Name() string { return "recording" }
+
+func (m *rollbackRecordingMeta) FlushSession() {
+	m.calls = append(m.calls, "flush")
+}
+
+func (m *rollbackRecordingMeta) CloseSession() error {
+	m.calls = append(m.calls, "closeSession")
+	return nil
+}
+
+func (m *rollbackRecordingMeta) Shutdown() error {
+	m.calls = append(m.calls, "shutdown")
+	return nil
+}
+
+func TestGetOrCreateGuidMaskRollback(t *testing.T) {
+	rm := &rollbackRecordingMeta{}
+	jfs, err := fs.NewFileSystem(&vfs.Config{
+		Meta:  meta.DefaultConf(),
+		Chunk: &chunk.Config{BlockSize: 4 << 20},
+	}, rm, nil, prometheus.NewRegistry())
+	if err != nil {
+		t.Fatalf("NewFileSystem: %s", err)
+	}
+	h := getOrCreate(t.Name(), "u", "g", "root", "root", javaConf{GuidMask: "invalid"}, func() (*fs.FileSystem, []*metricsPusher) {
+		return jfs, nil
+	})
+	if h != 0 {
+		t.Fatalf("getOrCreate = %d, want 0", h)
+	}
+	if want := []string{"flush", "closeSession", "shutdown"}; !slices.Equal(rm.calls, want) {
+		t.Fatalf("meta calls = %v, want %v", rm.calls, want)
 	}
 }

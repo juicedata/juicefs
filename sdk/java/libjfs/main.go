@@ -452,6 +452,10 @@ func getOrCreate(name, user, groups, superuser, supergroup string, conf javaConf
 		m.mask, err = guidMask(conf.GuidMask, jfs.Meta().Name())
 		if err != nil {
 			logger.Errorf("invalid configuration: %s", err)
+			_ = jfs.Close()
+			if jm := jfs.Meta(); jm != nil {
+				_ = jm.Shutdown()
+			}
 			return 0
 		}
 		for _, p := range pushers {
@@ -717,12 +721,25 @@ func jfs_init(credentialPtr uintptr, count int32, cname, cjsonConf, cuser, group
 		metaConf.Heartbeat = utils.Duration(jConf.Heartbeat)
 		metaConf.SessionTimeout = utils.Duration(jConf.SessionTimeout)
 		m := meta.NewClient(jConf.MetaURL, metaConf)
+		ok := false
+		var sessionStarted bool
+		var jfs *fs.FileSystem
+		defer func() {
+			if ok {
+				return
+			}
+			if jfs != nil {
+				_ = jfs.Close()
+			} else if sessionStarted {
+				_ = m.CloseSession()
+			}
+			_ = m.Shutdown()
+		}()
 		format, err := m.Load(true)
 		if err != nil {
 			logger.Errorf("load setting: %s", err)
 			return nil, nil
 		}
-		formats[name] = format
 		var registerer prometheus.Registerer
 		var registry *prometheus.Registry
 		var pushers []*metricsPusher
@@ -844,6 +861,7 @@ func jfs_init(credentialPtr uintptr, count int32, cname, cjsonConf, cuser, group
 			tierID := args[2].(uint8)
 			return vfs.Compact(chunkConf, store, slices, id, tierID)
 		})
+		sessionStarted = true
 		err = m.NewSession(!jConf.NoSession)
 		if err != nil {
 			logger.Errorf("new session: %s", err)
@@ -874,13 +892,7 @@ func jfs_init(credentialPtr uintptr, count int32, cname, cjsonConf, cuser, group
 			BackupMeta:      utils.Duration(jConf.BackupMeta),
 			BackupSkipTrash: jConf.BackupSkipTrash,
 		}
-		if !jConf.ReadOnly && !jConf.NoSession && !jConf.NoBGJob && conf.BackupMeta > 0 {
-			go vfs.Backup(m, blob, conf.BackupMeta, conf.BackupSkipTrash)
-		}
-		if !jConf.NoUsageReport && !jConf.NoSession {
-			go usage.ReportUsage(m, "java-sdk "+version.Version())
-		}
-		jfs, err := fs.NewFileSystem(conf, m, store, registry)
+		jfs, err = fs.NewFileSystem(conf, m, store, registry)
 		if err != nil {
 			logger.Errorf("Initialize failed: %s", err)
 			return nil, nil
@@ -917,6 +929,14 @@ func jfs_init(credentialPtr uintptr, count int32, cname, cjsonConf, cuser, group
 				return nil, nil
 			}
 		}
+		formats[name] = format
+		if !jConf.ReadOnly && !jConf.NoSession && !jConf.NoBGJob && conf.BackupMeta > 0 {
+			go vfs.Backup(m, blob, conf.BackupMeta, conf.BackupSkipTrash)
+		}
+		if !jConf.NoUsageReport && !jConf.NoSession {
+			go usage.ReportUsage(m, "java-sdk "+version.Version())
+		}
+		ok = true
 		return jfs, pushers
 	})
 }
