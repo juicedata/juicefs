@@ -126,6 +126,13 @@ func TestLibjfsInitConfig(t *testing.T) {
 	if f, err := strconv.ParseFloat(j.FreeSpace, 64); err != nil || f != conf.FreeSpaceRatio {
 		t.Errorf("freeSpace: %q", j.FreeSpace)
 	}
+	for mode, want := range map[fs.FileMode]uint64{0644: 0644, 0640: 0640} {
+		conf.CacheMode = mode
+		s := conf.libjfsInitConfig("").CacheMode
+		if got, err := strconv.ParseUint(s, 8, 32); err != nil || got != want {
+			t.Errorf("cacheMode of %v: %q, want %o", mode, s, want)
+		}
+	}
 	if j.MetaURL != "sqlite3://x.db" || !j.AutoCreate || j.CacheFullBlock || j.MaxDownloads != 200 ||
 		j.Caller != 1 || j.UsageTag != "go-sdk" || j.MaxDeletes != conf.MaxDeletes {
 		t.Errorf("libjfsInitConfig: %+v", j)

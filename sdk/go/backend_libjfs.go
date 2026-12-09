@@ -140,6 +140,7 @@ type libjfsInitConfig struct {
 	BackupSkipTrash   bool   `json:"backupSkipTrash"`
 	Heartbeat         string `json:"heartbeat"`
 	CacheDir          string `json:"cacheDir"`
+	CacheMode         string `json:"cacheMode"`
 	CacheSize         string `json:"cacheSize"`
 	FreeSpace         string `json:"freeSpace"`
 	AutoCreate        bool   `json:"autoCreate"`
@@ -195,6 +196,7 @@ func (c *Config) libjfsInitConfig(metaURL string) *libjfsInitConfig {
 		BackupSkipTrash:   c.BackupSkipTrash,
 		Heartbeat:         dur(c.Heartbeat),
 		CacheDir:          c.CacheDir,
+		CacheMode:         strconv.FormatUint(uint64(c.CacheMode), 8),
 		CacheSize:         bytes(c.CacheSize),
 		FreeSpace:         strconv.FormatFloat(c.FreeSpaceRatio, 'g', -1, 64),
 		AutoCreate:        true,

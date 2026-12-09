@@ -467,6 +467,9 @@ func (c *Config) chunkConfig(format *meta.Format) *chunk.Config {
 		BufferSize:        c.BufferSize,
 		Readahead:         int(c.MaxReadahead),
 	}
+	if conf.CacheMode == 0 {
+		conf.CacheMode = 0644
+	}
 	if conf.UploadLimit == 0 {
 		conf.UploadLimit = format.UploadLimit * 1e6 / 8
 	}
