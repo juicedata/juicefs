@@ -1,0 +1,230 @@
+name: security
+
+# Runs deterministic security scans and regression tests on PRs and pushes touching Go code,
+# dependencies, or security checks; runs short fuzzing on PRs that touch fuzz tests/corpora/infra,
+# and extended random fuzzing nightly and via workflow_dispatch.
+on:
+  push:
+    branches:
+      - 'main'
+      - 'release-**'
+      - 'ci/**'
+    paths:
+      - '**.go'
+      - 'go.mod'
+      - 'go.sum'
+      - '**/testdata/fuzz/**'
+      - '.github/workflows/security.yml'
+      - '.github/scripts/security/**'
+  pull_request:
+    types: [opened, synchronize, reopened, ready_for_review]
+    branches:
+      - 'main'
+      - 'release-**'
+    paths:
+      - '**.go'
+      - 'go.mod'
+      - 'go.sum'
+      - '**/testdata/fuzz/**'
+      - '.github/workflows/security.yml'
+      - '.github/scripts/security/**'
+  schedule:
+    - cron: '0 18 * * *'
+  workflow_dispatch:
+    inputs:
+      fuzztime:
+        description: "Fuzzing time per target"
+        required: false
+        default: "15m"
+
+concurrency:
+  group: ${{ github.workflow }}-pr-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+permissions:
+  contents: read
+
+env:
+  GOVULNCHECK_VERSION: v1.9.0
+  GOSEC_VERSION: v2.30.0
+  # High-signal gosec rules only: taint-based command injection / path traversal / SSRF,
+  # disabled TLS verification, exposed pprof, unbounded decompression, HTTP servers without timeouts.
+  GOSEC_RULES: G108,G110,G112,G114,G402,G407,G702,G703,G704
+  # security enables the *_security_test.go / *_fuzz_test.go files (excluded from unittests.yml).
+  TEST_TAGS: security
+  # Tests may patch small (inlinable) functions; disable inlining for consistency.
+  TEST_GCFLAGS: all=-l
+
+jobs:
+  govulncheck:
+    if: "!github.event.pull_request.draft"
+    timeout-minutes: 30
+    # Whole-program call-graph analysis across all backends peaks above standard runner memory.
+    runs-on: ubuntu-24.04-4-cores
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version: '1.25'
+          cache: true
+      - name: govulncheck
+        run: |
+          GOTOOLCHAIN=auto go install golang.org/x/vuln/cmd/govulncheck@${GOVULNCHECK_VERSION}
+          $(go env GOPATH)/bin/govulncheck -format json . ./cmd/... ./pkg/... ./sdk/go/... > govulncheck.json
+          python3 .github/scripts/security/check_baseline.py govulncheck govulncheck.json .github/scripts/security/govulncheck-baseline.txt
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: govulncheck-report
+          path: govulncheck.json
+      - name: Send Slack Notification
+        if: failure() && (github.event_name == 'schedule' || (github.event_name == 'push' && !startsWith(github.ref_name, 'ci/')))
+        uses: juicedata/slack-notify-action@main
+        with:
+          channel-id: "${{ secrets.SLACK_CHANNEL_ID_FOR_JUICEFS_CE_CI_NOTIFY }}"
+          slack_bot_token: "${{ secrets.SLACK_BOT_TOKEN }}"
+          workflow_name: ${{ github.workflow }}
+
+  gosec:
+    if: "!github.event.pull_request.draft"
+    timeout-minutes: 30
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version: '1.25'
+          cache: true
+      - name: Test baseline checker
+        run: python3 -m unittest discover -s .github/scripts/security -p '*_test.py' -v
+      - name: gosec
+        run: |
+          GOTOOLCHAIN=auto go install github.com/securego/gosec/v2/cmd/gosec@${GOSEC_VERSION}
+          $(go env GOPATH)/bin/gosec -quiet -include=${GOSEC_RULES} -no-fail -fmt json -out gosec.json . ./cmd/... ./pkg/... ./sdk/go/...
+          python3 .github/scripts/security/check_baseline.py gosec gosec.json .github/scripts/security/gosec-baseline.txt
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: gosec-report
+          path: gosec.json
+      - name: Send Slack Notification
+        if: failure() && (github.event_name == 'schedule' || (github.event_name == 'push' && !startsWith(github.ref_name, 'ci/')))
+        uses: juicedata/slack-notify-action@main
+        with:
+          channel-id: "${{ secrets.SLACK_CHANNEL_ID_FOR_JUICEFS_CE_CI_NOTIFY }}"
+          slack_bot_token: "${{ secrets.SLACK_BOT_TOKEN }}"
+          workflow_name: ${{ github.workflow }}
+
+  # Security regression tests (TestSecurity*) and the checked-in fuzz corpora.
+  regression:
+    if: "!github.event.pull_request.draft"
+    timeout-minutes: 30
+    runs-on: ubuntu-24.04
+    outputs:
+      targets: ${{ steps.list.outputs.targets }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: ${{ github.event_name == 'pull_request' && 2 || 1 }}
+      - uses: actions/setup-go@v5
+        with:
+          go-version: '1.25'
+          cache: true
+      - name: List security tests and fuzz targets
+        id: list
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          BASE_REF: ${{ github.base_ref }}
+        run: |
+          all_targets=$(grep -rHoE --include='*_test.go' '^func Fuzz[A-Za-z0-9_]+\(f \*testing\.F\)' cmd pkg sdk \
+            | sed -E 's#^(.*)/([^/]+_test\.go):func (Fuzz[A-Za-z0-9_]+).*#{"file":"\1/\2","pkg":"./\1","target":"\3"}#' \
+            | jq -sc .)
+          if [ "$EVENT_NAME" = "schedule" ] || [ "$EVENT_NAME" = "workflow_dispatch" ]; then
+            targets=$(echo "$all_targets" | jq -c 'map({pkg, target})')
+          elif [ "$EVENT_NAME" = "pull_request" ]; then
+            if git rev-parse --verify --quiet HEAD^2 >/dev/null; then
+              changed=$(git diff --name-only HEAD^1 HEAD)
+            else
+              git fetch --no-tags --unshallow origin 2>/dev/null || true
+              git fetch --no-tags origin "$BASE_REF"
+              changed=$(git diff --name-only FETCH_HEAD...HEAD)
+            fi
+            echo "PR changed files:"
+            printf '%s\n' "$changed"
+            if printf '%s\n' "$changed" | grep -qE '^(\.github/workflows/security\.yml|pkg/securitytest/)'; then
+              targets=$(echo "$all_targets" | jq -c 'map({pkg, target})')
+            else
+              targets=$(printf '%s\n' "$changed" | jq -Rsc --argjson all "$all_targets" '
+                split("\n") | map(select(length > 0)) as $files |
+                [ $all[] |
+                  ((.pkg | ltrimstr("./")) + "/testdata/fuzz/" + .target + "/") as $corpus |
+                  select(
+                    (.file as $f | $files | index($f) != null) or
+                    ([ $files[] | select(startswith($corpus)) ] | length > 0)
+                  ) | {pkg, target}
+                ] | unique
+              ')
+            fi
+          else
+            targets='[]'
+          fi
+          echo "targets=$targets" >> "$GITHUB_OUTPUT"
+          pkgs=$(grep -rlE --include='*_test.go' '^func (TestSecurity|Fuzz)[A-Za-z0-9_]*\(' cmd pkg sdk \
+            | xargs -n1 dirname | sort -u | sed 's#^#./#' | tr '\n' ' ')
+          echo "pkgs=$pkgs" >> "$GITHUB_OUTPUT"
+          echo "selected fuzz targets: $targets"
+          echo "packages: $pkgs"
+      - name: Run security regression tests
+        run: |
+          set -o pipefail  # keep go test's exit status through tee
+          go test ${{ steps.list.outputs.pkgs }} -race -tags ${TEST_TAGS} -gcflags=${TEST_GCFLAGS} -count=1 -v \
+            -run '^(TestSecurity|Fuzz)' 2>&1 | tee regression.log
+          # Surface tracked-but-unfixed issues in the job summary.
+          { echo "### Known unfixed security issues (skipped)"; grep -E 'known issue' regression.log | sort -u | sed 's/^ */- /'; } >> "$GITHUB_STEP_SUMMARY" || true
+      - name: Send Slack Notification
+        if: failure() && (github.event_name == 'schedule' || (github.event_name == 'push' && !startsWith(github.ref_name, 'ci/')))
+        uses: juicedata/slack-notify-action@main
+        with:
+          channel-id: "${{ secrets.SLACK_CHANNEL_ID_FOR_JUICEFS_CE_CI_NOTIFY }}"
+          slack_bot_token: "${{ secrets.SLACK_BOT_TOKEN }}"
+          workflow_name: ${{ github.workflow }}
+
+  fuzz:
+    needs: regression
+    if: (github.event_name == 'pull_request' || github.event_name == 'schedule' || github.event_name == 'workflow_dispatch') && needs.regression.outputs.targets != '[]'
+    strategy:
+      fail-fast: false
+      matrix:
+        include: ${{ fromJSON(needs.regression.outputs.targets) }}
+    name: fuzz ${{ matrix.target }}
+    timeout-minutes: 60
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version: '1.25'
+          cache: true
+      - name: Restore fuzz corpus
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/go-build/fuzz
+          key: fuzz-corpus-${{ matrix.target }}-${{ github.run_id }}
+          restore-keys: fuzz-corpus-${{ matrix.target }}-
+      - name: Fuzz
+        run: |
+          go test ${{ matrix.pkg }} -tags ${TEST_TAGS} -gcflags=${TEST_GCFLAGS} -run '^$' -fuzz '^${{ matrix.target }}$' \
+            -fuzztime ${{ inputs.fuzztime || (github.event_name == 'pull_request' && '3m') || '15m' }}
+      - name: Upload failing input
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: fuzz-crasher-${{ matrix.target }}
+          path: '**/testdata/fuzz/${{ matrix.target }}/'
+      - name: Send Slack Notification
+        if: failure() && (github.event_name == 'schedule' || (github.event_name == 'push' && !startsWith(github.ref_name, 'ci/')))
+        uses: juicedata/slack-notify-action@main
+        with:
+          channel-id: "${{ secrets.SLACK_CHANNEL_ID_FOR_JUICEFS_CE_CI_NOTIFY }}"
+          slack_bot_token: "${{ secrets.SLACK_BOT_TOKEN }}"
+          workflow_name: ${{ github.workflow }}
