@@ -41,23 +41,11 @@ func getDiskUsage(path string) (uint64, uint64, uint64, uint64) {
 	}
 }
 
-func changeMode(dir string, mode os.FileMode) error {
-	fd, err := syscall.Open(dir, syscall.O_RDONLY|syscall.O_DIRECTORY|syscall.O_NOFOLLOW|syscall.O_CLOEXEC, 0)
-	if err != nil {
-		return err
-	}
-	defer syscall.Close(fd)
-	var sst syscall.Stat_t
-	if err := syscall.Fstat(fd, &sst); err != nil {
-		return err
-	}
+func changeMode(dir string, st os.FileInfo, mode os.FileMode) {
+	sst := st.Sys().(*syscall.Stat_t)
 	if os.Getuid() == int(sst.Uid) {
-		target := uint32(mode.Perm()) | (uint32(sst.Mode) & syscall.S_ISGID)
-		if uint32(sst.Mode)&07777 != target {
-			return syscall.Fchmod(fd, target)
-		}
+		_ = os.Chmod(dir, mode)
 	}
-	return nil
 }
 
 func inRootVolume(dir string) bool {

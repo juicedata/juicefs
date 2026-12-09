@@ -49,6 +49,6 @@ func getDiskUsage(path string) (uint64, uint64, uint64, uint64) {
 	return total, freeBytes, 1, 1
 }
 
-func changeMode(dir string, mode os.FileMode) error { return nil }
+func changeMode(dir string, st os.FileInfo, mode os.FileMode) {}
 
 func inRootVolume(dir string) bool { return false }
