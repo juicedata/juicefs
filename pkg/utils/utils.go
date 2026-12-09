@@ -284,14 +284,22 @@ func Duration(s string) time.Duration {
 	}
 	v, err := strconv.ParseFloat(s, 64)
 	if err == nil {
-		return time.Microsecond * time.Duration(v*1e6)
+		if math.IsNaN(v) || math.IsInf(v, 0) {
+			logger.Warnf("Invalid duration value: %s, setting it to 0", s)
+			return 0
+		}
+		return time.Microsecond * time.Duration(math.Round(v*1e6))
 	}
 
 	err = nil
 	var d time.Duration
+	v = 0
 	p := strings.Index(s, "d")
 	if p >= 0 {
 		v, err = strconv.ParseFloat(s[:p], 64)
+		if err == nil && (math.IsNaN(v) || math.IsInf(v, 0)) {
+			err = fmt.Errorf("non-finite duration: %s", s[:p])
+		}
 	}
 	if err == nil && s[p+1:] != "" {
 		d, err = time.ParseDuration(s[p+1:])
@@ -301,5 +309,5 @@ func Duration(s string) time.Duration {
 		logger.Warnf("Invalid duration value: %s, setting it to 0", s)
 		return 0
 	}
-	return d + time.Hour*time.Duration(v*24)
+	return d + time.Duration(math.Round(v*float64(24*time.Hour)))
 }

@@ -249,3 +249,34 @@ func TestLookupUserGroupBounds(t *testing.T) {
 		}
 	}
 }
+
+func TestDuration(t *testing.T) {
+	cases := []struct {
+		input string
+		want  time.Duration
+	}{
+		{"", 0},
+		{"60", time.Minute},
+		{"0.5", 500 * time.Millisecond},
+		{"2h", 2 * time.Hour},
+		{"1d", 24 * time.Hour},
+		{"1.5d", 36 * time.Hour},
+		{"0.1d", 2*time.Hour + 24*time.Minute},
+		{"0.01d", 14*time.Minute + 24*time.Second},
+		{"1.1d", 26*time.Hour + 24*time.Minute},
+		{"0.1d30m", 2*time.Hour + 54*time.Minute},
+		{"1d2h", 26 * time.Hour},
+		{"invalid", 0},
+		{"d", 0},
+		{"NaN", 0},
+		{"Inf", 0},
+		{"-Inf", 0},
+		{"NaNd", 0},
+		{"Infd", 0},
+	}
+	for _, tc := range cases {
+		if got := Duration(tc.input); got != tc.want {
+			t.Errorf("Duration(%q) = %v, want %v", tc.input, got, tc.want)
+		}
+	}
+}
