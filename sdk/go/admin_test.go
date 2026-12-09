@@ -360,7 +360,6 @@ func TestSummary(t *testing.T) {
 		t.Fatalf("missing: %v", err)
 	}
 	t.Run("file", func(t *testing.T) {
-		t.Skip("P51: pkg/fs reports the root of the summary of a file as a directory")
 		if s := summary("d/a", 0, 1); s.Type != 0 || s.Files != 1 || s.Dirs != 0 {
 			t.Fatalf("file: %+v", s)
 		}
@@ -446,7 +445,6 @@ func TestUserGroupQuota(t *testing.T) {
 	c := newTestClient(t)
 	createFile(t, c, "f")
 	t.Run("check", func(t *testing.T) {
-		t.Skip("P29: CheckQuota(\"\") fails on a volume with files")
 		if _, err := c.CheckQuota("", nil); err != nil {
 			t.Fatal(err)
 		}

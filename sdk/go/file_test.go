@@ -161,9 +161,9 @@ func TestOpenPaths(t *testing.T) {
 		{"lnf/", ro, syscall.ENOTDIR, ""},
 		{"f/x", wo | cr, syscall.ENOTDIR, ""},
 		{"f/", wo | cr, syscall.EISDIR, "P45"},
-		{"new/", wo | cr, syscall.EISDIR, "P45"},
-		{"new/", wo | cr | ex, syscall.EISDIR, "P45"},
-		{"dang/", wo | cr, syscall.EISDIR, "P45"},
+		{"new/", wo | cr, syscall.EISDIR, ""},
+		{"new/", wo | cr | ex, syscall.EISDIR, ""},
+		{"dang/", wo | cr, syscall.EISDIR, ""},
 		{"dang", wo | cr, 0, "P46"},
 		{"dang", wo | cr | ex, syscall.EEXIST, ""},
 		{"lnf", wo | cr | ex, syscall.EEXIST, ""},
@@ -649,10 +649,6 @@ func TestFileChown(t *testing.T) {
 	}
 	if st, _ := c.Stat("f"); st.Sys().(*Stat).Uid != 1000 || st.Sys().(*Stat).Gid != 1001 {
 		t.Fatalf("owner %d:%d", st.Sys().(*Stat).Uid, st.Sys().(*Stat).Gid)
-	}
-	if known := "P42"; known != "" {
-		t.Logf("skip Chown back to the owner at open: known issue %s", known)
-		return
 	}
 	if err := f.Chown(uid, gid); err != nil {
 		t.Fatal(err)
