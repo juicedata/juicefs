@@ -158,7 +158,7 @@ public class JuiceFileSystemImpl extends FileSystem {
 
     void jfs_update_uid_grouping(String name, String uidstr, String grouping);
 
-    int jfs_term(long pid, long h);
+    int jfs_term(long pid, long h, int terminate);
 
     int jfs_open(long pid, long h, String path, @Out ByteBuffer fileLen, int flags);
 
@@ -1987,7 +1987,7 @@ public class JuiceFileSystemImpl extends FileSystem {
       lastFileStatus.clear();
     });
     LOG.debug("close {}({})", name, handle);
-    lib.jfs_term(Thread.currentThread().getId(), handle);
+    lib.jfs_term(Thread.currentThread().getId(), handle, 0);
     if (metricsEnable) {
       JuiceFSInstrumentation.close();
     }
