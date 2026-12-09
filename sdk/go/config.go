@@ -18,6 +18,7 @@ package juicefs
 
 import (
 	"fmt"
+	"io/fs"
 	"strings"
 	"time"
 )
@@ -35,6 +36,7 @@ type Config struct {
 	Heartbeat       time.Duration
 
 	CacheDir            string
+	CacheMode           fs.FileMode
 	CacheSize           uint64
 	FreeSpaceRatio      float64
 	CachePartialOnly    bool
@@ -78,6 +80,7 @@ func DefaultConfig() *Config {
 		BackupMeta:          time.Hour,
 		Heartbeat:           12 * time.Second,
 		CacheDir:            "memory",
+		CacheMode:           0644,
 		CacheSize:           100 << 20,
 		FreeSpaceRatio:      0.1,
 		VerifyCacheChecksum: "extend",
@@ -127,6 +130,9 @@ func (c *Config) validate() error {
 		if f.negative {
 			return fmt.Errorf("invalid config: %s must not be negative", f.name)
 		}
+	}
+	if c.CacheMode&^fs.ModePerm != 0 {
+		return fmt.Errorf("invalid config: CacheMode %v must only contain permission bits", c.CacheMode)
 	}
 	// time.NewTicker panics on a non-positive interval.
 	if c.PushGateway != "" && c.PushInterval == 0 {

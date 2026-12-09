@@ -106,6 +106,7 @@ The table lists the defaults returned by `DefaultConfig()`. Sizes are in bytes a
 | `BackupSkipTrash` | `false` | Skip the files in the trash when backing up the metadata |
 | `Heartbeat` | `12s` | Heartbeat interval for the metadata engine |
 | `CacheDir` | `"memory"` | Local cache directories separated by colons; `"memory"` caches in memory |
+| `CacheMode` | `0644` | File permissions for cached blocks; set to `0600` to allow read/write access only to the owner on multi-user hosts |
 | `CacheSize` | 100 MiB | Size of the read cache |
 | `FreeSpaceRatio` | `0.1` | Minimum free-space ratio for the cache disk |
 | `CachePartialOnly` | `false` | Cache data only for random and small reads |

@@ -105,6 +105,7 @@ c, err := juicefs.New("myjfs", metaURL, conf)
 | `BackupSkipTrash` | `false` | 备份元数据时跳过回收站中的文件 |
 | `Heartbeat` | `12s` | 向元数据引擎发送心跳的间隔 |
 | `CacheDir` | `"memory"` | 本地缓存目录，多个目录用冒号分隔；`"memory"` 表示使用内存缓存 |
+| `CacheMode` | `0644` | 缓存块的文件权限；在多用户主机上如需仅属主可访问可设为 `0600` |
 | `CacheSize` | 100 MiB | 读缓存的容量 |
 | `FreeSpaceRatio` | `0.1` | 缓存盘的最小剩余空间比例 |
 | `CachePartialOnly` | `false` | 只缓存随机读和小块读的数据 |

@@ -135,7 +135,7 @@ class Client(object):
     """A JuiceFS client."""
     def __init__(self, name, meta, *, bucket="", storage_class="", read_only=False, no_session=False, no_bgjob=True,
                  open_cache="0", backup_meta="3600", backup_skip_trash=False, heartbeat="12", session_timeout="0",
-                 cache_dir="memory", cache_size="100M", free_space_ratio="0.1", cache_partial_only=False,
+                 cache_dir="memory", cache_mode="0644", cache_size="100M", free_space_ratio="0.1", cache_partial_only=False,
                  verify_cache_checksum="extend", cache_eviction="2-random", cache_scan_interval="3600", cache_expire="0",
                  writeback=False, buffer_size="300M", prefetch=1, max_readahead="0", upload_limit="0",
                  download_limit="0", max_uploads=20, max_deletes=10, skip_dir_nlink=20, skip_dir_mtime="100ms",
@@ -143,6 +143,8 @@ class Client(object):
                  entry_cache="0s", dir_entry_cache="1s", debug=False, no_usage_report=False, access_log="",
                  push_gateway="", push_interval="10", push_auth="", push_labels="", push_graphite="", push_remote_write="",
                  push_remote_write_auth=""):
+        if isinstance(cache_mode, bool) or not isinstance(cache_mode, (int, str)):
+            raise TypeError(f"cache_mode must be str or int, not {type(cache_mode).__name__}")
         self.lib = JuiceFSLib()
         kwargs = {}
         kwargs["meta"] = meta
@@ -157,6 +159,7 @@ class Client(object):
         kwargs["heartbeat"] = heartbeat
         kwargs["sessionTimeout"] = session_timeout
         kwargs["cacheDir"] = cache_dir
+        kwargs["cacheMode"] = format(cache_mode, "o") if isinstance(cache_mode, int) else cache_mode
         kwargs["cacheSize"] = cache_size
         kwargs["freeSpace"] = free_space_ratio
         kwargs["autoCreate"] = True

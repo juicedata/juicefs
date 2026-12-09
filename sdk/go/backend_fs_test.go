@@ -175,6 +175,10 @@ func TestConfigConversion(t *testing.T) {
 		cc.CacheScanInterval != time.Hour || cc.CacheExpire != 0 || !cc.OSCache {
 		t.Fatalf("chunk cache config: %+v", cc)
 	}
+	conf.CacheMode = 0600
+	if got := conf.chunkConfig(format).CacheMode; got != 0600 {
+		t.Fatalf("custom CacheMode: got %o, want 0600", got)
+	}
 	if cc.MaxUpload != 20 || cc.MaxDownload != 200 || cc.MaxRetries != 10 ||
 		cc.Prefetch != 1 || cc.Writeback || cc.GetTimeout != 5*time.Second ||
 		cc.PutTimeout != 60*time.Second || cc.BufferSize != 300<<20 || cc.Readahead != 32<<20 {

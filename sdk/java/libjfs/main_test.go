@@ -17,6 +17,7 @@
 package main
 
 import (
+	"os"
 	"slices"
 	"testing"
 	"unsafe"
@@ -83,5 +84,27 @@ func TestToBufLargerThan1GiB(t *testing.T) {
 	}
 	if buf[0] != 'h' || buf[len(buf)-1] != 't' {
 		t.Fatalf("buf does not alias the source memory")
+	}
+}
+
+func TestParseCacheMode(t *testing.T) {
+	tests := []struct {
+		in   string
+		want os.FileMode
+	}{
+		{"", 0644},
+		{"0600", 0600},
+		{"600", 0600},
+		{"0640", 0640},
+		{"644", 0644},
+		{"0", 0644},
+		{"01000", 0644},
+		{"invalid", 0644},
+		{"-1", 0644},
+	}
+	for _, tc := range tests {
+		if got := parseCacheMode(tc.in); got != tc.want {
+			t.Errorf("parseCacheMode(%q) = %04o, want %04o", tc.in, got, tc.want)
+		}
 	}
 }

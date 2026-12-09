@@ -361,6 +361,7 @@ type javaConf struct {
 	Heartbeat           string `json:"heartbeat"`
 	SessionTimeout      string `json:"sessionTimeout"`
 	CacheDir            string `json:"cacheDir"`
+	CacheMode           string `json:"cacheMode"`
 	CacheSize           string `json:"cacheSize"`
 	CacheItems          int64  `json:"cacheItems"`
 	FreeSpace           string `json:"freeSpace"`
@@ -415,6 +416,18 @@ func cleanConf(conf javaConf) javaConf {
 	conf.SuperFS = false
 	conf.RootGroup = ""
 	return conf
+}
+
+func parseCacheMode(s string) os.FileMode {
+	if s == "" {
+		return 0644
+	}
+	cm, err := strconv.ParseUint(s, 8, 32)
+	if err != nil || cm == 0 || cm > 0777 {
+		logger.Warnf("Invalid cache-mode %q, using default value 0644", s)
+		return 0644
+	}
+	return os.FileMode(cm)
 }
 
 func getOrCreate(name, user, groups, superuser, supergroup string, conf javaConf, f func() (*fs.FileSystem, []*metricsPusher)) int64 {
@@ -788,7 +801,7 @@ func jfs_init(credentialPtr uintptr, count int32, cname, cjsonConf, cuser, group
 			BlockSize:         format.BlockSize * 1024,
 			Compress:          format.Compression,
 			CacheDir:          jConf.CacheDir,
-			CacheMode:         0644, // all user can read cache
+			CacheMode:         parseCacheMode(jConf.CacheMode),
 			CacheSize:         utils.ParseBytesStr("cache-size", jConf.CacheSize, 'M'),
 			CacheItems:        jConf.CacheItems,
 			FreeSpace:         float32(freeSpaceRatio),

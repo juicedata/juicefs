@@ -17,6 +17,7 @@
 package juicefs
 
 import (
+	"io/fs"
 	"reflect"
 	"strings"
 	"testing"
@@ -35,6 +36,7 @@ func TestDefaultConfig(t *testing.T) {
 		BackupSkipTrash:     false,
 		Heartbeat:           12 * time.Second,
 		CacheDir:            "memory",
+		CacheMode:           0644,
 		CacheSize:           100 << 20,
 		FreeSpaceRatio:      0.1,
 		CachePartialOnly:    false,
@@ -111,6 +113,20 @@ func TestConfigValidate(t *testing.T) {
 		conf.PushLabels = bad
 		if err = conf.validate(); err == nil || !strings.Contains(err.Error(), "push label") {
 			t.Fatalf("PushLabels %q: got %v", bad, err)
+		}
+	}
+	for _, good := range []fs.FileMode{0, 0600, 0640, 0644} {
+		conf = DefaultConfig()
+		conf.CacheMode = good
+		if err = conf.validate(); err != nil {
+			t.Fatalf("CacheMode %v: %s", good, err)
+		}
+	}
+	for _, bad := range []fs.FileMode{fs.ModeDir | 0600, fs.ModeSticky | 0644} {
+		conf = DefaultConfig()
+		conf.CacheMode = bad
+		if err = conf.validate(); err == nil || !strings.Contains(err.Error(), "CacheMode") {
+			t.Fatalf("CacheMode %v: got %v", bad, err)
 		}
 	}
 }
