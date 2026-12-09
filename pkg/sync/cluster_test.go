@@ -93,7 +93,7 @@ func TestCluster(t *testing.T) {
 	// worker
 	conf.Manager = addr
 	mytodo := make(chan object.Object, 100)
-	go fetchJobs(ctx, func() {}, mytodo, &conf, nil)
+	go fetchJobs(mytodo, &conf, nil)
 
 	todo <- &obj{key: "test"}
 	close(todo)
@@ -110,7 +110,7 @@ func TestCluster(t *testing.T) {
 	stop()
 	// drop the keep-alive connection closed by the manager, then ECONNREFUSED makes the worker exit (see sendStats)
 	http.DefaultClient.CloseIdleConnections()
-	if _, _, err := httpRequest(ctx, "http://"+addr+"/stats", nil); !errors.Is(err, syscall.ECONNREFUSED) {
+	if _, err := httpRequest("http://"+addr+"/stats", nil); !errors.Is(err, syscall.ECONNREFUSED) {
 		t.Fatalf("manager should refuse stats after stopped, got %v", err)
 	}
 }
@@ -423,7 +423,7 @@ func TestRetryUnfinished(t *testing.T) {
 	})
 }
 
-func TestClusterCancelSkipsQueuedJobs(t *testing.T) {
+func TestClusterCancelFinishesFetchedBatch(t *testing.T) {
 	src, _ := object.CreateStorage("mem", "", "", "", "")
 	dstBase, _ := object.CreateStorage("mem", "", "", "", "")
 	mgrCfg := &Config{
@@ -438,7 +438,7 @@ func TestClusterCancelSkipsQueuedJobs(t *testing.T) {
 	ckptMgr := NewCheckpointManager(src, dstBase, mgrCfg)
 
 	todo := make(chan object.Object, 20)
-	for i := 0; i < 10; i++ {
+	addJob := func(i int) {
 		key := fmt.Sprintf("k-%02d", i)
 		if err := src.Put(ctx, key, bytes.NewReader([]byte("payload"))); err != nil {
 			t.Fatalf("put %s: %v", key, err)
@@ -449,6 +449,10 @@ func TestClusterCancelSkipsQueuedJobs(t *testing.T) {
 		}
 		ckptMgr.AddPendingKey("", o)
 		todo <- o
+	}
+	// Seed 3 jobs so the first batch blocks fetchJobs on tasks (buffer 1) while k-00 is in flight.
+	for i := 0; i < 3; i++ {
+		addJob(i)
 	}
 
 	mgrCtx, mgrCancel := context.WithCancel(context.Background())
@@ -488,28 +492,32 @@ func TestClusterCancelSkipsQueuedJobs(t *testing.T) {
 	}()
 
 	<-putStarted
+	for i := 3; i < 10; i++ {
+		addJob(i)
+	}
 	mgrCancel()
-	// Wait for worker's periodic /stats (1s) to observe X-Sync-Cancelled before releasing the in-flight Put.
-	time.Sleep(1200 * time.Millisecond)
 	close(putRelease)
 
-	if err := <-workerErrCh; !errors.Is(err, context.Canceled) {
-		t.Fatalf("expected worker Sync to return context.Canceled, got %v", err)
+	if err := <-workerErrCh; err != nil {
+		t.Fatalf("expected worker Sync to finish fetched batch without error, got %v", err)
 	}
-	if n := puts.Load(); n != 1 {
-		t.Fatalf("expected worker to finish only in-flight Put and skip queued batch, got %d Puts", n)
+	if n := puts.Load(); n != 3 {
+		t.Fatalf("expected worker to finish fetched batch of 3 objects, got %d Puts", n)
 	}
-	if _, err := dstBase.Head(ctx, "k-00"); err != nil {
-		t.Fatalf("expected in-flight object k-00 to finish, got err: %v", err)
+	for i := 0; i < 3; i++ {
+		key := fmt.Sprintf("k-%02d", i)
+		if _, err := dstBase.Head(ctx, key); err != nil {
+			t.Fatalf("expected fetched object %q to finish, got err: %v", key, err)
+		}
 	}
-	for i := 1; i < 10; i++ {
+	for i := 3; i < 10; i++ {
 		key := fmt.Sprintf("k-%02d", i)
 		if _, err := dstBase.Head(ctx, key); !os.IsNotExist(err) {
-			t.Fatalf("expected queued object %q to be skipped, got err: %v", key, err)
+			t.Fatalf("expected unfetched object %q to be skipped, got err: %v", key, err)
 		}
 	}
 	unfinished, nFailed := ckptMgr.unfinishedObjects()
-	if nFailed != 0 || len(unfinished) != 9 {
-		t.Fatalf("expected 9 unfinished and 0 failed in manager checkpoint, got %d unfinished, %d failed", len(unfinished), nFailed)
+	if nFailed != 0 || len(unfinished) != 7 {
+		t.Fatalf("expected 7 unfinished and 0 failed in manager checkpoint, got %d unfinished, %d failed", len(unfinished), nFailed)
 	}
 }

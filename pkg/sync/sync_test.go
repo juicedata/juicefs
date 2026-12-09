@@ -38,7 +38,6 @@ import (
 	"time"
 
 	"github.com/juicedata/juicefs/pkg/object"
-	"github.com/juicedata/juicefs/pkg/utils"
 	"github.com/juju/ratelimit"
 )
 
@@ -1921,22 +1920,5 @@ func TestStartProducerDstErrorNoPanic(t *testing.T) {
 	}
 	if err := Sync(ctx, src, dst, cfg); err == nil || !strings.Contains(err.Error(), dstErr.Error()) {
 		t.Fatalf("expected %v, got %v", dstErr, err)
-	}
-}
-
-func TestSendStatsReturnsFalseOnContextDone(t *testing.T) {
-	doneCtx, cancel := context.WithCancel(context.Background())
-	cancel()
-
-	progress := utils.NewProgress(true)
-	skipped = progress.AddCountSpinner("Skipped objects")
-	skippedBytes = progress.AddByteSpinner("Skipped bytes")
-	copied = progress.AddCountSpinner("Copied objects")
-	copiedBytes = progress.AddByteSpinner("Copied bytes")
-	checked, checkedBytes, deleted, failed = nil, nil, nil, nil
-	defer progress.Done()
-
-	if ok, _ := sendStats(doneCtx, "127.0.0.1:1", nil); ok {
-		t.Fatalf("expected sendStats to return false on cancelled context")
 	}
 }

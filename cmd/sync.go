@@ -658,10 +658,13 @@ func doSync(c *cli.Context) error {
 	if baseCtx == nil {
 		baseCtx = context.Background()
 	}
+	signal.Ignore(syscall.SIGPIPE)
+	if config.Manager != "" {
+		return sync.Sync(baseCtx, src, dst, config)
+	}
 	ctx, cancel := context.WithCancel(baseCtx)
 	defer cancel()
 
-	signal.Ignore(syscall.SIGPIPE)
 	sigCh := make(chan os.Signal, 2)
 	signal.Notify(sigCh, syscall.SIGINT, syscall.SIGTERM)
 	done := make(chan struct{})

@@ -2522,21 +2522,9 @@ func Sync(ctx context.Context, src, dst object.ObjectStorage, config *Config) er
 				}
 			}
 		} else {
-			statsCtx := context.Background()
-			if ctx.Err() != nil {
-				var statsCancel context.CancelFunc
-				statsCtx, statsCancel = context.WithTimeout(statsCtx, 30*time.Second)
-				defer statsCancel()
-			}
-			ok, _ := sendStats(statsCtx, config.Manager, workerUploads)
-			for ok && len(srcDelayDel) > 0 {
-				ok, _ = sendStats(statsCtx, config.Manager, workerUploads)
-			}
-			if ctx.Err() != nil {
-				return ctx.Err()
-			}
-			if !ok {
-				return fmt.Errorf("failed to send final stats to manager %s", config.Manager)
+			sendStats(config.Manager, workerUploads)
+			for len(srcDelayDel) > 0 {
+				sendStats(config.Manager, workerUploads)
 			}
 			logger.Infof("This worker process has already completed its tasks")
 		}
@@ -2545,7 +2533,7 @@ func Sync(ctx context.Context, src, dst object.ObjectStorage, config *Config) er
 
 	if !config.Dry {
 		failed = progress.AddCountSpinner("Failed objects")
-		if config.MaxFailure > 0 {
+		if config.MaxFailure > 0 && config.Manager == "" {
 			go func(failedBar *utils.Bar) {
 				ticker := time.NewTicker(time.Millisecond * 100)
 				defer ticker.Stop()
@@ -2631,18 +2619,14 @@ func Sync(ctx context.Context, src, dst object.ObjectStorage, config *Config) er
 		}
 		close(tasks)
 	} else {
-		go fetchJobs(ctx, cancel, tasks, config, uploads)
+		go fetchJobs(tasks, config, uploads)
 		go func() {
 			ticker := time.NewTicker(time.Second)
 			defer ticker.Stop()
 			for {
 				select {
 				case <-ticker.C:
-					ok, cancelled := sendStats(ctx, config.Manager, workerUploads)
-					if !ok || cancelled {
-						cancel()
-						return
-					}
+					sendStats(config.Manager, workerUploads)
 				case <-ctx.Done():
 					return
 				}
