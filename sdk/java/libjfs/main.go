@@ -98,8 +98,6 @@ var (
 
 	kerbOnce           = sync.Once{}
 	superuserChangedCb = make(map[string]struct{})
-
-	caller = CALLER_JAVA
 )
 
 const (
@@ -242,7 +240,7 @@ func jfs_set_logger(cb unsafe.Pointer) {
 func (w *wrapper) withPid(pid int64) meta.Context {
 	// mapping Java Thread ID to global one
 	ctx := meta.NewContext(w.ctx.Pid()*1000+uint32(pid), w.ctx.Uid(), w.ctx.Gids())
-	if caller == CALLER_JAVA {
+	if w.conf.Caller == CALLER_JAVA {
 		ctx = ctx.WithValue(meta.CtxKey("behavior"), BEHAVIOR_HADOOP)
 	}
 	return ctx
@@ -701,8 +699,6 @@ func jfs_init(credentialPtr uintptr, count int32, cname, cjsonConf, cuser, group
 		} else {
 			utils.SetLogLevel(logrus.WarnLevel)
 		}
-
-		caller = jConf.Caller
 
 		metaConf := meta.DefaultConf()
 		metaConf.Retries = jConf.IORetries
