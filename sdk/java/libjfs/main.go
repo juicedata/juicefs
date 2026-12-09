@@ -60,6 +60,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 	"unsafe"
@@ -85,17 +86,11 @@ var (
 	openFiles  = make(map[int32]*fwrapper)
 	nextHandle = int32(1)
 
-	fslock        sync.Mutex
-	handlers            = make(map[int64]*wrapper)
-	nextFsHandle  int64 = 0
-	activefs            = make(map[fsKey][]*wrapper)
-	logger              = utils.GetLogger("juicefs")
-	bOnce         sync.Once
-	bridges       []*Bridge
-	pOnce         sync.Once
-	pushers       []*push.Pusher
-	rOnce         sync.Once
-	remoteWriters []*RemoteWriter
+	fslock       sync.Mutex
+	handlers           = make(map[int64]*wrapper)
+	nextFsHandle int64 = 0
+	activefs           = make(map[fsKey][]*wrapper)
+	logger             = utils.GetLogger("juicefs")
 
 	userGroupCache = make(map[string]map[string][]string) // name -> (user -> groups)
 
@@ -197,11 +192,13 @@ type wrapper struct {
 	volname    string
 	ctx        meta.Context
 	m          *mapping
+	pushers    []*metricsPusher
 	user       string
 	initGroups []string
 	superuser  string
 	supergroup string
 	conf       javaConf
+	cached     bool // retained in activefs after terminate=0 without a live handle
 }
 
 type logWriter struct {
@@ -420,19 +417,21 @@ func cleanConf(conf javaConf) javaConf {
 	return conf
 }
 
-func getOrCreate(name, user, groups, superuser, supergroup string, conf javaConf, f func() *fs.FileSystem) int64 {
+func getOrCreate(name, user, groups, superuser, supergroup string, conf javaConf, f func() (*fs.FileSystem, []*metricsPusher)) int64 {
 	fslock.Lock()
 	defer fslock.Unlock()
 	key := fsKey{name: name, conf: cleanConf(conf)}
 	ws := activefs[key]
 	var jfs *fs.FileSystem
 	var m *mapping
+	var pushers []*metricsPusher
 	if len(ws) > 0 {
 		jfs = ws[0].FileSystem
 		m = ws[0].m
+		pushers = ws[0].pushers
 	} else {
 		m = newMapping(name)
-		jfs = f()
+		jfs, pushers = f()
 		if jfs == nil {
 			return 0
 		}
@@ -442,12 +441,25 @@ func getOrCreate(name, user, groups, superuser, supergroup string, conf javaConf
 			logger.Errorf("invalid configuration: %s", err)
 			return 0
 		}
+		for _, p := range pushers {
+			p.start()
+		}
 		logger.Infof("JuiceFileSystem created for user:%s groups:%s", user, groups)
 	}
 	if conf.RootGroup == "" {
 		conf.RootGroup = supergroup
 	}
-	w := &wrapper{jfs, name, nil, m, user, strings.Split(groups, ","), superuser, supergroup, conf}
+	w := &wrapper{
+		FileSystem: jfs,
+		volname:    name,
+		m:          m,
+		pushers:    pushers,
+		user:       user,
+		initGroups: strings.Split(groups, ","),
+		superuser:  superuser,
+		supergroup: supergroup,
+		conf:       conf,
+	}
 	if formats[name] != nil && formats[name].KerbConf != "" {
 		if _, ok := superuserChangedCb[name]; !ok {
 			jfs.Meta().OnReload(func(format *meta.Format) error {
@@ -461,7 +473,11 @@ func getOrCreate(name, user, groups, superuser, supergroup string, conf javaConf
 		}
 	}
 	updateCtx(w, w.currentGroups())
-	activefs[key] = append(ws, w)
+	if len(ws) == 1 && ws[0].cached {
+		activefs[key] = []*wrapper{w}
+	} else {
+		activefs[key] = append(ws, w)
+	}
 	nextFsHandle = nextFsHandle + 1
 	handlers[nextFsHandle] = w
 	return nextFsHandle
@@ -493,7 +509,96 @@ func (r pushLabelsRegisterer) PushLabels() prometheus.Labels {
 	return r.labels
 }
 
-func push2Gateway(pushGatewayAddr, pushAuth string, pushInterVal time.Duration, registry *prometheus.Registry, commonLabels map[string]string) {
+const defaultPushInterval = 10 * time.Second
+
+type metricsPusher struct {
+	name     string
+	interval time.Duration
+	pushFn   func() error
+
+	mu      sync.Mutex
+	closing atomic.Bool
+	stop    chan struct{}
+	done    chan struct{}
+}
+
+func newMetricsPusher(name string, interval time.Duration, pushFn func() error) *metricsPusher {
+	if interval <= 0 {
+		interval = defaultPushInterval
+	}
+	return &metricsPusher{
+		name:     name,
+		interval: interval,
+		pushFn:   pushFn,
+		stop:     make(chan struct{}),
+		done:     make(chan struct{}),
+	}
+}
+
+func (p *metricsPusher) start() {
+	go func() {
+		defer close(p.done)
+		ticker := time.NewTicker(p.interval)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-p.stop:
+				return
+			case <-ticker.C:
+				p.flush()
+			}
+		}
+	}()
+}
+
+func (p *metricsPusher) push() {
+	if err := p.pushFn(); err != nil {
+		logger.Warnf("error pushing to %s: %s", p.name, err)
+	}
+}
+
+func (p *metricsPusher) flush() {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.closing.Load() {
+		return
+	}
+	p.push()
+}
+
+// markClosing stops scheduling new pushes without blocking on network I/O.
+func (p *metricsPusher) markClosing() {
+	if p.closing.Swap(true) {
+		return
+	}
+	close(p.stop)
+}
+
+func (p *metricsPusher) close() {
+	p.markClosing()
+	<-p.done
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.push()
+}
+
+func runPushers(ps []*metricsPusher, fn func(*metricsPusher)) {
+	if len(ps) == 1 {
+		fn(ps[0])
+		return
+	}
+	var wg sync.WaitGroup
+	for _, p := range ps {
+		wg.Add(1)
+		go func(p *metricsPusher) {
+			defer wg.Done()
+			fn(p)
+		}(p)
+	}
+	wg.Wait()
+}
+
+func newGatewayPusher(pushGatewayAddr, pushAuth string, pushInterval time.Duration, registry *prometheus.Registry, commonLabels map[string]string) *metricsPusher {
 	pusher := push.New(pushGatewayAddr, "juicefs").Gatherer(registry)
 	for k, v := range commonLabels {
 		pusher.Grouping(k, v)
@@ -505,27 +610,15 @@ func push2Gateway(pushGatewayAddr, pushAuth string, pushInterVal time.Duration, 
 		}
 	}
 	pusher.Client(&http.Client{Timeout: 2 * time.Second})
-	pushers = append(pushers, pusher)
-
-	pOnce.Do(func() {
-		go func() {
-			for range time.NewTicker(pushInterVal).C {
-				for _, pusher := range pushers {
-					if err := pusher.Push(); err != nil {
-						logger.Warnf("error pushing to PushGateway: %s", err)
-					}
-				}
-			}
-		}()
-	})
+	return newMetricsPusher("PushGateway", pushInterval, pusher.Push)
 }
 
-func push2RemoteWrite(remoteWrite string, pushRemoteWriteAuth string, pushInterVal time.Duration, registry *prometheus.Registry, commonLabels map[string]string) {
+func newRemoteWritePusher(remoteWrite string, pushRemoteWriteAuth string, pushInterval time.Duration, registry *prometheus.Registry, commonLabels map[string]string) *metricsPusher {
 	writer, err := NewRemoteWriter(&RemoteWriteConfig{
 		URL:           remoteWrite,
 		Gatherer:      registry,
 		Auth:          pushRemoteWriteAuth,
-		Interval:      pushInterVal,
+		Interval:      pushInterval,
 		Timeout:       2 * time.Second,
 		ErrorHandling: ContinueOnError,
 		Logger:        logger,
@@ -533,25 +626,13 @@ func push2RemoteWrite(remoteWrite string, pushRemoteWriteAuth string, pushInterV
 	})
 	if err != nil {
 		logger.Warnf("NewRemoteWriter error: %s", err)
-		return
+		return nil
 	}
-	remoteWriters = append(remoteWriters, writer)
-
-	rOnce.Do(func() {
-		go func() {
-			for range time.NewTicker(pushInterVal).C {
-				for _, writer := range remoteWriters {
-					if err := writer.Push(); err != nil {
-						logger.Warnf("error pushing to remote write: %s", err)
-					}
-				}
-			}
-		}()
-	})
+	return newMetricsPusher("RemoteWrite", pushInterval, writer.Push)
 }
 
-func push2Graphite(graphite string, pushInterVal time.Duration, registry *prometheus.Registry, commonLabels map[string]string) {
-	if bridge, err := NewBridge(&Config{
+func newGraphitePusher(graphite string, pushInterval time.Duration, registry *prometheus.Registry, commonLabels map[string]string) *metricsPusher {
+	bridge, err := NewBridge(&Config{
 		URL:           graphite,
 		Gatherer:      registry,
 		UseTags:       true,
@@ -559,23 +640,12 @@ func push2Graphite(graphite string, pushInterVal time.Duration, registry *promet
 		ErrorHandling: ContinueOnError,
 		Logger:        logger,
 		CommonLabels:  commonLabels,
-	}); err != nil {
-		logger.Warnf("NewBridge error:%s", err)
-	} else {
-		bridges = append(bridges, bridge)
-	}
-
-	bOnce.Do(func() {
-		go func() {
-			for range time.NewTicker(pushInterVal).C {
-				for _, brg := range bridges {
-					if err := brg.Push(); err != nil {
-						logger.Warnf("error pushing to Graphite: %s", err)
-					}
-				}
-			}
-		}()
 	})
+	if err != nil {
+		logger.Warnf("NewBridge error:%s", err)
+		return nil
+	}
+	return newMetricsPusher("Graphite", pushInterval, bridge.Push)
 }
 
 //export jfs_init
@@ -597,7 +667,7 @@ func jfs_init(credentialPtr uintptr, count int32, cname, cjsonConf, cuser, group
 		logger.Errorf("invalid configuration: %s", err)
 		return 0
 	}
-	return getOrCreate(name, user, C.GoString(group), C.GoString(superuser), C.GoString(supergroup), jConf, func() *fs.FileSystem {
+	return getOrCreate(name, user, C.GoString(group), C.GoString(superuser), C.GoString(supergroup), jConf, func() (*fs.FileSystem, []*metricsPusher) {
 		if jConf.Debug || os.Getenv("JUICEFS_DEBUG") != "" {
 			utils.SetLogLevel(logrus.DebugLevel)
 			go func() {
@@ -637,11 +707,12 @@ func jfs_init(credentialPtr uintptr, count int32, cname, cjsonConf, cuser, group
 		format, err := m.Load(true)
 		if err != nil {
 			logger.Errorf("load setting: %s", err)
-			return nil
+			return nil, nil
 		}
 		formats[name] = format
 		var registerer prometheus.Registerer
 		var registry *prometheus.Registry
+		var pushers []*metricsPusher
 		if jConf.PushGateway != "" || jConf.PushGraphite != "" || jConf.PushRemoteWrite != "" || jConf.Caller == CALLER_PYTHON {
 			commonLabels := prometheus.Labels{"vol_name": name, "mp": "sdk-" + strconv.Itoa(os.Getpid())}
 			if h, err := os.Hostname(); err == nil {
@@ -654,7 +725,7 @@ func jfs_init(credentialPtr uintptr, count int32, cname, cjsonConf, cuser, group
 					var splited = strings.Split(kv, ":")
 					if len(splited) != 2 {
 						logger.Errorf("invalid label format: %s", kv)
-						return nil
+						return nil, nil
 					}
 					if utils.StringContains([]string{"mp", "vol_name", "instance"}, splited[0]) {
 						logger.Warnf("overriding reserved label: %s", splited[0])
@@ -669,13 +740,17 @@ func jfs_init(credentialPtr uintptr, count int32, cname, cjsonConf, cuser, group
 
 			var interval = utils.Duration(jConf.PushInterval)
 			if jConf.PushGraphite != "" {
-				push2Graphite(jConf.PushGraphite, interval, registry, commonLabels)
+				if p := newGraphitePusher(jConf.PushGraphite, interval, registry, commonLabels); p != nil {
+					pushers = append(pushers, p)
+				}
 			}
 			if jConf.PushGateway != "" {
-				push2Gateway(jConf.PushGateway, jConf.PushAuth, interval, registry, commonLabels)
+				pushers = append(pushers, newGatewayPusher(jConf.PushGateway, jConf.PushAuth, interval, registry, commonLabels))
 			}
 			if jConf.PushRemoteWrite != "" {
-				push2RemoteWrite(jConf.PushRemoteWrite, jConf.PushRemoteWriteAuth, interval, registry, commonLabels)
+				if p := newRemoteWritePusher(jConf.PushRemoteWrite, jConf.PushRemoteWriteAuth, interval, registry, commonLabels); p != nil {
+					pushers = append(pushers, p)
+				}
 			}
 			metaRegisterer := registerer
 			if jConf.PushGateway != "" || jConf.PushGraphite != "" || jConf.PushRemoteWrite != "" {
@@ -699,7 +774,7 @@ func jfs_init(credentialPtr uintptr, count int32, cname, cjsonConf, cuser, group
 		})
 		if err != nil {
 			logger.Errorf("object storage: %s", err)
-			return nil
+			return nil, nil
 		}
 		logger.Infof("Data use %s", blob)
 
@@ -759,7 +834,7 @@ func jfs_init(credentialPtr uintptr, count int32, cname, cjsonConf, cuser, group
 		err = m.NewSession(!jConf.NoSession)
 		if err != nil {
 			logger.Errorf("new session: %s", err)
-			return nil
+			return nil, nil
 		}
 		m.OnReload(func(format *meta.Format) error {
 			upload, download := format.UploadLimit, format.DownloadLimit
@@ -795,7 +870,7 @@ func jfs_init(credentialPtr uintptr, count int32, cname, cjsonConf, cuser, group
 		jfs, err := fs.NewFileSystem(conf, m, store, registry)
 		if err != nil {
 			logger.Errorf("Initialize failed: %s", err)
-			return nil
+			return nil, nil
 		}
 		jfs.InitMetrics(registerer)
 		if format.KerbConf != "" {
@@ -806,7 +881,7 @@ func jfs_init(credentialPtr uintptr, count int32, cname, cjsonConf, cuser, group
 			var credential []byte
 			if credentialPtr == 0 {
 				logger.Errorf("kerberos credential is needed")
-				return nil
+				return nil, nil
 			}
 			credential = toBuf(credentialPtr, count)
 			hostname, _ := os.Hostname()
@@ -826,10 +901,10 @@ func jfs_init(credentialPtr uintptr, count int32, cname, cjsonConf, cuser, group
 			}
 			if eno != 0 {
 				logger.Errorf("%s auth failed for vol:%s(%s:%s): %s", jConf.AuthMethod, name, user, jConf.RealUser, eno)
-				return nil
+				return nil, nil
 			}
 		}
-		return jfs
+		return jfs, pushers
 	})
 }
 
@@ -996,40 +1071,44 @@ func jfs_term(pid int64, h int64, terminate C.int) int32 {
 	filesLock.Unlock()
 	m.Wait()
 
+	var closePushers []*metricsPusher
+	var flushPushers []*metricsPusher
+
 	fslock.Lock()
-	defer fslock.Unlock()
 	delete(handlers, h)
+activeLoop:
 	for k, ws := range activefs {
 		for i := range ws {
 			if ws[i] == w {
 				if len(ws) > 1 {
 					ws[i] = ws[len(ws)-1]
 					activefs[k] = ws[:len(ws)-1]
+					flushPushers = w.pushers
 				} else {
 					_ = w.Flush()
 					if terminate != 0 {
+						for _, p := range w.pushers {
+							p.markClosing()
+						}
 						w.Close()
 						delete(activefs, k)
+						closePushers = w.pushers
+					} else {
+						w.cached = true
+						flushPushers = w.pushers
 					}
 					// Otherwise, don't close the filesystem, so it can be re-used later
 				}
+				break activeLoop
 			}
 		}
 	}
-	for _, bridge := range bridges {
-		if err := bridge.Push(); err != nil {
-			logger.Warnf("error pushing to Graphite: %s", err)
-		}
-	}
-	for _, pusher := range pushers {
-		if err := pusher.Push(); err != nil {
-			logger.Warnf("error pushing to PushGatway: %s", err)
-		}
-	}
-	for _, remoteWriter := range remoteWriters {
-		if err := remoteWriter.Push(); err != nil {
-			logger.Warnf("error pushing to RemoteWrite: %s", err)
-		}
+	fslock.Unlock()
+
+	if len(closePushers) > 0 {
+		runPushers(closePushers, (*metricsPusher).close)
+	} else if len(flushPushers) > 0 {
+		runPushers(flushPushers, (*metricsPusher).flush)
 	}
 	return 0
 }
