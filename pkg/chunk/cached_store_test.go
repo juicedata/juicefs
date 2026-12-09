@@ -644,3 +644,76 @@ func TestReadAtNeverReportsSuccessWithUnfilledBuffer(t *testing.T) {
 	t.Logf("reads: ok=%d failed=%d CORRUPT=%d", ok.Load(), failed.Load(), bad.Load())
 	require.Zero(t, bad.Load(), "ReadAt reported success but delivered another block's bytes")
 }
+
+type blockingStore struct {
+	object.ObjectStorage
+	data    []byte
+	started chan struct{}
+	release chan struct{}
+}
+
+func (s *blockingStore) Get(ctx context.Context, key string, off, limit int64, getters ...object.AttrGetter) (io.ReadCloser, error) {
+	s.started <- struct{}{}
+	select {
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	case <-s.release:
+		return io.NopCloser(bytes.NewReader(s.data)), nil
+	}
+}
+
+func TestReadAtRetriesSharedFetchCancelledByAnotherReader(t *testing.T) {
+	const bs = 64 << 10
+	want := bytes.Repeat([]byte{'b'}, bs)
+	mem, _ := object.CreateStorage("mem", "", "", "", "")
+	conf := defaultConf
+	conf.BlockSize = bs
+	conf.CacheDir = t.TempDir()
+	blocking := &blockingStore{ObjectStorage: mem, data: want, started: make(chan struct{}, 2), release: make(chan struct{})}
+	store := NewCachedStore(blocking, conf, nil).(*cachedStore)
+	shutdownOnCleanup(t, store)
+
+	ownerCtx, cancel := context.WithCancel(context.Background())
+	ownerErr := make(chan error, 1)
+	go func() {
+		page := NewOffPage(bs)
+		defer page.Release()
+		_, err := store.NewReader(1, bs).ReadAt(ownerCtx, page, 0)
+		ownerErr <- err
+	}()
+	<-blocking.started
+
+	type result struct {
+		data []byte
+		err  error
+	}
+	waiter := make(chan result, 1)
+	go func() {
+		page := NewOffPage(bs)
+		defer page.Release()
+		n, err := store.NewReader(1, bs).ReadAt(context.Background(), page, 0)
+		waiter <- result{append([]byte(nil), page.Data[:n]...), err}
+	}()
+	require.Eventually(t, func() bool {
+		store.group.Lock()
+		defer store.group.Unlock()
+		for _, r := range store.group.rs {
+			if r.dups > 0 {
+				return true
+			}
+		}
+		return false
+	}, 5*time.Second, time.Millisecond)
+
+	cancel()
+	require.ErrorIs(t, <-ownerErr, context.Canceled)
+	select {
+	case <-blocking.started:
+		close(blocking.release)
+	case r := <-waiter:
+		t.Fatalf("waiter got the cancellation of another reader: %v", r.err)
+	}
+	r := <-waiter
+	require.NoError(t, r.err)
+	require.Equal(t, want, r.data)
+}

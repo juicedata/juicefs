@@ -157,6 +157,10 @@ func (s *rSlice) ReadAt(ctx context.Context, page *Page, off int) (n int, err er
 		err = s.store.load(ctx, key, tmp, s.store.shouldCache(blockSize), false)
 		return tmp, err
 	})
+	if errors.Is(err, context.Canceled) && ctx.Err() == nil {
+		block.Release()
+		return s.ReadAt(ctx, page, off)
+	}
 	defer block.Release()
 	if err != nil {
 		return 0, err
