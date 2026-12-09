@@ -39,6 +39,8 @@ func WithPrefix(os ObjectStorage, prefix string) ObjectStorage {
 // For file-like storages, returns a new storage rooted at the parent directory.
 func DirStorage(s ObjectStorage) ObjectStorage {
 	switch t := s.(type) {
+	case *withRetry:
+		return WithRetry(DirStorage(t.ObjectStorage))
 	case *encrypted:
 		return &encrypted{ObjectStorage: DirStorage(t.ObjectStorage), enc: t.enc}
 	case *chunkedEncrypted:
