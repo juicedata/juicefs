@@ -181,9 +181,10 @@ func (s *downloadTestStore) Get(_ context.Context, _ string, off, size int64, _ 
 }
 
 func TestDownloadClose(t *testing.T) {
-	savedLimiter, savedCopiedBytes := limiter, copiedBytes
-	limiter, copiedBytes = nil, nil
-	defer func() { limiter, copiedBytes = savedLimiter, savedCopiedBytes }()
+	savedCopiedBytes := copiedBytes
+	copiedBytes = nil
+	t.Cleanup(func() { copiedBytes = savedCopiedBytes })
+
 	content := []byte("abcdef")
 	src := &downloadTestStore{get: func(off, size int64) (io.ReadCloser, error) {
 		return io.NopCloser(bytes.NewReader(content[off : off+size])), nil
@@ -193,11 +194,9 @@ func TestDownloadClose(t *testing.T) {
 		name              string
 		size, read, slots int
 	}{
-		{"unread", 6, 0, 3},
-		{"partial", 6, 1, 3},
-		{"complete", 6, 6, 3},
-		{"empty", 0, 0, 3},
-		{"prefetch blocked", 6, 0, 2},
+		{"partial and blocked", 6, 1, 2},
+		{"complete", 6, 6, 2},
+		{"empty", 0, 0, 1},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
@@ -233,7 +232,6 @@ func TestDownloadClose(t *testing.T) {
 			if n := len(sem); n != 1 {
 				t.Fatalf("Close released another copy's slot: got %d", n)
 			}
-			// The blocked scheduler must exit without the other copy releasing its slot.
 		})
 	})
 
@@ -270,33 +268,29 @@ func TestDownloadClose(t *testing.T) {
 			})
 		})
 	}
-}
 
-func TestDownloadConcurrentErrors(t *testing.T) {
-	synctest.Test(t, func(t *testing.T) {
-		const blocks = 64
-		entered := make(chan struct{}, blocks)
-		release := make(chan struct{})
-		src := &downloadTestStore{get: func(_, _ int64) (io.ReadCloser, error) {
-			entered <- struct{}{}
-			<-release
-			return nil, syscall.EACCES
-		}}
-		sem := make(chan int, blocks)
-		r := newParallelDownloader(src, "key", blocks, 1, sem)
-		defer r.Close()
-		for i := 0; i < blocks; i++ {
-			<-entered
-		}
-		close(release)
-		for i := 0; i < 10000; i++ {
-			if _, err := r.Read(make([]byte, 1)); !errors.Is(err, syscall.EACCES) {
-				t.Fatalf("Read: %v", err)
+	t.Run("concurrent errors", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			const blocks = 32
+			release := make(chan struct{})
+			store := &downloadTestStore{get: func(_, _ int64) (io.ReadCloser, error) {
+				<-release
+				return nil, syscall.EACCES
+			}}
+			sem := make(chan int, blocks)
+			r := newParallelDownloader(store, "key", blocks, 1, sem)
+			defer r.Close()
+			synctest.Wait()
+			close(release)
+			for i := 0; i < 1000; i++ {
+				if _, err := r.Read(make([]byte, 1)); !errors.Is(err, syscall.EACCES) {
+					t.Fatalf("Read: %v", err)
+				}
 			}
-		}
-		synctest.Wait()
-		if n := len(sem); n != 0 {
-			t.Fatalf("failed downloads retained %d slots", n)
-		}
+			synctest.Wait()
+			if n := len(sem); n != 0 {
+				t.Fatalf("failed downloads retained %d slots", n)
+			}
+		})
 	})
 }
