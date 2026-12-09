@@ -258,6 +258,8 @@ func TestDuration(t *testing.T) {
 		{"", 0},
 		{"60", time.Minute},
 		{"0.5", 500 * time.Millisecond},
+		{"0.0000006", time.Microsecond},
+		{"-0.0000006", -time.Microsecond},
 		{"2h", 2 * time.Hour},
 		{"1d", 24 * time.Hour},
 		{"1.5d", 36 * time.Hour},
