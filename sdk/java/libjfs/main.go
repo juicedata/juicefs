@@ -99,8 +99,7 @@ var (
 	kerbOnce           = sync.Once{}
 	superuserChangedCb = make(map[string]struct{})
 
-	MaxDeletes = meta.RmrDefaultThreads
-	caller     = CALLER_JAVA
+	caller = CALLER_JAVA
 )
 
 const (
@@ -704,9 +703,6 @@ func jfs_init(credentialPtr uintptr, count int32, cname, cjsonConf, cuser, group
 		}
 
 		caller = jConf.Caller
-		if jConf.MaxDeletes > 0 {
-			MaxDeletes = jConf.MaxDeletes
-		}
 
 		metaConf := meta.DefaultConf()
 		metaConf.Retries = jConf.IORetries
@@ -1291,7 +1287,11 @@ func jfs_rmr(pid int64, h int64, cpath *C.char) int32 {
 	if w == nil {
 		return EINVAL
 	}
-	return errno(w.Rmr(w.withPid(pid), C.GoString(cpath), false, MaxDeletes))
+	maxDeletes := w.conf.MaxDeletes
+	if maxDeletes <= 0 {
+		maxDeletes = meta.RmrDefaultThreads
+	}
+	return errno(w.Rmr(w.withPid(pid), C.GoString(cpath), false, maxDeletes))
 }
 
 //export jfs_rename
