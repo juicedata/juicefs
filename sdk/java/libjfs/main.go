@@ -782,8 +782,9 @@ func jfs_init(credentialPtr uintptr, count int32, cname, cjsonConf, cuser, group
 			}
 			if jConf.StorageClass != "" {
 				f.Tiers[0] = object.Tier{
-					ID: 0,
-					Sc: jConf.StorageClass,
+					ID:  0,
+					Sc:  jConf.StorageClass,
+					Tag: f.Tiers[0].Tag,
 				}
 			}
 		})
