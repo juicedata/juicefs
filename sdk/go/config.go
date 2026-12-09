@@ -80,7 +80,7 @@ func DefaultConfig() *Config {
 		BackupMeta:          time.Hour,
 		Heartbeat:           12 * time.Second,
 		CacheDir:            "memory",
-		CacheMode:           0600,
+		CacheMode:           0644,
 		CacheSize:           100 << 20,
 		FreeSpaceRatio:      0.1,
 		VerifyCacheChecksum: "extend",

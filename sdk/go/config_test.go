@@ -36,7 +36,7 @@ func TestDefaultConfig(t *testing.T) {
 		BackupSkipTrash:     false,
 		Heartbeat:           12 * time.Second,
 		CacheDir:            "memory",
-		CacheMode:           0600,
+		CacheMode:           0644,
 		CacheSize:           100 << 20,
 		FreeSpaceRatio:      0.1,
 		CachePartialOnly:    false,

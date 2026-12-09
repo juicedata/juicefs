@@ -92,15 +92,15 @@ func TestParseCacheMode(t *testing.T) {
 		in   string
 		want os.FileMode
 	}{
-		{"", 0600},
+		{"", 0644},
 		{"0600", 0600},
 		{"600", 0600},
 		{"0640", 0640},
 		{"644", 0644},
-		{"0", 0600},
-		{"01000", 0600},
-		{"invalid", 0600},
-		{"-1", 0600},
+		{"0", 0644},
+		{"01000", 0644},
+		{"invalid", 0644},
+		{"-1", 0644},
 	}
 	for _, tc := range tests {
 		if got := parseCacheMode(tc.in); got != tc.want {

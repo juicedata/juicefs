@@ -420,12 +420,12 @@ func cleanConf(conf javaConf) javaConf {
 
 func parseCacheMode(s string) os.FileMode {
 	if s == "" {
-		return 0600
+		return 0644
 	}
 	cm, err := strconv.ParseUint(s, 8, 32)
 	if err != nil || cm == 0 || cm > 0777 {
-		logger.Warnf("Invalid cache-mode %q, using default value 0600", s)
-		return 0600
+		logger.Warnf("Invalid cache-mode %q, using default value 0644", s)
+		return 0644
 	}
 	return os.FileMode(cm)
 }

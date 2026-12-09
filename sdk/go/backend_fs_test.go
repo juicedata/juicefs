@@ -169,15 +169,15 @@ func TestConfigConversion(t *testing.T) {
 	if cc.BlockSize != 4<<20 || cc.Compress != "lz4" || !cc.HashPrefix {
 		t.Fatalf("chunk config from format: %+v", cc)
 	}
-	if cc.CacheDir != "memory" || cc.CacheMode != 0600 || cc.CacheSize != 100<<20 ||
+	if cc.CacheDir != "memory" || cc.CacheMode != 0644 || cc.CacheSize != 100<<20 ||
 		cc.FreeSpace != float32(0.1) || !cc.AutoCreate || cc.CacheFullBlock ||
 		cc.CacheChecksum != "extend" || cc.CacheEviction != "2-random" ||
 		cc.CacheScanInterval != time.Hour || cc.CacheExpire != 0 || !cc.OSCache {
 		t.Fatalf("chunk cache config: %+v", cc)
 	}
-	conf.CacheMode = 0640
-	if got := conf.chunkConfig(format).CacheMode; got != 0640 {
-		t.Fatalf("custom CacheMode: got %o, want 0640", got)
+	conf.CacheMode = 0600
+	if got := conf.chunkConfig(format).CacheMode; got != 0600 {
+		t.Fatalf("custom CacheMode: got %o, want 0600", got)
 	}
 	if cc.MaxUpload != 20 || cc.MaxDownload != 200 || cc.MaxRetries != 10 ||
 		cc.Prefetch != 1 || cc.Writeback || cc.GetTimeout != 5*time.Second ||
@@ -305,7 +305,8 @@ func TestDiskCacheMode(t *testing.T) {
 		wantDir  fs.FileMode
 		wantFile fs.FileMode
 	}{
-		{"default", 0, 0700, 0600},
+		{"default", 0, 0777, 0644},
+		{"owner", 0600, 0700, 0600},
 		{"group", 0640, 0770, 0640},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
