@@ -402,7 +402,7 @@ func TestRestoreFromCheckpointChildPrefixKeys(t *testing.T) {
 	config := newTestConfig()
 	seedCheckpoint(t, src, dst, config)
 
-	if err := Sync(src, dst, config); err != nil {
+	if err := Sync(ctx, src, dst, config); err != nil {
 		t.Fatalf("Sync: %v", err)
 	}
 
@@ -434,7 +434,7 @@ func TestProduceFromListChildPrefixKeys(t *testing.T) {
 	config.FilesFrom = tmpFile.Name()
 	seedCheckpoint(t, src, dst, config)
 
-	if err := Sync(src, dst, config); err != nil {
+	if err := Sync(ctx, src, dst, config); err != nil {
 		t.Fatalf("Sync: %v", err)
 	}
 
@@ -473,7 +473,7 @@ func TestRestorePrefixDedup(t *testing.T) {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			restorePrefixFromCheckpoint(tasks, src, dst, "p/", config, mgr)
+			restorePrefixFromCheckpoint(ctx, tasks, src, dst, "p/", config, mgr)
 		}()
 	}
 	wg.Wait()
@@ -518,7 +518,7 @@ func TestRestoreListDonePrefix(t *testing.T) {
 		t.Fatalf("save checkpoint: %v", err)
 	}
 
-	Sync(src, dst, config)
+	Sync(ctx, src, dst, config)
 
 	// Only the pending key should be synced
 	assertDstHasKeys(t, dst, "dir/sub/pending")
@@ -566,7 +566,7 @@ func TestSyncCheckpointForceResetStartsFresh(t *testing.T) {
 
 	config := newTestConfig()
 	config.CheckpointForceReset = true
-	if err := Sync(src, dst, config); err != nil {
+	if err := Sync(ctx, src, dst, config); err != nil {
 		t.Fatalf("Sync with checkpoint force reset: %v", err)
 	}
 
@@ -598,7 +598,7 @@ func TestProduceFromListOverlappingPrefixes(t *testing.T) {
 	config.FilesFrom = tmpFile.Name()
 	seedCheckpoint(t, src, dst, config)
 
-	if err := Sync(src, dst, config); err != nil {
+	if err := Sync(ctx, src, dst, config); err != nil {
 		t.Fatalf("Sync: %v", err)
 	}
 
