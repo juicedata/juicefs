@@ -25,12 +25,10 @@ import (
 	"io"
 	"maps"
 	"os"
-	"os/signal"
 	"path"
 	"slices"
 	"strings"
 	"sync"
-	"syscall"
 	"time"
 
 	"github.com/juicedata/juicefs/pkg/object"
@@ -815,26 +813,6 @@ func (m *CheckpointManager) StartPeriodicSave(interval time.Duration) {
 				return
 			}
 		}
-	}()
-}
-
-func (m *CheckpointManager) SaveOnSignal() {
-	sigChan := make(chan os.Signal, 1)
-	signal.Notify(sigChan, syscall.SIGINT, syscall.SIGTERM)
-
-	go func() {
-		<-sigChan
-		logger.Infof("Received signal, saving checkpoint...")
-		m.Stop()
-
-		if err := m.Save(m.checkpoint); err != nil {
-			logger.Errorf("Failed to save checkpoint on signal: %v", err)
-		} else {
-			logger.Infof("Checkpoint saved successfully")
-		}
-
-		// TODO: use context cancel.
-		os.Exit(0)
 	}()
 }
 
