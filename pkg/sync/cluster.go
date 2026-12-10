@@ -467,7 +467,7 @@ func prepareWorkerCommand(host, address, path string, config *Config) ([]string,
 		return nil, nil, fmt.Errorf("marshal worker config: %s", err)
 	}
 
-	args := []string{"-o", "ServerAliveInterval=15", "-o", "ServerAliveCountMax=4", host, path}
+	args := []string{"-o", "BatchMode=yes", "-o", "ServerAliveInterval=15", "-o", "ServerAliveCountMax=4", host, path}
 	args = append(args, workerArgs...)
 	args = append(args, "--manager", address)
 	if !config.Verbose && !config.Quiet {
