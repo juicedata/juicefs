@@ -748,3 +748,28 @@ func TestReadAtRetriesCancelledSharedFetchAtMostTwice(t *testing.T) {
 	require.ErrorIs(t, err, context.Canceled)
 	require.Equal(t, int32(3), cancelled.gets.Load())
 }
+
+func TestReadAtFetchesItselfAfterJoiningCancelledFetches(t *testing.T) {
+	const bs = 64 << 10
+	want := bytes.Repeat([]byte{'b'}, bs)
+	mem, _ := object.CreateStorage("mem", "", "", "", "")
+	conf := defaultConf
+	conf.BlockSize = bs
+	conf.CacheDir = t.TempDir()
+	store := NewCachedStore(&cancelledStore{ObjectStorage: mem, data: want}, conf, nil).(*cachedStore)
+	shutdownOnCleanup(t, store)
+
+	reader := store.NewReader(1, bs)
+	cancelled := NewOffPage(bs)
+	for i := 0; i < 3; i++ {
+		cancelled.Acquire()
+	}
+	defer cancelled.Release()
+	store.group.rs[reader.(*rSlice).key(0)] = &request{val: cancelled, err: context.Canceled}
+
+	page := NewOffPage(bs)
+	defer page.Release()
+	n, err := reader.ReadAt(context.Background(), page, 0)
+	require.NoError(t, err)
+	require.Equal(t, want, page.Data[:n])
+}
