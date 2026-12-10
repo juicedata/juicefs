@@ -167,7 +167,6 @@ func (s *rSlice) ReadAt(ctx context.Context, page *Page, off int) (n int, err er
 	return len(p), nil
 }
 
-// ReadCachedAt reads only from the local cache; see CachedReader.
 func (s *rSlice) ReadCachedAt(p []byte, off int) (int, bool) {
 	if !s.store.conf.CacheEnabled() || off < 0 || off+len(p) > s.length {
 		return 0, false

@@ -179,6 +179,8 @@ func (s *readerTestStore) ReadAt(_ context.Context, p *chunk.Page, off int) (int
 	return s.read(p, off)
 }
 
+func (s *readerTestStore) ReadCachedAt([]byte, int) (int, bool) { return 0, false }
+
 type readerTestGate struct {
 	entered chan struct{}
 	resume  chan struct{}
@@ -585,7 +587,7 @@ func TestReadCachedFallbacks(t *testing.T) {
 		t.Fatalf("read of an unknown inode should not take the fast path")
 	}
 
-	// the chunk store cannot read from the cache alone
+	// the chunk reader has nothing cached
 	store := &blockingChunkStore{reader: &blockingChunkReader{
 		started:  make(chan struct{}),
 		canceled: make(chan struct{}),
@@ -595,6 +597,6 @@ func TestReadCachedFallbacks(t *testing.T) {
 	bfr := bdr.Open(binode, 4).(*fileReader)
 	defer bfr.Close(ctx)
 	if _, ok := bfr.readCached(ctx, 1, buf[:3]); ok {
-		t.Fatalf("store without CachedReader should not take the fast path")
+		t.Fatalf("uncached chunk reader should not take the fast path")
 	}
 }

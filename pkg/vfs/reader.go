@@ -677,11 +677,7 @@ func (f *fileReader) readCached(ctx meta.Context, offset uint64, buf []byte) (in
 			if s.Id == 0 {
 				clear(buf[read : read+toread])
 			} else {
-				r, ok := f.r.store.NewReader(s.Id, int(s.Size)).(chunk.CachedReader)
-				if !ok {
-					return 0, false
-				}
-				n, ok := r.ReadCachedAt(buf[read:read+toread], int(coff-pos)+int(s.Off))
+				n, ok := f.r.store.NewReader(s.Id, int(s.Size)).ReadCachedAt(buf[read:read+toread], int(coff-pos)+int(s.Off))
 				if !ok || uint32(n) != toread {
 					return 0, false
 				}

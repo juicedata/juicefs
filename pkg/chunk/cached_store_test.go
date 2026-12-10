@@ -168,11 +168,10 @@ func TestReadCachedAt(t *testing.T) {
 		t.Fatalf("finish: %s", err)
 	}
 	r := store.NewReader(1, size)
-	cr := r.(CachedReader)
 
 	// nothing cached yet
 	buf := make([]byte, 100)
-	if _, ok := cr.ReadCachedAt(buf, 0); ok {
+	if _, ok := r.ReadCachedAt(buf, 0); ok {
 		t.Fatalf("read of uncached block should fail")
 	}
 	// populate the cache through the regular path
@@ -184,24 +183,24 @@ func TestReadCachedAt(t *testing.T) {
 
 	// across the block boundary
 	off := conf.BlockSize - 50
-	if n, ok := cr.ReadCachedAt(buf, off); !ok || n != len(buf) {
+	if n, ok := r.ReadCachedAt(buf, off); !ok || n != len(buf) {
 		t.Fatalf("cached read at %d: (%d,%v)", off, n, ok)
 	}
 	if !bytes.Equal(buf, data[off:off+len(buf)]) {
 		t.Fatalf("cached read at %d: data mismatch", off)
 	}
 	// beyond the slice
-	if _, ok := cr.ReadCachedAt(buf, size-50); ok {
+	if _, ok := r.ReadCachedAt(buf, size-50); ok {
 		t.Fatalf("read beyond the slice should fail")
 	}
 	// evicting one block fails only the reads that need it
 	if err := store.EvictCache(1, uint32(size), []Range{{0, 1}}); err != nil {
 		t.Fatalf("evict: %s", err)
 	}
-	if _, ok := cr.ReadCachedAt(buf, off); ok {
+	if _, ok := r.ReadCachedAt(buf, off); ok {
 		t.Fatalf("read of evicted block should fail")
 	}
-	if n, ok := cr.ReadCachedAt(buf, conf.BlockSize); !ok || n != len(buf) {
+	if n, ok := r.ReadCachedAt(buf, conf.BlockSize); !ok || n != len(buf) {
 		t.Fatalf("cached read at %d: (%d,%v)", conf.BlockSize, n, ok)
 	}
 	if !bytes.Equal(buf, data[conf.BlockSize:conf.BlockSize+len(buf)]) {
@@ -215,7 +214,7 @@ func TestReadCachedAt(t *testing.T) {
 	short := NewOffPage(10)
 	bcache.cache(key, short, true, false)
 	short.Release()
-	if _, ok := cr.ReadCachedAt(buf, conf.BlockSize); ok {
+	if _, ok := r.ReadCachedAt(buf, conf.BlockSize); ok {
 		t.Fatalf("read of a partial cached block should fail")
 	}
 	if _, ok := bcache.exist(key); ok {
@@ -225,7 +224,7 @@ func TestReadCachedAt(t *testing.T) {
 	// cache disabled
 	conf.CacheSize = 0
 	store = NewCachedStore(mem, conf, nil)
-	if _, ok := store.NewReader(1, size).(CachedReader).ReadCachedAt(buf, conf.BlockSize); ok {
+	if _, ok := store.NewReader(1, size).ReadCachedAt(buf, conf.BlockSize); ok {
 		t.Fatalf("read with cache disabled should fail")
 	}
 }
