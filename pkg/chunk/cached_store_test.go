@@ -717,3 +717,34 @@ func TestReadAtRetriesSharedFetchCancelledByAnotherReader(t *testing.T) {
 	require.NoError(t, r.err)
 	require.Equal(t, want, r.data)
 }
+
+type cancelledStore struct {
+	object.ObjectStorage
+	data      []byte
+	cancelled int
+	gets      atomic.Int32
+}
+
+func (s *cancelledStore) Get(ctx context.Context, key string, off, limit int64, getters ...object.AttrGetter) (io.ReadCloser, error) {
+	if int(s.gets.Add(1)) <= s.cancelled {
+		return nil, context.Canceled
+	}
+	return io.NopCloser(bytes.NewReader(s.data)), nil
+}
+
+func TestReadAtRetriesCancelledSharedFetchAtMostTwice(t *testing.T) {
+	const bs = 64 << 10
+	mem, _ := object.CreateStorage("mem", "", "", "", "")
+	conf := defaultConf
+	conf.BlockSize = bs
+	conf.CacheDir = t.TempDir()
+	cancelled := &cancelledStore{ObjectStorage: mem, data: bytes.Repeat([]byte{'b'}, bs), cancelled: 5}
+	store := NewCachedStore(cancelled, conf, nil)
+	shutdownOnCleanup(t, store)
+
+	page := NewOffPage(bs)
+	defer page.Release()
+	_, err := store.NewReader(1, bs).ReadAt(context.Background(), page, 0)
+	require.ErrorIs(t, err, context.Canceled)
+	require.Equal(t, int32(3), cancelled.gets.Load())
+}

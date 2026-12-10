@@ -147,19 +147,22 @@ func (s *rSlice) ReadAt(ctx context.Context, page *Page, off int) (n int, err er
 		}
 	}
 
-	block, err := s.store.group.Execute(key, func() (*Page, error) {
-		tmp := page
-		if boff > 0 || len(p) < blockSize {
-			tmp = NewOffPage(blockSize)
-		} else {
-			tmp.Acquire()
+	var block *Page
+	for retry := 0; ; retry++ {
+		block, err = s.store.group.Execute(key, func() (*Page, error) {
+			tmp := page
+			if boff > 0 || len(p) < blockSize {
+				tmp = NewOffPage(blockSize)
+			} else {
+				tmp.Acquire()
+			}
+			err = s.store.load(ctx, key, tmp, s.store.shouldCache(blockSize), false)
+			return tmp, err
+		})
+		if retry == 2 || !errors.Is(err, context.Canceled) || ctx.Err() != nil {
+			break
 		}
-		err = s.store.load(ctx, key, tmp, s.store.shouldCache(blockSize), false)
-		return tmp, err
-	})
-	if errors.Is(err, context.Canceled) && ctx.Err() == nil {
 		block.Release()
-		return s.ReadAt(ctx, page, off)
 	}
 	defer block.Release()
 	if err != nil {
