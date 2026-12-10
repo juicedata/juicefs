@@ -275,6 +275,15 @@ func TestDuration(t *testing.T) {
 		{"-Inf", 0},
 		{"NaNd", 0},
 		{"Infd", 0},
+		{"1e30", 0},
+		{"-1e30", 0},
+		{"1e400", 0},
+		{"1e30d", 0},
+		{"-1e30d", 0},
+		{"106752d", 0},
+		{"-106752d", 0},
+		{"106751d24h", 0},
+		{"-106751d-24h", 0},
 	}
 	for _, tc := range cases {
 		if got := Duration(tc.input); got != tc.want {
