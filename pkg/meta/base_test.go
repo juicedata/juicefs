@@ -4189,18 +4189,30 @@ func testAttrFlags(t *testing.T, m Meta) {
 				}{
 					{"chmod", SetAttrMode, Attr{Mode: 0600}},
 					{"chmod same", SetAttrMode, Attr{Mode: target.mode}},
+					{"chmod with ctime", SetAttrMode | SetAttrCtime, Attr{Mode: 0600}},
 					{"chown uid", SetAttrUID, Attr{Uid: 2000}},
 					{"chown same uid", SetAttrUID, Attr{Uid: 1000}},
+					{"chown uid with ctime", SetAttrUID | SetAttrCtime, Attr{Uid: 2000}},
 					{"chown gid", SetAttrGID, Attr{Gid: 2000}},
 					{"chown uid+gid", SetAttrUID | SetAttrGID, Attr{Uid: 2000, Gid: 2000}},
 					{"utime atime", SetAttrAtime, Attr{Atime: 3000}},
 					{"utime mtime", SetAttrMtime, Attr{Mtime: 4000}},
 					{"utime both", SetAttrAtime | SetAttrMtime, Attr{Atime: 3000, Mtime: 4000}},
+					{"utime both with ctime", SetAttrAtime | SetAttrMtime | SetAttrCtime, Attr{Atime: 3000, Mtime: 4000}},
 					{"utime same", SetAttrAtime | SetAttrMtime, Attr{Atime: 1000, Mtime: 2000}},
 					{"atime now only", SetAttrAtimeNow, Attr{}},
+					{"atime now with ctime", SetAttrAtime | SetAttrAtimeNow | SetAttrCtime, Attr{Atime: 3000}},
 					{"mtime now only", SetAttrMtimeNow, Attr{}},
+					{"mtime now with ctime", SetAttrMtime | SetAttrMtimeNow | SetAttrCtime, Attr{Mtime: 4000}},
 					{"atime now + explicit mtime", SetAttrAtimeNow | SetAttrMtime, Attr{Mtime: 4000}},
 					{"explicit atime + mtime now", SetAttrAtime | SetAttrMtimeNow, Attr{Atime: 3000}},
+				}
+				if target.ino != fileIno || !flagCase.allowTouch {
+					rejected = append(rejected, struct {
+						name string
+						set  uint16
+						attr Attr
+					}{"mtime with ctime", SetAttrMtime | SetAttrCtime, Attr{Mtime: 4000}})
 				}
 				for _, tc := range rejected {
 					if st := m.CheckSetAttr(ctx, target.ino, tc.set, tc.attr); st != syscall.EPERM {
@@ -4234,6 +4246,13 @@ func testAttrFlags(t *testing.T, m Meta) {
 					{"fuse now flags", SetAttrAtime | SetAttrAtimeNow | SetAttrMtime | SetAttrMtimeNow, Attr{Atime: 1000, Mtime: 2000}},
 					{"negative times", SetAttrAtime | SetAttrMtime, Attr{Atime: -1, Mtime: -1}},
 				}
+				if target.ino == fileIno {
+					touchCases = append(touchCases, struct {
+						name string
+						set  uint16
+						attr Attr
+					}{"writeback now flags", SetAttrAtime | SetAttrAtimeNow | SetAttrMtime | SetAttrCtime, Attr{Atime: 1000, Mtime: 2000}})
+				}
 				for _, tc := range touchCases {
 					if st := m.CheckSetAttr(ctx, target.ino, tc.set, tc.attr); st != wantTouch {
 						t.Fatalf("%s (%s) CheckSetAttr touch %s: got %s, want %s", target.name, flagCase.name, tc.name, st, wantTouch)
@@ -4241,6 +4260,19 @@ func testAttrFlags(t *testing.T, m Meta) {
 					a := tc.attr
 					if st := m.SetAttr(ctx, target.ino, tc.set, 0, &a); st != wantTouch {
 						t.Fatalf("%s (%s) SetAttr touch %s: got %s, want %s", target.name, flagCase.name, tc.name, st, wantTouch)
+					}
+				}
+
+				if target.ino == fileIno && flagCase.allowTouch {
+					flushAttr := Attr{Mtime: 2500}
+					if st := m.CheckSetAttr(ctx, fileIno, SetAttrMtime|SetAttrCtime, flushAttr); st != 0 {
+						t.Fatalf("file (%s) CheckSetAttr writeback flush: got %s, want 0", flagCase.name, st)
+					}
+					if st := m.SetAttr(ctx, fileIno, SetAttrMtime|SetAttrCtime, 0, &flushAttr); st != 0 {
+						t.Fatalf("file (%s) SetAttr writeback flush: got %s, want 0", flagCase.name, st)
+					}
+					if flushAttr.Mtime != 2500 {
+						t.Fatalf("file (%s) writeback flush mtime = %d, want 2500", flagCase.name, flushAttr.Mtime)
 					}
 				}
 

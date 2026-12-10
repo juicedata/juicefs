@@ -3731,7 +3731,13 @@ func (m *baseMeta) mergeAttr(ctx Context, inode Ino, set uint16, cur, attr *Attr
 			if set&(SetAttrAtime|SetAttrMtime|SetAttrAtimeNow|SetAttrMtimeNow) != 0 {
 				atimeNow := set&SetAttrAtimeNow != 0 || (set&SetAttrAtime != 0 && attr.Atime < 0)
 				mtimeNow := set&SetAttrMtimeNow != 0 || (set&SetAttrMtime != 0 && attr.Mtime < 0)
-				if !(atimeNow && mtimeNow) {
+				// With FUSE writeback_cache (trust_local_cmtime), the kernel sends
+				// FATTR_MTIME|FATTR_CTIME to flush dirty write times (fuse_flush_times)
+				// and omits FATTR_MTIME_NOW on utimensat(NULL).
+				kernelMtime := cur.Typ == TypeFile && set&(SetAttrMtime|SetAttrCtime) == SetAttrMtime|SetAttrCtime
+				isWritebackFlush := kernelMtime && set&(SetAttrAtime|SetAttrAtimeNow|SetAttrMtimeNow) == 0
+				isTouchNow := atimeNow && (mtimeNow || kernelMtime)
+				if !isWritebackFlush && !isTouchNow {
 					return nil, syscall.EPERM
 				}
 			}

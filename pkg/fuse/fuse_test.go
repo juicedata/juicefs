@@ -35,6 +35,7 @@ import (
 
 	"github.com/gofrs/flock"
 	"github.com/google/uuid"
+	gofuse "github.com/hanwen/go-fuse/v2/fuse"
 	"github.com/hanwen/go-fuse/v2/posixtest"
 	"github.com/juicedata/juicefs/pkg/chunk"
 	"github.com/juicedata/juicefs/pkg/meta"
@@ -301,5 +302,112 @@ func TestFUSE(t *testing.T) {
 		t.Run(c, func(t *testing.T) {
 			f(t, mp)
 		})
+	}
+}
+
+func TestSetAttrWritebackFlushFlags(t *testing.T) {
+	metaConf := meta.DefaultConf()
+	m := meta.NewClient("memkv://", metaConf)
+	format := &meta.Format{
+		Name:      "test",
+		UUID:      uuid.New().String(),
+		Storage:   "mem",
+		BlockSize: 4096,
+		DirStats:  true,
+	}
+	if err := m.Init(format, true); err != nil {
+		t.Fatalf("init meta: %s", err)
+	}
+	blob, err := object.CreateStorage("mem", "", "", "", "")
+	if err != nil {
+		t.Fatalf("create mem storage: %s", err)
+	}
+	chunkConf := chunk.Config{
+		BlockSize: format.BlockSize * 1024,
+		CacheDir:  "memory",
+		CacheSize: 10 << 20,
+	}
+	store := chunk.NewCachedStore(blob, chunkConf, nil)
+	conf := &vfs.Config{
+		Meta:                 metaConf,
+		Format:               *format,
+		Chunk:                &chunkConf,
+		FuseOpts:             &vfs.FuseOptions{EnableWriteback: true},
+		NonDefaultPermission: true,
+	}
+	v := vfs.NewVFS(conf, m, store, nil, nil)
+	fs := newFileSystem(conf, v)
+
+	rootCtx := vfs.NewLogContext(meta.Background())
+	entry, fh, st := v.Create(rootCtx, meta.RootInode, "append.log", 0644, 0, syscall.O_WRONLY|syscall.O_APPEND)
+	if st != 0 {
+		t.Fatalf("create append.log: %s", st)
+	}
+	defer v.Release(rootCtx, entry.Inode, fh)
+
+	if st := m.SetAttr(meta.Background(), entry.Inode, meta.SetAttrAtime|meta.SetAttrMtime, 0, &meta.Attr{Atime: 1000, Mtime: 2000}); st != 0 {
+		t.Fatalf("init times: %s", st)
+	}
+	if st := m.SetAttr(meta.Background(), entry.Inode, meta.SetAttrFlag, 0, &meta.Attr{Flags: meta.FlagAppend}); st != 0 {
+		t.Fatalf("set FlagAppend: %s", st)
+	}
+
+	callSetAttr := func(valid uint32, mode, uid, gid uint32, atime, mtime uint64, reqFh uint64) (gofuse.Status, gofuse.AttrOut) {
+		in := &gofuse.SetAttrIn{
+			SetAttrInCommon: gofuse.SetAttrInCommon{
+				InHeader: gofuse.InHeader{NodeId: uint64(entry.Inode)},
+				Valid:    valid,
+				Fh:       reqFh,
+				Mode:     mode,
+				Owner:    gofuse.Owner{Uid: uid, Gid: gid},
+				Atime:    atime,
+				Mtime:    mtime,
+			},
+		}
+		var out gofuse.AttrOut
+		return fs.SetAttr(nil, in, &out), out
+	}
+
+	// Kernel fuse_flush_times() on fsync/writeback sends FATTR_MTIME|FATTR_CTIME|FATTR_FH.
+	if code, out := callSetAttr(gofuse.FATTR_MTIME|gofuse.FATTR_CTIME|gofuse.FATTR_FH, 0, 0, 0, 0, 2500, fh); code != 0 {
+		t.Fatalf("append-only writeback flush (new mtime): got %v, want OK", code)
+	} else if out.Attr.Mtime != 2500 {
+		t.Fatalf("append-only writeback flush mtime = %d, want 2500", out.Attr.Mtime)
+	}
+	if code, _ := callSetAttr(gofuse.FATTR_MTIME|gofuse.FATTR_CTIME|gofuse.FATTR_FH, 0, 0, 0, 0, 2500, fh); code != 0 {
+		t.Fatalf("append-only writeback flush (unchanged mtime): got %v, want OK", code)
+	}
+	// Under writeback_cache (trust_local_cmtime), utimensat(NULL) sends FATTR_ATIME|FATTR_ATIME_NOW|FATTR_MTIME|FATTR_CTIME.
+	if code, _ := callSetAttr(gofuse.FATTR_ATIME|gofuse.FATTR_ATIME_NOW|gofuse.FATTR_MTIME|gofuse.FATTR_CTIME, 0, 0, 0, 2500, 2600, 0); code != 0 {
+		t.Fatalf("append-only writeback touch(NULL): got %v, want OK", code)
+	}
+
+	// Explicit attribute changes must still be rejected even when FATTR_CTIME is set.
+	for _, tc := range []struct {
+		name  string
+		valid uint32
+		mode  uint32
+		uid   uint32
+		gid   uint32
+		atime uint64
+		mtime uint64
+	}{
+		{"chmod with ctime", gofuse.FATTR_MODE | gofuse.FATTR_CTIME, 0600, 0, 0, 0, 0},
+		{"chown with ctime", gofuse.FATTR_UID | gofuse.FATTR_GID | gofuse.FATTR_CTIME, 0, 1000, 1000, 0, 0},
+		{"explicit utimes with ctime", gofuse.FATTR_ATIME | gofuse.FATTR_MTIME | gofuse.FATTR_CTIME, 0, 0, 0, 3000, 4000},
+		{"explicit mtime without ctime", gofuse.FATTR_MTIME, 0, 0, 0, 0, 4000},
+		{"atime-now only with ctime", gofuse.FATTR_ATIME | gofuse.FATTR_ATIME_NOW | gofuse.FATTR_CTIME, 0, 0, 0, 3000, 0},
+	} {
+		if code, _ := callSetAttr(tc.valid, tc.mode, tc.uid, tc.gid, tc.atime, tc.mtime, 0); code != gofuse.EPERM {
+			t.Fatalf("append-only %s: got %v, want EPERM", tc.name, code)
+		}
+	}
+
+	// Immutable files must still reject FATTR_MTIME|FATTR_CTIME|FATTR_FH.
+	if st := m.SetAttr(meta.Background(), entry.Inode, meta.SetAttrFlag, 0, &meta.Attr{Flags: meta.FlagImmutable}); st != 0 {
+		t.Fatalf("set FlagImmutable: %s", st)
+	}
+	if code, _ := callSetAttr(gofuse.FATTR_MTIME|gofuse.FATTR_CTIME|gofuse.FATTR_FH, 0, 0, 0, 0, 5000, fh); code != gofuse.EPERM {
+		t.Fatalf("immutable flush: got %v, want EPERM", code)
 	}
 }
