@@ -1492,6 +1492,28 @@ func startSingleProducer(ctx context.Context, tasks chan<- object.Object, src, d
 	return produce(ctx, tasks, srckeys, dstkeys, config, checkpointMgr, prefix)
 }
 
+var errListFailed = fmt.Errorf("listing failed, stop syncing, waiting for pending ones")
+
+// nextObj reads the next object from a listing channel.
+// It returns (nil, nil) only on clean EOF; cancellation or a nil sentinel returns a non-nil error.
+func nextObj(ctx context.Context, ch <-chan object.Object) (object.Object, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	select {
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	case o, ok := <-ch:
+		if !ok {
+			return nil, ctx.Err()
+		}
+		if o == nil {
+			return nil, errListFailed
+		}
+		return o, nil
+	}
+}
+
 func produce(ctx context.Context, tasks chan<- object.Object, srckeys, dstkeys <-chan object.Object, config *Config, checkpointMgr *CheckpointManager, prefix string) (retErr error) {
 	srckeys = filter(ctx, srckeys, config.rules, config)
 	dstkeys = filter(ctx, dstkeys, config.rules, config)
@@ -1509,7 +1531,7 @@ func produce(ctx context.Context, tasks chan<- object.Object, srckeys, dstkeys <
 	defer flushProgress()
 
 	defer func() {
-		if checkpointMgr != nil && retErr == nil && ctx.Err() == nil {
+		if checkpointMgr != nil && retErr == nil {
 			checkpointMgr.MarkListDone(prefix)
 		}
 	}()
@@ -1538,12 +1560,13 @@ func produce(ctx context.Context, tasks chan<- object.Object, srckeys, dstkeys <
 		}
 	}
 
-	for obj := range srckeys {
-		if ctx.Err() != nil {
-			return ctx.Err()
+	for {
+		obj, err := nextObj(ctx, srckeys)
+		if err != nil {
+			return err
 		}
 		if obj == nil {
-			return fmt.Errorf("listing failed, stop syncing, waiting for pending ones")
+			break
 		}
 
 		if !config.Dirs && obj.IsDir() && (!config.Links || !obj.IsSymlink()) {
@@ -1561,11 +1584,12 @@ func produce(ctx context.Context, tasks chan<- object.Object, srckeys, dstkeys <
 			dstobj = nil
 		}
 		if dstobj == nil {
-			for dstobj = range dstkeys {
-				if dstobj == nil {
-					return fmt.Errorf("listing failed, stop syncing, waiting for pending ones")
+			for {
+				dstobj, err = nextObj(ctx, dstkeys)
+				if err != nil {
+					return err
 				}
-				if obj.Key() <= dstobj.Key() {
+				if dstobj == nil || obj.Key() <= dstobj.Key() {
 					break
 				}
 				if handleExtraObject(sendTask, dstobj, config, checkpointMgr) {
@@ -1632,22 +1656,27 @@ func produce(ctx context.Context, tasks chan<- object.Object, srckeys, dstkeys <
 			dstobj = nil
 		}
 	}
-	if config.DeleteDst && ctx.Err() == nil {
+	if config.DeleteDst {
 		if dstobj != nil {
 			if handleExtraObject(sendTask, dstobj, config, checkpointMgr) {
 				return ctx.Err()
 			}
 		}
-		for dstobj = range dstkeys {
+		for {
+			var err error
+			dstobj, err = nextObj(ctx, dstkeys)
+			if err != nil {
+				return err
+			}
 			if dstobj == nil {
-				return fmt.Errorf("listing failed, stop syncing, waiting for pending ones")
+				break
 			}
 			if handleExtraObject(sendTask, dstobj, config, checkpointMgr) {
 				return ctx.Err()
 			}
 		}
 	}
-	return ctx.Err()
+	return nil
 }
 
 type rule struct {
@@ -2135,8 +2164,8 @@ func startProducer(ctx context.Context, tasks chan<- object.Object, src, dst obj
 	// only has the discovered child prefixes, and the rest of this prefix is skipped on resume
 	checkpointMgr.RegisterChildPrefix(prefix, listDepth)
 	if config.Limit == 1 && len(config.rules) == 0 {
-		if produceSingleObject(ctx, tasks, src, dst, prefix, config, checkpointMgr) == nil {
-			return nil
+		if err := produceSingleObject(ctx, tasks, src, dst, prefix, config, checkpointMgr); err == nil || ctx.Err() != nil {
+			return err
 		}
 	}
 	if config.ListThreads <= 1 || listDepth <= 0 {
@@ -2144,6 +2173,51 @@ func startProducer(ctx context.Context, tasks chan<- object.Object, src, dst obj
 	}
 
 	commonPrefix := make(chan object.Object, 1000)
+	startAfter := checkpointMgr.GetLastListedKey(prefix)
+
+	var onChildPrefix func(string)
+	if checkpointMgr != nil {
+		onChildPrefix = func(key string) {
+			if (len(config.rules) == 0 || matchLeveledPath(config.rules, key)) &&
+				key >= config.Start &&
+				(config.End == "" || key <= config.End) {
+				checkpointMgr.RegisterChildPrefix(key, listDepth-1)
+			}
+		}
+	}
+
+	listCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	srckeys, err := listCommonPrefix(listCtx, src, prefix, commonPrefix, !config.Links, startAfter, onChildPrefix, config.ExternalSortDir)
+	if err == utils.ErrNotSUP {
+		return startSingleProducer(ctx, tasks, src, dst, prefix, config, checkpointMgr)
+	} else if err != nil {
+		return fmt.Errorf("list %s with delimiter: %s", src, err)
+	}
+	var dcp chan object.Object
+	var dstOnChildPrefix func(string)
+	if config.DeleteDst {
+		dcp = commonPrefix // search common prefix in dst
+		dstOnChildPrefix = onChildPrefix
+	}
+	var dstkeys <-chan object.Object
+	if config.ForceUpdate && !config.DeleteDst {
+		t := make(chan object.Object)
+		close(t)
+		dstkeys = t
+	} else {
+		dstkeys, err = listCommonPrefix(listCtx, dst, prefix, dcp, !config.Links, startAfter, dstOnChildPrefix, config.ExternalSortDir)
+		if err != nil {
+			cancel()
+			for range srckeys {
+			}
+			if err == utils.ErrNotSUP {
+				return startSingleProducer(ctx, tasks, src, dst, prefix, config, checkpointMgr)
+			}
+			return fmt.Errorf("list %s with delimiter: %s", dst, err)
+		}
+	}
+
 	done := make(chan bool)
 	go func() {
 		defer close(done)
@@ -2192,44 +2266,6 @@ func startProducer(ctx context.Context, tasks chan<- object.Object, src, dst obj
 		}
 	}()
 
-	startAfter := checkpointMgr.GetLastListedKey(prefix)
-
-	var onChildPrefix func(string)
-	if checkpointMgr != nil {
-		onChildPrefix = func(key string) {
-			if (len(config.rules) == 0 || matchLeveledPath(config.rules, key)) &&
-				key >= config.Start &&
-				(config.End == "" || key <= config.End) {
-				checkpointMgr.RegisterChildPrefix(key, listDepth-1)
-			}
-		}
-	}
-
-	listCtx, cancel := context.WithCancel(ctx)
-	defer cancel()
-	srckeys, err := listCommonPrefix(listCtx, src, prefix, commonPrefix, !config.Links, startAfter, onChildPrefix, config.ExternalSortDir)
-	if err == utils.ErrNotSUP {
-		return startSingleProducer(ctx, tasks, src, dst, prefix, config, checkpointMgr)
-	} else if err != nil {
-		return fmt.Errorf("list %s with delimiter: %s", src, err)
-	}
-	var dcp chan object.Object
-	if config.DeleteDst {
-		dcp = commonPrefix // search common prefix in dst
-	}
-	var dstkeys <-chan object.Object
-	if config.ForceUpdate && !config.DeleteDst {
-		t := make(chan object.Object)
-		close(t)
-		dstkeys = t
-	} else {
-		dstkeys, err = listCommonPrefix(listCtx, dst, prefix, dcp, !config.Links, startAfter, nil, config.ExternalSortDir)
-		if err == utils.ErrNotSUP {
-			return startSingleProducer(ctx, tasks, src, dst, prefix, config, checkpointMgr)
-		} else if err != nil {
-			return fmt.Errorf("list %s with delimiter: %s", dst, err)
-		}
-	}
 	// sync returned objects
 	err = produce(ctx, tasks, srckeys, dstkeys, config, checkpointMgr, prefix)
 	if err != nil {

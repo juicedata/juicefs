@@ -1769,4 +1769,34 @@ func TestSyncCancel(t *testing.T) {
 			}
 		}
 	})
+
+	t.Run("dst cancel does not fake EOF", func(t *testing.T) {
+		src, _ := object.CreateStorage("mem", "", "", "", "")
+		dst, _ := object.CreateStorage("mem", "", "", "", "")
+		putObjects(t, src, "a")
+		obj, _ := src.Head(ctx, "a")
+
+		cfg := newTestConfig()
+		cfg.Existing = true
+		ckptMgr := NewCheckpointManager(src, dst, cfg)
+
+		srckeys := make(chan object.Object, 1)
+		srckeys <- obj
+		close(srckeys)
+		dstkeys := make(chan object.Object)
+		tasks := make(chan object.Object, 1)
+
+		pCtx, cancel := context.WithCancel(context.Background())
+		go func() {
+			time.Sleep(10 * time.Millisecond)
+			cancel()
+			close(dstkeys)
+		}()
+		if err := produce(pCtx, tasks, srckeys, dstkeys, cfg, ckptMgr, ""); !errors.Is(err, context.Canceled) {
+			t.Fatalf("expected context.Canceled, got %v", err)
+		}
+		if last := ckptMgr.GetLastListedKey(""); last != "" {
+			t.Fatalf("expected LastListedKey untouched on dst cancel, got %q", last)
+		}
+	})
 }
