@@ -5931,7 +5931,15 @@ func testCloneCompactionRace(t *testing.T, m, other Meta, onChunkRead func(src I
 					t.Fatalf("clone: %s", st)
 				}
 			case "BatchClone":
-				entries := []*Entry{{Inode: src, Name: []byte("f"), Attr: &Attr{Typ: TypeFile}}}
+				// the length of the first file makes Redis clone src in another transaction
+				var big Ino
+				if st := m.Mknod(ctx, srcDir, "big", TypeFile, 0644, 022, 0, "", &big, nil); st != 0 {
+					t.Fatalf("mknod big: %s", st)
+				}
+				entries := []*Entry{
+					{Inode: big, Name: []byte("big"), Attr: &Attr{Typ: TypeFile, Length: 1 << 40}},
+					{Inode: src, Name: []byte("f"), Attr: &Attr{Typ: TypeFile}},
+				}
 				if st := m.getBase().BatchClone(ctx, srcDir, dstDir, entries, 0, 022, &count); st != 0 {
 					t.Fatalf("batch clone: %s", st)
 				}

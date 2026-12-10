@@ -664,15 +664,16 @@ func TestRedisHscanToMap(t *testing.T) {
 	}
 }
 
-// chunkReadHook calls fn after each read of the chunk stored in key.
-type chunkReadHook struct {
-	key string
-	fn  func()
+// cmdHook calls fn after each pipeline or single command, with the number of commands in it that have
+// this name, and this key if it's not empty.
+type cmdHook struct {
+	name, key string
+	fn        func(n int)
 }
 
-func (h *chunkReadHook) DialHook(next redis.DialHook) redis.DialHook { return next }
+func (h *cmdHook) DialHook(next redis.DialHook) redis.DialHook { return next }
 
-func (h *chunkReadHook) ProcessHook(next redis.ProcessHook) redis.ProcessHook {
+func (h *cmdHook) ProcessHook(next redis.ProcessHook) redis.ProcessHook {
 	return func(ctx context.Context, cmd redis.Cmder) error {
 		err := next(ctx, cmd)
 		h.check(cmd)
@@ -680,7 +681,7 @@ func (h *chunkReadHook) ProcessHook(next redis.ProcessHook) redis.ProcessHook {
 	}
 }
 
-func (h *chunkReadHook) ProcessPipelineHook(next redis.ProcessPipelineHook) redis.ProcessPipelineHook {
+func (h *cmdHook) ProcessPipelineHook(next redis.ProcessPipelineHook) redis.ProcessPipelineHook {
 	return func(ctx context.Context, cmds []redis.Cmder) error {
 		err := next(ctx, cmds)
 		h.check(cmds...)
@@ -688,11 +689,15 @@ func (h *chunkReadHook) ProcessPipelineHook(next redis.ProcessPipelineHook) redi
 	}
 }
 
-func (h *chunkReadHook) check(cmds ...redis.Cmder) {
+func (h *cmdHook) check(cmds ...redis.Cmder) {
+	n := 0
 	for _, cmd := range cmds {
-		if cmd.Name() == "lrange" && cmd.Args()[1] == h.key {
-			h.fn()
+		if cmd.Name() == h.name && (h.key == "" || cmd.Args()[1] == h.key) {
+			n++
 		}
+	}
+	if n > 0 {
+		h.fn(n)
 	}
 }
 
@@ -704,7 +709,7 @@ func TestRedisCloneCompactionRace(t *testing.T) {
 	}
 	t.Cleanup(func() { _ = other.Shutdown() })
 	testCloneCompactionRace(t, m, other, func(src Ino, fn func()) {
-		m.rdb.AddHook(&chunkReadHook{key: m.chunkKey(src, 0), fn: fn})
+		m.rdb.AddHook(&cmdHook{name: "lrange", key: m.chunkKey(src, 0), fn: func(int) { fn() }})
 	})
 }
 
@@ -757,5 +762,98 @@ func TestRedisCloneManyChunks(t *testing.T) {
 				t.Fatalf("inode %d chunk %d: got slice %d, want %d", ino, indx, id, ids[indx])
 			}
 		}
+	}
+}
+
+func TestRedisBatchCloneSplitsChunks(t *testing.T) {
+	m := newTestRedisMeta(t, 12)
+	ctx := Background()
+	var srcDir Ino
+	if st := m.Mkdir(ctx, RootInode, "src", 0777, 022, 0, &srcDir, nil); st != 0 {
+		t.Fatalf("mkdir src: %s", st)
+	}
+	const size = 64 << 10
+	lastChunks := []uint32{400, 400, 400, 2500, 1}
+	entries := make([]*Entry, len(lastChunks))
+	ids := make([]map[uint32]uint64, len(lastChunks))
+	for i, last := range lastChunks {
+		name := fmt.Sprintf("f%d", i)
+		var ino Ino
+		if st := m.Mknod(ctx, srcDir, name, TypeFile, 0644, 022, 0, "", &ino, nil); st != 0 {
+			t.Fatalf("mknod %s: %s", name, st)
+		}
+		ids[i] = make(map[uint32]uint64)
+		for _, indx := range []uint32{0, last / 2, last} {
+			var id uint64
+			if st := m.NewSlice(ctx, &id); st != 0 {
+				t.Fatalf("new slice: %s", st)
+			}
+			if st := m.Write(ctx, ino, indx, 0, Slice{Id: id, Size: size, Len: size}, time.Now()); st != 0 {
+				t.Fatalf("write %s: %s", name, st)
+			}
+			ids[i][indx] += id
+		}
+		entries[i] = &Entry{Inode: ino, Name: []byte(name), Attr: &Attr{}}
+		if st := m.GetAttr(ctx, ino, entries[i].Attr); st != 0 {
+			t.Fatalf("getattr %s: %s", name, st)
+		}
+	}
+
+	var execs, reads int
+	m.rdb.AddHook(&cmdHook{name: "exec", fn: func(n int) { execs += n }})
+	m.rdb.AddHook(&cmdHook{name: "lrange", fn: func(n int) { reads = max(reads, n) }})
+	for _, c := range []struct {
+		name         string
+		transactions int
+	}{
+		{"Attr", 4},   // the first two files together, each other file alone
+		{"NoAttr", 1}, // as in changelog replay
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			var dstDir Ino
+			if st := m.Mkdir(ctx, RootInode, "dst"+c.name, 0777, 022, 0, &dstDir, nil); st != 0 {
+				t.Fatalf("mkdir dst: %s", st)
+			}
+			var listed []*Entry
+			for _, i := range []int{0, 1, 2, 3, 4, 3} { // a listing can return an entry twice
+				e := *entries[i]
+				if c.name == "NoAttr" {
+					e.Attr = nil
+				}
+				listed = append(listed, &e)
+			}
+
+			execs, reads = 0, 0
+			var count uint64
+			if st := m.BatchClone(ctx, srcDir, dstDir, listed, 0, 022, &count); st != 0 || count != uint64(len(entries)) {
+				t.Fatalf("batch clone: %d files, %s", count, st)
+			}
+			if execs != c.transactions {
+				t.Errorf("transactions: got %d, want %d", execs, c.transactions)
+			}
+			if reads != maxWatchChunks {
+				t.Errorf("chunks in the biggest pipeline: got %d, want %d", reads, maxWatchChunks)
+			}
+			for i, e := range entries {
+				var ino Ino
+				var attr Attr
+				if st := m.Lookup(ctx, dstDir, string(e.Name), &ino, &attr, false); st != 0 || attr.Length != e.Attr.Length {
+					t.Fatalf("lookup %s: length %d, %s", e.Name, attr.Length, st)
+				}
+				for indx := uint32(0); indx <= lastChunks[i]; indx++ {
+					ss, st := m.doRead(ctx, ino, indx)
+					if st != 0 {
+						t.Fatalf("read %s chunk %d: %s", e.Name, indx, st)
+					}
+					var id uint64
+					for _, s := range ss {
+						id += s.id
+					}
+					if id != ids[i][indx] {
+						t.Fatalf("%s chunk %d: got slice %d, want %d", e.Name, indx, id, ids[i][indx])
+					}
+				}
+			}
+		})
 	}
 }

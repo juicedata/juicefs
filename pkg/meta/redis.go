@@ -5698,15 +5698,21 @@ func (m *redisMeta) doBatchClone(ctx Context, srcParent Ino, dstParent Ino, entr
 	}
 
 	const batchSize = 1000
-	for start := 0; start < len(entries); start += batchSize {
-		end := start + batchSize
-		if end > len(entries) {
-			end = len(entries)
+	nameSet := make(map[string]struct{}, len(entries)) // for all batches, as HSCAN can return a name twice
+	for start, end := 0, 0; start < len(entries); start = end {
+		// limit the chunks as well; the length may be outdated, so use it only to split the entries
+		chunks := 0
+		for end = start; end < len(entries) && end-start < batchSize; end++ {
+			if attr := entries[end].Attr; attr != nil && attr.Typ == TypeFile {
+				chunks += int(attr.Length/ChunkSize) + 1
+			}
+			if chunks > maxWatchChunks && end > start {
+				break
+			}
 		}
 		batch := entries[start:end]
 
 		infos := make([]*cloneInfo, 0, len(batch))
-		nameSet := make(map[string]struct{}, len(batch))
 		srcSet := make(map[Ino]struct{}, len(batch))
 		srcList := make([]Ino, 0, len(batch))
 		for _, e := range batch {
@@ -5730,6 +5736,9 @@ func (m *redisMeta) doBatchClone(ctx Context, srcParent Ino, dstParent Ino, entr
 				srcSet[e.Inode] = struct{}{}
 				srcList = append(srcList, e.Inode)
 			}
+		}
+		if len(infos) == 0 {
+			continue
 		}
 
 		watchKeys := make([]string, 0, len(srcList)*2+1)
@@ -5826,6 +5835,11 @@ func (m *redisMeta) doBatchClone(ctx Context, srcParent Ino, dstParent Ino, entr
 						chunkNum := int(a.Length/ChunkSize) + 1
 						sd.chunks = make([]chunkData, chunkNum)
 						for i := 0; i < chunkNum; i++ {
+							if len(ccmds) > 0 && len(ccmds)%maxWatchChunks == 0 {
+								if _, err := readPipe.Exec(ctx); err != nil && err != redis.Nil {
+									return err
+								}
+							}
 							// watch the chunk as well: compaction can delete its slices without changing the inode
 							key := m.chunkKey(ino, uint32(i))
 							readPipe.Do(ctx, "WATCH", key)
