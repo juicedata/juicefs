@@ -745,6 +745,10 @@ func (cache *diskCache) flush() {
 }
 
 func (cache *diskCache) add(key string, size int32, atime uint32) {
+	cache.addItem(key, size, atime, false)
+}
+
+func (cache *diskCache) addItem(key string, size int32, atime uint32, fromScan bool) {
 	if size == 0 {
 		logger.Warnf("Cache add %s with size 0, atime %d", key, atime) // should not happen
 		return
@@ -752,16 +756,19 @@ func (cache *diskCache) add(key string, size int32, atime uint32) {
 	k := cache.getCacheKey(key)
 	cache.Lock()
 	defer cache.Unlock()
-	iter := cache.keys.get(k)
-	if iter == nil {
-		iter = &cacheItem{size: size, atime: atime}
-	} else {
-		if iter.size > 0 {
-			cache.used -= int64(iter.size + 4096)
+	var prevSize int32
+	if fromScan {
+		if it, ok := cache.keys.peek(k); ok {
+			prevSize = it.size
+			atime = max(atime, it.atime)
 		}
-		iter.size = size
+	} else if iter := cache.keys.get(k); iter != nil {
+		prevSize, atime = iter.size, iter.atime
 	}
-	cache.keys.add(k, *iter) // add or update
+	if prevSize > 0 {
+		cache.used -= int64(prevSize + 4096)
+	}
+	cache.keys.add(k, cacheItem{size: size, atime: atime}) // add or update
 	if size > 0 {
 		cache.used += int64(size + 4096)
 	}
@@ -939,9 +946,8 @@ func (cache *diskCache) uploadStaging() {
 
 func (cache *diskCache) scanCached(fast bool) {
 	cache.Lock()
-	cache.used = 0
-	// atime in memory is more accurate than on disk, inherit it for the next round
-	lastSnap := cache.keys.reset()
+	// Reconcile keys in place via generation marks instead of duplicating the index.
+	cache.keys.beginScan()
 	cache.scanned = false
 	cache.Unlock()
 
@@ -979,24 +985,21 @@ func (cache *diskCache) scanCached(fast bool) {
 					key = strings.ReplaceAll(key, "\\", "/")
 				}
 				atime := uint32(getAtime(fi).Unix())
-				if lastAtime := lastSnap.peekAtime(cache.getCacheKey(key)); lastAtime > atime {
-					atime = lastAtime
-				}
 				size := parseObjOrigSize(key) // track logical size
-				if size == 0 {
-					logger.Warnf("Ignore file with unknown size: %s", path)
+				if size <= 0 || size >= 1<<30 {
+					logger.Warnf("Ignore file with invalid size: %s", path)
 					return nil
 				}
 				if getNlink(fi) > 1 {
-					cache.add(key, -int32(size), atime)
-				} else {
-					cache.add(key, int32(size), atime)
+					size = -size
 				}
+				cache.addItem(key, int32(size), atime, true)
 			}
 		}
 		return nil
 	})
 	cache.Lock()
+	cache.used = cache.keys.endScan()
 	cache.scanned = true
 	logger.Debugf("Found %s cached blocks (%s) in %s with %s", humanize.Comma(int64(cache.keys.len())), humanize.IBytes(uint64(cache.used)), cache.dir, time.Since(start))
 	cache.Unlock()

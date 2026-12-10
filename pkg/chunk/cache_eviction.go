@@ -30,10 +30,20 @@ const (
 )
 
 const notInLru = math.MinInt // to trigger panic when misused
+const scanGenBit int32 = 1 << 30
 
 type cacheItem struct {
 	size  int32
 	atime uint32
+}
+
+func (it cacheItem) scanGen() bool { return ((it.size>>30)^(it.size>>31))&1 != 0 }
+
+func (it cacheItem) withScanGen(gen bool) cacheItem {
+	if it.scanGen() != gen {
+		it.size ^= scanGenBit
+	}
+	return it
 }
 
 type KeyIndex interface {
@@ -42,9 +52,11 @@ type KeyIndex interface {
 	// remove removes key, staging blocks will not be removed unless explicitly requested
 	remove(key cacheKey, staging bool) *cacheItem
 	get(key cacheKey) *cacheItem
+	peek(key cacheKey) (cacheItem, bool)
 	peekAtime(key cacheKey) uint32
 	len() int
-	reset() KeyIndex
+	beginScan()
+	endScan() int64
 	// randomIter iterates over all items randomly
 	randomIter() func(yield func(key cacheKey, item cacheItem) bool)
 	// evictionIter evicts items based on different evict policies, yielding each evicted item
@@ -72,7 +84,8 @@ func NewKeyIndex(config *Config) (KeyIndex, error) {
 
 // noneEviction is a policy that does nothing.
 type noneEviction struct {
-	keys map[cacheKey]cacheItem
+	keys    map[cacheKey]cacheItem
+	scanGen bool
 }
 
 func (p *noneEviction) name() string {
@@ -80,7 +93,7 @@ func (p *noneEviction) name() string {
 }
 
 func (p *noneEviction) add(key cacheKey, item cacheItem) {
-	p.keys[key] = item
+	p.keys[key] = item.withScanGen(p.scanGen)
 }
 
 func (p *noneEviction) remove(key cacheKey, staging bool) *cacheItem {
@@ -92,6 +105,7 @@ func (p *noneEviction) remove(key cacheKey, staging bool) *cacheItem {
 		return nil
 	}
 	delete(p.keys, key)
+	item = item.withScanGen(false)
 	return &item
 }
 
@@ -99,9 +113,15 @@ func (p *noneEviction) get(key cacheKey) *cacheItem {
 	if iter, ok := p.keys[key]; ok {
 		// update atime
 		p.keys[key] = cacheItem{iter.size, uint32(time.Now().Unix())}
+		iter = iter.withScanGen(false)
 		return &iter
 	}
 	return nil
+}
+
+func (p *noneEviction) peek(key cacheKey) (cacheItem, bool) {
+	item, ok := p.keys[key]
+	return item.withScanGen(false), ok
 }
 
 func (p *noneEviction) peekAtime(key cacheKey) uint32 {
@@ -112,16 +132,24 @@ func (p *noneEviction) len() int {
 	return len(p.keys)
 }
 
-func (p *noneEviction) reset() KeyIndex {
-	snap := &noneEviction{keys: p.keys}
-	p.keys = make(map[cacheKey]cacheItem, len(p.keys))
-	return snap
+func (p *noneEviction) beginScan() { p.scanGen = !p.scanGen }
+
+func (p *noneEviction) endScan() int64 {
+	var used int64
+	for k, v := range p.keys {
+		if v.scanGen() != p.scanGen {
+			delete(p.keys, k)
+		} else if s := v.withScanGen(false).size; s > 0 {
+			used += int64(s + 4096)
+		}
+	}
+	return used
 }
 
 func (p *noneEviction) randomIter() func(yield func(key cacheKey, item cacheItem) bool) {
 	return func(yield func(key cacheKey, item cacheItem) bool) {
 		for k, v := range p.keys {
-			if !yield(k, v) {
+			if !yield(k, v.withScanGen(false)) {
 				return
 			}
 		}
@@ -140,15 +168,6 @@ type randomEviction struct {
 
 func (p *randomEviction) name() string {
 	return Eviction2Random
-}
-
-func (p *randomEviction) reset() KeyIndex {
-	snap := &randomEviction{
-		noneEviction: noneEviction{keys: p.keys},
-		cacheExpire:  p.cacheExpire,
-	}
-	p.keys = make(map[cacheKey]cacheItem, len(p.keys))
-	return snap
 }
 
 func (p *randomEviction) evictionIter() func(yield func(key cacheKey, item cacheItem) bool) {
@@ -173,7 +192,7 @@ func (p *randomEviction) evictionIter() func(yield func(key cacheKey, item cache
 			cnt++
 			if cnt > 1 {
 				delete(p.keys, lastK)
-				if !yield(lastK, lastValue) {
+				if !yield(lastK, lastValue.withScanGen(false)) {
 					return
 				}
 				cnt = 0
@@ -201,8 +220,8 @@ func (h atimeHeap) Less(i, j int) bool { // min-heap
 	if h[i].atime != h[j].atime {
 		return h[i].atime < h[j].atime
 	}
-	if h[i].size != h[j].size {
-		return h[i].size > h[j].size // prefer deleting larger blocks
+	if si, sj := h[i].withScanGen(false).size, h[j].withScanGen(false).size; si != sj {
+		return si > sj // prefer deleting larger blocks
 	}
 	return h[i].key.id < h[j].key.id
 }
@@ -223,6 +242,7 @@ func (h *atimeHeap) Pop() any {
 	old := *h
 	n := len(old)
 	item := old[n-1]
+	old[n-1] = heapItem{}
 	item.pos = notInLru
 	*h = old[0 : n-1]
 	return item
@@ -232,6 +252,7 @@ func (h *atimeHeap) Pop() any {
 type lruEviction struct {
 	keys    map[cacheKey]*lruItem
 	lruHeap atimeHeap
+	scanGen bool
 }
 
 func (p *lruEviction) name() string {
@@ -239,19 +260,25 @@ func (p *lruEviction) name() string {
 }
 
 func (p *lruEviction) add(key cacheKey, item cacheItem) {
+	tagged := item.withScanGen(p.scanGen)
 	if iter, ok := p.keys[key]; !ok {
-		iter = &lruItem{cacheItem: item, pos: notInLru}
+		iter = &lruItem{cacheItem: tagged, pos: notInLru}
 		p.keys[key] = iter
-		if iter.size > 0 { // don't add staging blocks to lru as they should not be evicted in `cleanupFull`
-			heap.Push(&p.lruHeap, heapItem{iter, &key})
+		if item.size > 0 { // don't add staging blocks to lru as they should not be evicted in `cleanupFull`
+			k := key
+			heap.Push(&p.lruHeap, heapItem{iter, &k})
 		}
 	} else {
-		iter.cacheItem = item
+		changed := iter.withScanGen(false) != item.withScanGen(false)
+		iter.cacheItem = tagged
 		if iter.pos == notInLru {
-			if iter.size > 0 {
-				heap.Push(&p.lruHeap, heapItem{iter, &key})
+			if item.size > 0 {
+				k := key
+				heap.Push(&p.lruHeap, heapItem{iter, &k})
 			}
-		} else {
+		} else if item.size < 0 {
+			heap.Remove(&p.lruHeap, iter.pos)
+		} else if changed {
 			heap.Fix(&p.lruHeap, iter.pos)
 		}
 	}
@@ -269,7 +296,8 @@ func (p *lruEviction) remove(key cacheKey, staging bool) *cacheItem {
 	if item.pos != notInLru {
 		heap.Remove(&p.lruHeap, item.pos)
 	}
-	return &item.cacheItem
+	res := item.withScanGen(false)
+	return &res
 }
 
 func (p *lruEviction) get(key cacheKey) *cacheItem {
@@ -279,9 +307,17 @@ func (p *lruEviction) get(key cacheKey) *cacheItem {
 		if iter.pos != notInLru {
 			heap.Fix(&p.lruHeap, iter.pos)
 		}
-		return &iter.cacheItem
+		res := iter.withScanGen(false)
+		return &res
 	}
 	return nil
+}
+
+func (p *lruEviction) peek(key cacheKey) (cacheItem, bool) {
+	if item, ok := p.keys[key]; ok {
+		return item.withScanGen(false), true
+	}
+	return cacheItem{}, false
 }
 
 func (p *lruEviction) peekAtime(key cacheKey) uint32 {
@@ -295,20 +331,27 @@ func (p *lruEviction) len() int {
 	return len(p.keys)
 }
 
-func (p *lruEviction) reset() KeyIndex {
-	snap := &lruEviction{
-		keys:    p.keys,
-		lruHeap: p.lruHeap,
+func (p *lruEviction) beginScan() { p.scanGen = !p.scanGen }
+
+func (p *lruEviction) endScan() int64 {
+	var used int64
+	for k, v := range p.keys {
+		if v.scanGen() != p.scanGen {
+			delete(p.keys, k)
+			if v.pos != notInLru {
+				heap.Remove(&p.lruHeap, v.pos)
+			}
+		} else if s := v.withScanGen(false).size; s > 0 {
+			used += int64(s + 4096)
+		}
 	}
-	p.keys = make(map[cacheKey]*lruItem, len(p.keys))
-	p.lruHeap = make(atimeHeap, 0, len(p.lruHeap))
-	return snap
+	return used
 }
 
 func (p *lruEviction) randomIter() func(yield func(key cacheKey, item cacheItem) bool) {
 	return func(yield func(key cacheKey, item cacheItem) bool) {
 		for k, v := range p.keys {
-			if !yield(k, v.cacheItem) {
+			if !yield(k, v.withScanGen(false)) {
 				return
 			}
 		}
@@ -324,7 +367,7 @@ func (p *lruEviction) evictionIter() func(yield func(key cacheKey, item cacheIte
 				continue
 			}
 			delete(p.keys, *item.key)
-			if !yield(*item.key, item.lruItem.cacheItem) {
+			if !yield(*item.key, item.lruItem.withScanGen(false)) {
 				return
 			}
 		}
