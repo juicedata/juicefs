@@ -38,6 +38,7 @@ import (
 	"time"
 
 	"github.com/juicedata/juicefs/pkg/object"
+	"github.com/juicedata/juicefs/pkg/utils"
 	"github.com/juju/ratelimit"
 )
 
@@ -1799,4 +1800,153 @@ func TestSyncCancel(t *testing.T) {
 			t.Fatalf("expected LastListedKey untouched on dst cancel, got %q", last)
 		}
 	})
+}
+
+type permDenyListStore struct {
+	object.ObjectStorage
+	deny map[string]error
+}
+
+func (s *permDenyListStore) List(ctx context.Context, prefix, startAfter, token, delimiter string, limit int64, followLink bool) ([]object.Object, bool, string, error) {
+	if delimiter != "/" {
+		return nil, false, "", utils.ErrNotSUP
+	}
+	if err, ok := s.deny[prefix]; ok {
+		return nil, false, "", err
+	}
+	return s.ObjectStorage.List(ctx, prefix, startAfter, token, delimiter, limit, followLink)
+}
+
+func (s *permDenyListStore) ListAll(ctx context.Context, prefix, marker string, followLink bool) (<-chan object.Object, error) {
+	return nil, utils.ErrNotSUP
+}
+
+func TestSyncPermissionDeniedDir(t *testing.T) {
+	resetGlobals := func() {
+		srcDelayDelMu.Lock()
+		srcDelayDel = nil
+		srcDelayDelMu.Unlock()
+		dstDelayDelMu.Lock()
+		dstDelayDel = nil
+		dstDelayDelMu.Unlock()
+		failed = nil
+	}
+	defer resetGlobals()
+
+	assertExists := func(t *testing.T, s object.ObjectStorage, key string) {
+		t.Helper()
+		if _, err := s.Head(ctx, key); err != nil {
+			t.Fatalf("expected %s to exist, got err: %s", key, err)
+		}
+	}
+
+	cases := []struct {
+		name        string
+		deny        map[string]error
+		listThreads int
+		listDepth   int
+		deleteDst   bool
+		dry         bool
+		wantCopied  bool
+	}{
+		{
+			name:        "normal-single",
+			deny:        map[string]error{"secret/": os.ErrPermission},
+			listThreads: 1,
+			listDepth:   1,
+			wantCopied:  true,
+		},
+		{
+			name:        "delete-dst-single",
+			deny:        map[string]error{"secret/": os.ErrPermission},
+			listThreads: 1,
+			listDepth:   1,
+			deleteDst:   true,
+			wantCopied:  true,
+		},
+		{
+			name:        "delete-dst-parallel",
+			deny:        map[string]error{"secret/": os.ErrPermission, "nested/secret/": os.ErrPermission},
+			listThreads: 2,
+			listDepth:   1,
+			deleteDst:   true,
+			wantCopied:  true,
+		},
+		{
+			name:        "delete-dst-parallel-depth2-dry",
+			deny:        map[string]error{"secret/": os.ErrPermission},
+			listThreads: 2,
+			listDepth:   2,
+			deleteDst:   true,
+			dry:         true,
+		},
+		{
+			name:        "normal-root",
+			deny:        map[string]error{"": os.ErrPermission},
+			listThreads: 1,
+			listDepth:   1,
+		},
+		{
+			name:        "delete-dst-root",
+			deny:        map[string]error{"": os.ErrPermission},
+			listThreads: 1,
+			listDepth:   1,
+			deleteDst:   true,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			resetGlobals()
+			srcBase, err := object.CreateStorage("file", t.TempDir()+"/", "", "", "")
+			if err != nil {
+				t.Fatalf("create src: %s", err)
+			}
+			dst, err := object.CreateStorage("file", t.TempDir()+"/", "", "", "")
+			if err != nil {
+				t.Fatalf("create dst: %s", err)
+			}
+			for _, k := range []string{"a.txt", "nested/ok.txt", "nested/secret/deep.txt", "secret/keep.txt", "z.txt"} {
+				if err := srcBase.Put(ctx, k, bytes.NewReader([]byte("src:"+k))); err != nil {
+					t.Fatalf("put src %s: %s", k, err)
+				}
+			}
+			for _, k := range []string{"extra.txt", "nested/secret/deep.txt", "secret/keep.txt", "zzz_extra.txt"} {
+				if err := dst.Put(ctx, k, bytes.NewReader([]byte("dst:"+k))); err != nil {
+					t.Fatalf("put dst %s: %s", k, err)
+				}
+			}
+
+			src := &permDenyListStore{ObjectStorage: srcBase, deny: tc.deny}
+			cfg := &Config{
+				Threads:     2,
+				ListThreads: tc.listThreads,
+				ListDepth:   tc.listDepth,
+				Dirs:        true,
+				DeleteDst:   tc.deleteDst,
+				Dry:         tc.dry,
+				Limit:       -1,
+				MaxSize:     math.MaxInt64,
+			}
+			err = Sync(ctx, src, dst, cfg)
+			if tc.deleteDst {
+				if err == nil {
+					t.Fatalf("expected Sync with --delete-dst to fail on unreadable source dir")
+				}
+			} else if err != nil {
+				t.Fatalf("Sync failed: %s", err)
+			}
+
+			assertExists(t, dst, "secret/keep.txt")
+			assertExists(t, dst, "nested/secret/deep.txt")
+			if tc.listThreads == 1 {
+				assertExists(t, dst, "zzz_extra.txt")
+			}
+			if tc.wantCopied {
+				assertExists(t, dst, "a.txt")
+				assertExists(t, dst, "nested/ok.txt")
+				assertExists(t, dst, "z.txt")
+			}
+		})
+	}
 }

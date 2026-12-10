@@ -116,6 +116,7 @@ func TestShouldRetry(t *testing.T) {
 		{nil, false},
 		{context.Canceled, false},
 		{os.ErrNotExist, false},
+		{fmt.Errorf("%w: forbidden", os.ErrPermission), false},
 		{&os.PathError{Op: "open", Path: "/x", Err: syscall.ENOENT}, false},
 		{&os.PathError{Op: "open", Path: "/x", Err: syscall.EACCES}, false},
 		{&os.PathError{Op: "write", Path: "/x", Err: syscall.ENOSPC}, false},

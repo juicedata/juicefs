@@ -460,9 +460,11 @@ func (c *cifsStore) List(ctx context.Context, prefix, marker, token, delimiter s
 		}
 		return nil
 	})
-	if os.IsNotExist(err) || os.IsPermission(err) {
-		logger.Warnf("skip %s: %s", dir, err)
-		return nil, false, "", nil
+	if err != nil {
+		if os.IsNotExist(err) {
+			return nil, false, "", nil
+		}
+		return nil, false, "", err
 	}
 
 	// Sort entries by name

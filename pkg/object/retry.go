@@ -56,7 +56,7 @@ func (r *withRetry) Unwrap() ObjectStorage {
 
 func shouldRetry(err error) bool {
 	if err == nil || errors.Is(err, context.Canceled) || errors.Is(err, os.ErrNotExist) ||
-		errors.Is(err, utils.ErrNotSUP) || errors.Is(err, utils.ErrUnsafeKey) {
+		errors.Is(err, os.ErrPermission) || errors.Is(err, utils.ErrNotSUP) || errors.Is(err, utils.ErrUnsafeKey) {
 		return false
 	}
 	var code int
