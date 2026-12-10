@@ -3293,6 +3293,32 @@ func (m *redisMeta) doWrite(ctx Context, inode Ino, indx uint32, off uint32, sli
 	}, m.inodeKey(inode)))
 }
 
+// maxWatchChunks limits the chunks in one pipeline, because a timeout covers the whole pipeline
+// and WATCH gets slower with each key that is already watched.
+const maxWatchChunks = 1000
+
+// watchChunks reads chunks [first, last] of the inode, and watches them as well: compaction can delete
+// their slices without changing the inode.
+func (m *redisMeta) watchChunks(ctx Context, tx *redis.Tx, inode Ino, first, last uint64) ([][]string, error) {
+	vals := make([][]string, 0, last-first+1)
+	for start := first; start <= last; start += maxWatchChunks {
+		pipe := tx.Pipeline()
+		var cmds []*redis.StringSliceCmd
+		for i := start; i <= last && i < start+maxWatchChunks; i++ {
+			key := m.chunkKey(inode, uint32(i))
+			pipe.Do(ctx, "WATCH", key)
+			cmds = append(cmds, pipe.LRange(ctx, key, 0, -1))
+		}
+		if _, err := pipe.Exec(ctx); err != nil {
+			return nil, err
+		}
+		for _, cmd := range cmds {
+			vals = append(vals, cmd.Val())
+		}
+	}
+	return vals, nil
+}
+
 func (m *redisMeta) CopyFileRange(ctx Context, fin Ino, offIn uint64, fout Ino, offOut uint64, size uint64, flags uint32, copied, outLength *uint64) syscall.Errno {
 	defer m.timeit("CopyFileRange", time.Now())
 	f := m.of.find(fout)
@@ -3354,13 +3380,9 @@ func (m *redisMeta) CopyFileRange(ctx Context, fin Ino, offIn uint64, fout Ino, 
 			*outLength = attr.Length
 		}
 
-		var vals [][]string
-		for i := offIn / ChunkSize; i <= (offIn+size)/ChunkSize; i++ {
-			val, err := tx.LRange(ctx, m.chunkKey(fin, uint32(i)), 0, -1).Result()
-			if err != nil {
-				return err
-			}
-			vals = append(vals, val)
+		vals, err := m.watchChunks(ctx, tx, fin, offIn/ChunkSize, (offIn+size)/ChunkSize)
+		if err != nil {
+			return err
 		}
 
 		_, err = tx.TxPipelined(ctx, func(pipe redis.Pipeliner) error {
@@ -5610,17 +5632,9 @@ func (m *redisMeta) doCloneEntry(ctx Context, srcIno Ino, parent Ino, name strin
 			case TypeFile:
 				// copy chunks
 				if attr.Length != 0 {
-					var vals [][]string
-					for i := 0; i <= int(attr.Length/ChunkSize); i++ {
-						// watch the chunk as well: compaction can delete its slices without changing the inode
-						key := m.chunkKey(srcIno, uint32(i))
-						readPipe := tx.Pipeline()
-						readPipe.Do(ctx, "WATCH", key)
-						cmd := readPipe.LRange(ctx, key, 0, -1)
-						if _, err := readPipe.Exec(ctx); err != nil {
-							return err
-						}
-						vals = append(vals, cmd.Val())
+					vals, err := m.watchChunks(ctx, tx, srcIno, 0, attr.Length/ChunkSize)
+					if err != nil {
+						return err
 					}
 
 					for i, sv := range vals {

@@ -5855,7 +5855,7 @@ func testClone(t *testing.T, m Meta) {
 }
 
 // testCloneCompactionRace compacts the source file from another client, with trash disabled, while m
-// clones it. onChunkRead must call fn right after m has read the chunks of src in the clone transaction.
+// clones or copies it. onChunkRead must call fn right after m has read the chunks of src in that transaction.
 func testCloneCompactionRace(t *testing.T, m, other Meta, onChunkRead func(src Ino, fn func())) {
 	if err := m.Reset(); err != nil {
 		t.Fatalf("reset meta: %s", err)
@@ -5875,16 +5875,18 @@ func testCloneCompactionRace(t *testing.T, m, other Meta, onChunkRead func(src I
 		deleted[args[0].(uint64)] = true
 		return nil
 	})
-	// SQL blocks the compaction until the clone commits, other engines let it commit first
-	_, blocked := m.(*dbMeta)
-	wait := 10 * time.Second
-	if blocked {
-		wait = time.Second
-	}
+	_, isSQL := m.(*dbMeta)
 
 	ctx := Background()
-	for _, name := range []string{"Clone", "BatchClone"} {
+	for _, name := range []string{"Clone", "BatchClone", "CopyFileRange"} {
 		t.Run(name, func(t *testing.T) {
+			// SQLite blocks the compaction if the transaction has written something before it reads the
+			// chunks, as the clones do; otherwise the compaction commits first
+			blocked := isSQL && name != "CopyFileRange"
+			wait := 10 * time.Second
+			if blocked {
+				wait = time.Second
+			}
 			var srcDir, dstDir, src, dst Ino
 			if st := m.Mkdir(ctx, RootInode, "src"+name, 0777, 022, 0, &srcDir, nil); st != 0 {
 				t.Fatalf("mkdir src: %s", st)
@@ -5923,14 +5925,22 @@ func testCloneCompactionRace(t *testing.T, m, other Meta, onChunkRead func(src I
 				})
 			})
 			var count, total uint64
-			if name == "Clone" {
+			switch name {
+			case "Clone":
 				if st := m.Clone(ctx, srcDir, src, dstDir, "f", 0, 022, 1, &count, &total); st != 0 {
 					t.Fatalf("clone: %s", st)
 				}
-			} else {
+			case "BatchClone":
 				entries := []*Entry{{Inode: src, Name: []byte("f"), Attr: &Attr{Typ: TypeFile}}}
 				if st := m.getBase().BatchClone(ctx, srcDir, dstDir, entries, 0, 022, &count); st != 0 {
 					t.Fatalf("batch clone: %s", st)
+				}
+			case "CopyFileRange":
+				if st := m.Mknod(ctx, dstDir, "f", TypeFile, 0644, 022, 0, "", &dst, nil); st != 0 {
+					t.Fatalf("mknod dst: %s", st)
+				}
+				if st := m.CopyFileRange(ctx, src, 0, dst, 0, 4*size, 0, &count, nil); st != 0 || count != 4*size {
+					t.Fatalf("copy file range: %d bytes, %s", count, st)
 				}
 			}
 			select {

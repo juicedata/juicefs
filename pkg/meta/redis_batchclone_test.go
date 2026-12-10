@@ -707,3 +707,55 @@ func TestRedisCloneCompactionRace(t *testing.T) {
 		m.rdb.AddHook(&chunkReadHook{key: m.chunkKey(src, 0), fn: fn})
 	})
 }
+
+// The chunks are read in several pipelines, they must end up in the right place.
+func TestRedisCloneManyChunks(t *testing.T) {
+	m := newTestRedisMeta(t, 12)
+	ctx := Background()
+	var src, dst, cloned Ino
+	if st := m.Mknod(ctx, RootInode, "src", TypeFile, 0644, 022, 0, "", &src, nil); st != 0 {
+		t.Fatalf("mknod src: %s", st)
+	}
+	if st := m.Mknod(ctx, RootInode, "dst", TypeFile, 0644, 022, 0, "", &dst, nil); st != 0 {
+		t.Fatalf("mknod dst: %s", st)
+	}
+	const size = 64 << 10
+	ids := make(map[uint32]uint64)
+	for _, indx := range []uint32{0, 999, 1000, 1001, 2000, 2500} {
+		var id uint64
+		if st := m.NewSlice(ctx, &id); st != 0 {
+			t.Fatalf("new slice: %s", st)
+		}
+		if st := m.Write(ctx, src, indx, 0, Slice{Id: id, Size: size, Len: size}, time.Now()); st != 0 {
+			t.Fatalf("write chunk %d: %s", indx, st)
+		}
+		ids[indx] = id
+	}
+
+	var count, total, copied uint64
+	if st := m.Clone(ctx, RootInode, src, RootInode, "cloned", 0, 022, 1, &count, &total); st != 0 {
+		t.Fatalf("clone: %s", st)
+	}
+	if st := m.Lookup(ctx, RootInode, "cloned", &cloned, &Attr{}, false); st != 0 {
+		t.Fatalf("lookup clone: %s", st)
+	}
+	const length = 2500*ChunkSize + size
+	if st := m.CopyFileRange(ctx, src, 0, dst, 0, length, 0, &copied, nil); st != 0 || copied != length {
+		t.Fatalf("copy file range: %d bytes, %s", copied, st)
+	}
+	for _, ino := range []Ino{cloned, dst} {
+		for indx := uint32(0); indx <= 2500; indx++ {
+			ss, st := m.doRead(ctx, ino, indx)
+			if st != 0 {
+				t.Fatalf("read chunk %d: %s", indx, st)
+			}
+			var id uint64
+			for _, s := range ss {
+				id += s.id // holes have id 0
+			}
+			if id != ids[indx] {
+				t.Fatalf("inode %d chunk %d: got slice %d, want %d", ino, indx, id, ids[indx])
+			}
+		}
+	}
+}
