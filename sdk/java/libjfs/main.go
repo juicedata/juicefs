@@ -899,16 +899,12 @@ func jfs_init(credentialPtr uintptr, count int32, cname, cjsonConf, cuser, group
 		}
 		jfs.InitMetrics(registerer)
 		if format.KerbConf != "" {
-			kerbOnce.Do(func() {
-				kerb.init()
-			})
-			kerb.loadConf(name, format.KerbConf, jfs)
-			var credential []byte
 			if credentialPtr == 0 {
 				logger.Errorf("kerberos credential is needed")
 				return nil, nil
 			}
-			credential = toBuf(credentialPtr, count)
+			vol := parseKerbConf(name, format.KerbConf, jfs.Meta())
+			credential := toBuf(credentialPtr, count)
 			hostname, _ := os.Hostname()
 			ip := resolve(hostname)
 			if ip == "" {
@@ -917,7 +913,7 @@ func jfs_init(credentialPtr uintptr, count int32, cname, cjsonConf, cuser, group
 			}
 			var eno syscall.Errno
 			if jConf.AuthMethod == "kerberos" {
-				eno = kerb.auth(name, user, jConf.RealUser, C.GoString(group), ip, hostname, credential)
+				eno = kerb.auth(vol, name, user, jConf.RealUser, C.GoString(group), ip, hostname, credential)
 			} else {
 				tbuf := utils.FromBuffer(credential)
 				id := tbuf.Get32()
@@ -928,6 +924,10 @@ func jfs_init(credentialPtr uintptr, count int32, cname, cjsonConf, cuser, group
 				logger.Errorf("%s auth failed for vol:%s(%s:%s): %s", jConf.AuthMethod, name, user, jConf.RealUser, eno)
 				return nil, nil
 			}
+			kerbOnce.Do(func() {
+				kerb.init()
+			})
+			kerb.setVol(name, vol, jfs)
 		}
 		formats[name] = format
 		if !jConf.ReadOnly && !jConf.NoSession && !jConf.NoBGJob && conf.BackupMeta > 0 {
