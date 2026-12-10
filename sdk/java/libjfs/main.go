@@ -1089,6 +1089,7 @@ func jfs_term(pid int64, h int64, terminate C.int) int32 {
 
 	fslock.Lock()
 	delete(handlers, h)
+	var ret int32
 activeLoop:
 	for k, ws := range activefs {
 		for i := range ws {
@@ -1103,7 +1104,18 @@ activeLoop:
 						for _, p := range w.pushers {
 							p.markClosing()
 						}
-						w.Close()
+						if err := w.Close(); err != nil {
+							logger.Warnf("close filesystem: %s", err)
+							ret = errno(err)
+						}
+						if m := w.Meta(); m != nil {
+							if err := m.Shutdown(); err != nil {
+								logger.Warnf("shutdown meta: %s", err)
+								if ret == 0 {
+									ret = errno(err)
+								}
+							}
+						}
 						delete(activefs, k)
 						closePushers = w.pushers
 					} else {
@@ -1123,7 +1135,7 @@ activeLoop:
 	} else if len(flushPushers) > 0 {
 		runPushers(flushPushers, (*metricsPusher).flush)
 	}
-	return 0
+	return ret
 }
 
 //export jfs_open
