@@ -17,6 +17,7 @@
 package meta
 
 import (
+	"context"
 	"fmt"
 	"reflect"
 	"strconv"
@@ -661,4 +662,48 @@ func TestRedisHscanToMap(t *testing.T) {
 	if !reflect.DeepEqual(wantLarge, got) {
 		t.Fatalf("large hash mismatch: want %d entries got %d entries", len(wantLarge), len(got))
 	}
+}
+
+// chunkReadHook calls fn after each read of the chunk stored in key.
+type chunkReadHook struct {
+	key string
+	fn  func()
+}
+
+func (h *chunkReadHook) DialHook(next redis.DialHook) redis.DialHook { return next }
+
+func (h *chunkReadHook) ProcessHook(next redis.ProcessHook) redis.ProcessHook {
+	return func(ctx context.Context, cmd redis.Cmder) error {
+		err := next(ctx, cmd)
+		h.check(cmd)
+		return err
+	}
+}
+
+func (h *chunkReadHook) ProcessPipelineHook(next redis.ProcessPipelineHook) redis.ProcessPipelineHook {
+	return func(ctx context.Context, cmds []redis.Cmder) error {
+		err := next(ctx, cmds)
+		h.check(cmds...)
+		return err
+	}
+}
+
+func (h *chunkReadHook) check(cmds ...redis.Cmder) {
+	for _, cmd := range cmds {
+		if cmd.Name() == "lrange" && cmd.Args()[1] == h.key {
+			h.fn()
+		}
+	}
+}
+
+func TestRedisCloneCompactionRace(t *testing.T) {
+	m := newTestRedisMeta(t, 12)
+	other, err := newRedisMeta("redis", "127.0.0.1:6379/12", testConfig())
+	if err != nil {
+		t.Fatalf("create meta: %s", err)
+	}
+	t.Cleanup(func() { _ = other.Shutdown() })
+	testCloneCompactionRace(t, m, other, func(src Ino, fn func()) {
+		m.rdb.AddHook(&chunkReadHook{key: m.chunkKey(src, 0), fn: fn})
+	})
 }

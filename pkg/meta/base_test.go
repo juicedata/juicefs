@@ -5854,6 +5854,115 @@ func testClone(t *testing.T, m Meta) {
 	}
 }
 
+// testCloneCompactionRace compacts the source file from another client, with trash disabled, while m
+// clones it. onChunkRead must call fn right after m has read the chunks of src in the clone transaction.
+func testCloneCompactionRace(t *testing.T, m, other Meta, onChunkRead func(src Ino, fn func())) {
+	if err := m.Reset(); err != nil {
+		t.Fatalf("reset meta: %s", err)
+	}
+	if err := m.Init(testFormat(), true); err != nil {
+		t.Fatalf("init meta: %s", err)
+	}
+	if _, err := other.Load(true); err != nil {
+		t.Fatalf("load format: %s", err)
+	}
+	var mu sync.Mutex
+	deleted := make(map[uint64]bool)
+	other.OnMsg(CompactChunk, func(args ...interface{}) error { return nil })
+	other.OnMsg(DeleteSlice, func(args ...interface{}) error {
+		mu.Lock()
+		defer mu.Unlock()
+		deleted[args[0].(uint64)] = true
+		return nil
+	})
+	// SQL blocks the compaction until the clone commits, other engines let it commit first
+	_, blocked := m.(*dbMeta)
+	wait := 10 * time.Second
+	if blocked {
+		wait = time.Second
+	}
+
+	ctx := Background()
+	for _, name := range []string{"Clone", "BatchClone"} {
+		t.Run(name, func(t *testing.T) {
+			var srcDir, dstDir, src, dst Ino
+			if st := m.Mkdir(ctx, RootInode, "src"+name, 0777, 022, 0, &srcDir, nil); st != 0 {
+				t.Fatalf("mkdir src: %s", st)
+			}
+			if st := m.Mkdir(ctx, RootInode, "dst"+name, 0777, 022, 0, &dstDir, nil); st != 0 {
+				t.Fatalf("mkdir dst: %s", st)
+			}
+			if st := m.Mknod(ctx, srcDir, "f", TypeFile, 0644, 022, 0, "", &src, nil); st != 0 {
+				t.Fatalf("mknod: %s", st)
+			}
+			const size = 64 << 10
+			for i := uint32(0); i < 4; i++ {
+				var id uint64
+				if st := m.NewSlice(ctx, &id); st != 0 {
+					t.Fatalf("new slice: %s", st)
+				}
+				if st := m.Write(ctx, src, 0, i*size, Slice{Id: id, Size: size, Len: size}, time.Now()); st != 0 {
+					t.Fatalf("write: %s", st)
+				}
+			}
+
+			var once sync.Once
+			var interleaved bool
+			compacted := make(chan struct{})
+			onChunkRead(src, func() {
+				once.Do(func() {
+					go func() {
+						defer close(compacted)
+						other.(compactor).compactChunk(src, 0, false, true, 0)
+					}()
+					select {
+					case <-compacted:
+						interleaved = true
+					case <-time.After(wait):
+					}
+				})
+			})
+			var count, total uint64
+			if name == "Clone" {
+				if st := m.Clone(ctx, srcDir, src, dstDir, "f", 0, 022, 1, &count, &total); st != 0 {
+					t.Fatalf("clone: %s", st)
+				}
+			} else {
+				entries := []*Entry{{Inode: src, Name: []byte("f"), Attr: &Attr{Typ: TypeFile}}}
+				if st := m.getBase().BatchClone(ctx, srcDir, dstDir, entries, 0, 022, &count); st != 0 {
+					t.Fatalf("batch clone: %s", st)
+				}
+			}
+			select {
+			case <-compacted:
+			case <-time.After(time.Minute):
+				t.Fatal("the source was not compacted")
+			}
+			if interleaved == blocked {
+				t.Fatalf("compaction committed during the clone: got %t, want %t", interleaved, !blocked)
+			}
+			if ss, st := m.getBase().en.doRead(ctx, src, 0); st != 0 || len(ss) != 1 {
+				t.Fatalf("source should have 1 slice after compaction: got %d, %s", len(ss), st)
+			}
+
+			if st := m.Lookup(ctx, dstDir, "f", &dst, &Attr{}, false); st != 0 {
+				t.Fatalf("lookup clone: %s", st)
+			}
+			ss, st := m.getBase().en.doRead(ctx, dst, 0)
+			if st != 0 || len(ss) == 0 {
+				t.Fatalf("read clone: got %d slices, %s", len(ss), st)
+			}
+			mu.Lock()
+			defer mu.Unlock()
+			for _, s := range ss {
+				if deleted[s.id] {
+					t.Errorf("clone uses slice %d, which the compaction deleted", s.id)
+				}
+			}
+		})
+	}
+}
+
 func testCleanupDetachedNodes(t *testing.T, m Meta) {
 	ctx := Background()
 	var srcDir, srcSub, srcFile Ino

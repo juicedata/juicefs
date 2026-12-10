@@ -5612,11 +5612,15 @@ func (m *redisMeta) doCloneEntry(ctx Context, srcIno Ino, parent Ino, name strin
 				if attr.Length != 0 {
 					var vals [][]string
 					for i := 0; i <= int(attr.Length/ChunkSize); i++ {
-						val, err := tx.LRange(ctx, m.chunkKey(srcIno, uint32(i)), 0, -1).Result()
-						if err != nil {
+						// watch the chunk as well: compaction can delete its slices without changing the inode
+						key := m.chunkKey(srcIno, uint32(i))
+						readPipe := tx.Pipeline()
+						readPipe.Do(ctx, "WATCH", key)
+						cmd := readPipe.LRange(ctx, key, 0, -1)
+						if _, err := readPipe.Exec(ctx); err != nil {
 							return err
 						}
-						vals = append(vals, val)
+						vals = append(vals, cmd.Val())
 					}
 
 					for i, sv := range vals {
@@ -5808,7 +5812,10 @@ func (m *redisMeta) doBatchClone(ctx Context, srcParent Ino, dstParent Ino, entr
 						chunkNum := int(a.Length/ChunkSize) + 1
 						sd.chunks = make([]chunkData, chunkNum)
 						for i := 0; i < chunkNum; i++ {
-							cmd := readPipe.LRange(ctx, m.chunkKey(ino, uint32(i)), 0, -1)
+							// watch the chunk as well: compaction can delete its slices without changing the inode
+							key := m.chunkKey(ino, uint32(i))
+							readPipe.Do(ctx, "WATCH", key)
+							cmd := readPipe.LRange(ctx, key, 0, -1)
 							ccmds = append(ccmds, chunkCmd{srcIno: ino, indx: uint32(i), cmd: cmd})
 						}
 					}
