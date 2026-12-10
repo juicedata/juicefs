@@ -21,7 +21,6 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"math"
 	"net/http"
 	_ "net/http/pprof"
 	"os"
@@ -426,34 +425,24 @@ func TestRetryUnfinished(t *testing.T) {
 func TestClusterCancelFinishesFetchedBatch(t *testing.T) {
 	src, _ := object.CreateStorage("mem", "", "", "", "")
 	dstBase, _ := object.CreateStorage("mem", "", "", "", "")
-	mgrCfg := &Config{
-		Threads:          1,
-		MaxSize:          math.MaxInt64,
-		Limit:            -1,
-		Quiet:            true,
-		EnableCheckpoint: true,
-		Workers:          []string{"127.0.0.1"},
-		ManagerAddr:      "127.0.0.1:0",
-	}
+	mgrCfg := newTestConfig()
+	mgrCfg.Threads, mgrCfg.Workers, mgrCfg.ManagerAddr = 1, []string{"127.0.0.1"}, "127.0.0.1:0"
 	ckptMgr := NewCheckpointManager(src, dstBase, mgrCfg)
 
 	todo := make(chan object.Object, 20)
-	addJob := func(i int) {
+	addJob := func(i int) string {
 		key := fmt.Sprintf("k-%02d", i)
-		if err := src.Put(ctx, key, bytes.NewReader([]byte("payload"))); err != nil {
-			t.Fatalf("put %s: %v", key, err)
-		}
+		putObjects(t, src, key)
 		o, err := src.Head(ctx, key)
 		if err != nil {
 			t.Fatalf("head %s: %v", key, err)
 		}
 		ckptMgr.AddPendingKey("", o)
 		todo <- o
+		return key
 	}
 	// Seed 3 jobs so the first batch blocks fetchJobs on tasks (buffer 1) while k-00 is in flight.
-	for i := 0; i < 3; i++ {
-		addJob(i)
-	}
+	fetched := []string{addJob(0), addJob(1), addJob(2)}
 
 	mgrCtx, mgrCancel := context.WithCancel(context.Background())
 	addr, stop, err := startManager(mgrCtx, mgrCfg, todo, ckptMgr)
@@ -462,34 +451,22 @@ func TestClusterCancelFinishesFetchedBatch(t *testing.T) {
 	}
 	defer stop()
 
-	putStarted := make(chan struct{}, 1)
-	putRelease := make(chan struct{})
+	putStarted, putRelease := make(chan struct{}, 1), make(chan struct{})
 	var puts atomic.Int32
 	dst := &hookPutStore{
 		ObjectStorage: dstBase,
-		onPut: func(key string) {
+		onPut: func(string) {
 			if puts.Add(1) == 1 {
-				select {
-				case putStarted <- struct{}{}:
-				default:
-				}
+				putStarted <- struct{}{}
 				<-putRelease
 			}
 		},
 	}
 
-	workerCfg := &Config{
-		Threads:          1,
-		MaxSize:          math.MaxInt64,
-		Limit:            -1,
-		Quiet:            true,
-		EnableCheckpoint: true,
-		Manager:          addr,
-	}
-	workerErrCh := make(chan error, 1)
-	go func() {
-		workerErrCh <- Sync(context.Background(), src, dst, workerCfg)
-	}()
+	workerCfg := newTestConfig()
+	workerCfg.Threads, workerCfg.Manager = 1, addr
+	errCh := make(chan error, 1)
+	go func() { errCh <- Sync(context.Background(), src, dst, workerCfg) }()
 
 	<-putStarted
 	for i := 3; i < 10; i++ {
@@ -498,26 +475,14 @@ func TestClusterCancelFinishesFetchedBatch(t *testing.T) {
 	mgrCancel()
 	close(putRelease)
 
-	if err := <-workerErrCh; err != nil {
-		t.Fatalf("expected worker Sync to finish fetched batch without error, got %v", err)
+	if err := <-errCh; err != nil {
+		t.Fatalf("worker Sync: %v", err)
 	}
 	if n := puts.Load(); n != 3 {
-		t.Fatalf("expected worker to finish fetched batch of 3 objects, got %d Puts", n)
+		t.Fatalf("expected 3 Puts, got %d", n)
 	}
-	for i := 0; i < 3; i++ {
-		key := fmt.Sprintf("k-%02d", i)
-		if _, err := dstBase.Head(ctx, key); err != nil {
-			t.Fatalf("expected fetched object %q to finish, got err: %v", key, err)
-		}
-	}
-	for i := 3; i < 10; i++ {
-		key := fmt.Sprintf("k-%02d", i)
-		if _, err := dstBase.Head(ctx, key); !os.IsNotExist(err) {
-			t.Fatalf("expected unfetched object %q to be skipped, got err: %v", key, err)
-		}
-	}
-	unfinished, nFailed := ckptMgr.unfinishedObjects()
-	if nFailed != 0 || len(unfinished) != 7 {
-		t.Fatalf("expected 7 unfinished and 0 failed in manager checkpoint, got %d unfinished, %d failed", len(unfinished), nFailed)
+	assertDstHasKeys(t, dstBase, fetched...)
+	if unfinished, nFailed := ckptMgr.unfinishedObjects(); nFailed != 0 || len(unfinished) != 7 {
+		t.Fatalf("expected 7 unfinished and 0 failed, got %d unfinished, %d failed", len(unfinished), nFailed)
 	}
 }
