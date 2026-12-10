@@ -116,24 +116,32 @@ func (s *rSlice) ReadAt(ctx context.Context, page *Page, off int) (n int, err er
 	}
 
 	key := s.key(indx)
-	if s.store.conf.CacheEnabled() {
+	readCache := func() (int, bool) {
+		if !s.store.conf.CacheEnabled() {
+			return 0, false
+		}
 		start := time.Now()
 		r, err := s.store.bcache.load(key)
-		if err == nil {
-			n, err = r.ReadAt(p, int64(boff))
-			if !s.store.conf.OSCache {
-				dropOSCache(r)
-			}
-			_ = r.Close()
-			if err == nil {
-				s.store.cacheHits.Add(1)
-				s.store.cacheHitBytes.Add(float64(n))
-				s.store.cacheReadHist.Observe(time.Since(start).Seconds())
-				return n, nil
-			}
+		if err != nil {
+			return 0, false
+		}
+		n, err := r.ReadAt(p, int64(boff))
+		if !s.store.conf.OSCache {
+			dropOSCache(r)
+		}
+		_ = r.Close()
+		if err != nil {
 			logger.Warnf("remove partial cached block %s: %d %s", key, n, err)
 			s.store.bcache.remove(key, false)
+			return 0, false
 		}
+		s.store.cacheHits.Add(1)
+		s.store.cacheHitBytes.Add(float64(n))
+		s.store.cacheReadHist.Observe(time.Since(start).Seconds())
+		return n, true
+	}
+	if n, ok := readCache(); ok {
+		return n, nil
 	}
 
 	s.store.cacheMiss.Add(1)
@@ -168,6 +176,9 @@ func (s *rSlice) ReadAt(ctx context.Context, page *Page, off int) (n int, err er
 			break
 		}
 		block.Release()
+		if n, ok := readCache(); ok {
+			return n, nil
+		}
 	}
 	defer block.Release()
 	if err != nil {

@@ -773,3 +773,46 @@ func TestReadAtFetchesItselfAfterJoiningCancelledFetches(t *testing.T) {
 	require.Equal(t, want, page.Data[:n])
 	require.Equal(t, int32(1), atomic.LoadInt32(&cancelled.refs))
 }
+
+func TestReadAtRetryReadsBlockCachedByCancelledFetch(t *testing.T) {
+	const bs = 64 << 10
+	want := bytes.Repeat([]byte{'b'}, bs)
+	mem, _ := object.CreateStorage("mem", "", "", "", "")
+	conf := defaultConf
+	conf.BlockSize = bs
+	conf.CacheDir = "memory"
+	objects := &cancelledStore{ObjectStorage: mem, data: want}
+	store := NewCachedStore(objects, conf, nil).(*cachedStore)
+	shutdownOnCleanup(t, store)
+
+	reader := store.NewReader(1, bs)
+	key := reader.(*rSlice).key(0)
+	owner := &request{val: NewOffPage(bs)}
+	owner.wg.Add(1)
+	store.group.Lock()
+	store.group.rs[key] = owner
+	store.group.Unlock()
+	go func() {
+		require.Eventually(t, func() bool {
+			store.group.Lock()
+			defer store.group.Unlock()
+			return owner.dups > 0
+		}, 5*time.Second, time.Millisecond)
+		cached := NewOffPage(bs)
+		copy(cached.Data, want)
+		store.bcache.cache(key, cached, true, false)
+		cached.Release()
+		store.group.Lock()
+		delete(store.group.rs, key)
+		store.group.Unlock()
+		owner.err = context.Canceled
+		owner.wg.Done()
+	}()
+
+	page := NewOffPage(bs)
+	defer page.Release()
+	n, err := reader.ReadAt(context.Background(), page, 0)
+	require.NoError(t, err)
+	require.Equal(t, want, page.Data[:n])
+	require.Zero(t, objects.gets.Load())
+}
