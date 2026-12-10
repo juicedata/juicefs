@@ -1770,28 +1770,3 @@ func TestSyncCancel(t *testing.T) {
 		}
 	})
 }
-
-type failDelimiterListStore struct {
-	object.ObjectStorage
-	listErr error
-}
-
-func (s *failDelimiterListStore) List(ctx context.Context, prefix, startAfter, token, delimiter string, limit int64, followLink bool) ([]object.Object, bool, string, error) {
-	if delimiter != "" {
-		return nil, false, "", s.listErr
-	}
-	return s.ObjectStorage.List(ctx, prefix, startAfter, token, delimiter, limit, followLink)
-}
-
-func TestStartProducerDstErrorNoPanic(t *testing.T) {
-	src, _ := object.CreateStorage("mem", "", "", "", "")
-	for i := 0; i < 1200; i++ {
-		putObjects(t, src, fmt.Sprintf("d%04d/file", i))
-	}
-	dstBase, _ := object.CreateStorage("mem", "", "", "", "")
-	dstErr := errors.New("boom")
-	cfg := &Config{Threads: 2, ListThreads: 2, ListDepth: 2, MaxSize: math.MaxInt64, Limit: -1, Quiet: true}
-	if err := Sync(ctx, src, &failDelimiterListStore{dstBase, dstErr}, cfg); err == nil || !strings.Contains(err.Error(), dstErr.Error()) {
-		t.Fatalf("expected %v, got %v", dstErr, err)
-	}
-}

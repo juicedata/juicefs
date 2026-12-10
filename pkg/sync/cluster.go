@@ -273,15 +273,9 @@ func startManager(ctx context.Context, config *Config, tasks <-chan object.Objec
 				}
 				objs = append(objs, obj)
 				total += obj.Size()
-			case <-ctx.Done():
-				break LOOP
 			default:
 				break LOOP
 			}
-		}
-		if ctx.Err() != nil {
-			_, _ = w.Write([]byte("[]"))
-			return
 		}
 		if checkpointMgr != nil {
 			for i, o := range objs {
@@ -501,7 +495,7 @@ func ReadClusterWorkerConfig(r io.Reader) (string, string, map[string]string, er
 	return config.Source, config.Destination, config.Env, nil
 }
 
-func launchWorker(ctx context.Context, address string, config *Config, wg *sync.WaitGroup) {
+func launchWorker(address string, config *Config, wg *sync.WaitGroup) {
 	workers := strings.Split(strings.Join(config.Workers, ","), ",")
 	for _, host := range workers {
 		wg.Add(1)
@@ -514,23 +508,17 @@ func launchWorker(ctx context.Context, address string, config *Config, wg *sync.
 				return
 			}
 			rpath := filepath.Join("/tmp", filepath.Base(path))
-			cmd := exec.CommandContext(ctx, "rsync", "-a", "-e", "ssh -o StrictHostKeyChecking=no -o PasswordAuthentication=no", path, host+":"+rpath)
+			cmd := exec.Command("rsync", "-a", "-e", "ssh -o StrictHostKeyChecking=no -o PasswordAuthentication=no", path, host+":"+rpath)
 			output, err := cmd.CombinedOutput()
 			logger.Debugf("exec: %q,err: %s", cmd.String(), string(output))
 			if err != nil {
-				if ctx.Err() != nil {
-					return
-				}
 				// fallback to scp
-				cmd = exec.CommandContext(ctx, "scp", "-o", "StrictHostKeyChecking=no", "-o", "PasswordAuthentication=no", path, host+":"+rpath)
+				cmd = exec.Command("scp", "-o", "StrictHostKeyChecking=no", "-o", "PasswordAuthentication=no", path, host+":"+rpath)
 				output, err = cmd.CombinedOutput()
 				logger.Debugf("exec: %q,err: %s", cmd.String(), string(output))
 			}
 			if err != nil {
 				logger.Errorf("copy itself to %q: %s", host, err)
-				return
-			}
-			if ctx.Err() != nil {
 				return
 			}
 			// launch itself

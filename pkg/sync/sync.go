@@ -371,11 +371,7 @@ func listAll(ctx context.Context, store object.ObjectStorage, prefix, start, end
 			for err != nil && count < 3 && ctx.Err() == nil {
 				logger.Warnf("Fail to list: %s, retry again", err.Error())
 				// slow down
-				select {
-				case <-ctx.Done():
-					break END
-				case <-time.After(time.Millisecond * 100):
-				}
+				time.Sleep(time.Millisecond * 100)
 
 				objs, hasMore, nextToken2, err = store.List(ctx, prefix, marker, nextToken, "", maxResults, followLink)
 				count++
@@ -1574,9 +1570,6 @@ func produce(ctx context.Context, tasks chan<- object.Object, srckeys, dstkeys <
 		}
 		if dstobj == nil {
 			for dstobj = range dstkeys {
-				if ctx.Err() != nil {
-					return ctx.Err()
-				}
 				if dstobj == nil {
 					return fmt.Errorf("listing failed, stop syncing, waiting for pending ones")
 				}
@@ -1647,19 +1640,13 @@ func produce(ctx context.Context, tasks chan<- object.Object, srckeys, dstkeys <
 			dstobj = nil
 		}
 	}
-	if ctx.Err() != nil {
-		return ctx.Err()
-	}
-	if config.DeleteDst {
+	if config.DeleteDst && ctx.Err() == nil {
 		if dstobj != nil {
 			if handleExtraObject(ctx, tasks, dstobj, config, checkpointMgr, prefix) {
 				return ctx.Err()
 			}
 		}
 		for dstobj = range dstkeys {
-			if ctx.Err() != nil {
-				return ctx.Err()
-			}
 			if dstobj == nil {
 				return fmt.Errorf("listing failed, stop syncing, waiting for pending ones")
 			}
@@ -1740,7 +1727,17 @@ func filter(ctx context.Context, keys <-chan object.Object, rules []rule, config
 	now := time.Now()
 	go func() {
 		defer close(r)
-		for o := range keys {
+		for {
+			var o object.Object
+			var ok bool
+			select {
+			case o, ok = <-keys:
+				if !ok {
+					return
+				}
+			case <-ctx.Done():
+				return
+			}
 			if o == nil {
 				// Telling that the listing has failed
 				select {
@@ -2070,9 +2067,6 @@ var ignoreFiles int64
 func produceSingleObject(ctx context.Context, tasks chan<- object.Object, src, dst object.ObjectStorage, key string, config *Config, checkpointMgr *CheckpointManager) error {
 	obj, err := src.Head(ctx, key)
 	if err != nil {
-		if ctx.Err() != nil {
-			return ctx.Err()
-		}
 		if config.Links && (errors.Is(err, utils.ErrExtlink) || errors.Is(err, syscall.ENOTSUP) || errors.Is(err, os.ErrNotExist)) {
 			if sl, ok := object.As[object.SupportSymlink](src); ok {
 				if target, e := sl.Readlink(key); e == nil {
@@ -2152,58 +2146,12 @@ func startProducer(ctx context.Context, tasks chan<- object.Object, src, dst obj
 		if produceSingleObject(ctx, tasks, src, dst, prefix, config, checkpointMgr) == nil {
 			return nil
 		}
-		if ctx.Err() != nil {
-			return ctx.Err()
-		}
 	}
 	if config.ListThreads <= 1 || listDepth <= 0 {
 		return startSingleProducer(ctx, tasks, src, dst, prefix, config, checkpointMgr)
 	}
 
 	commonPrefix := make(chan object.Object, 1000)
-	startAfter := checkpointMgr.GetLastListedKey(prefix)
-
-	var onChildPrefix func(string)
-	if checkpointMgr != nil {
-		onChildPrefix = func(key string) {
-			if (len(config.rules) == 0 || matchLeveledPath(config.rules, key)) &&
-				key >= config.Start &&
-				(config.End == "" || key <= config.End) {
-				checkpointMgr.RegisterChildPrefix(key, listDepth-1)
-			}
-		}
-	}
-
-	listCtx, cancel := context.WithCancel(ctx)
-	defer cancel()
-	srckeys, err := listCommonPrefix(listCtx, src, prefix, commonPrefix, !config.Links, startAfter, onChildPrefix, config.ExternalSortDir)
-	if err == utils.ErrNotSUP {
-		return startSingleProducer(ctx, tasks, src, dst, prefix, config, checkpointMgr)
-	} else if err != nil {
-		return fmt.Errorf("list %s with delimiter: %s", src, err)
-	}
-	var dcp chan object.Object
-	if config.DeleteDst {
-		dcp = commonPrefix // search common prefix in dst
-	}
-	var dstkeys <-chan object.Object
-	if config.ForceUpdate && !config.DeleteDst {
-		t := make(chan object.Object)
-		close(t)
-		dstkeys = t
-	} else {
-		dstkeys, err = listCommonPrefix(listCtx, dst, prefix, dcp, !config.Links, startAfter, nil, config.ExternalSortDir)
-		if err != nil {
-			cancel()
-			for range srckeys {
-			}
-			if err == utils.ErrNotSUP {
-				return startSingleProducer(ctx, tasks, src, dst, prefix, config, checkpointMgr)
-			}
-			return fmt.Errorf("list %s with delimiter: %s", dst, err)
-		}
-	}
-
 	done := make(chan bool)
 	go func() {
 		defer close(done)
@@ -2252,18 +2200,50 @@ func startProducer(ctx context.Context, tasks chan<- object.Object, src, dst obj
 		}
 	}()
 
+	startAfter := checkpointMgr.GetLastListedKey(prefix)
+
+	var onChildPrefix func(string)
+	if checkpointMgr != nil {
+		onChildPrefix = func(key string) {
+			if (len(config.rules) == 0 || matchLeveledPath(config.rules, key)) &&
+				key >= config.Start &&
+				(config.End == "" || key <= config.End) {
+				checkpointMgr.RegisterChildPrefix(key, listDepth-1)
+			}
+		}
+	}
+
+	listCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	srckeys, err := listCommonPrefix(listCtx, src, prefix, commonPrefix, !config.Links, startAfter, onChildPrefix, config.ExternalSortDir)
+	if err == utils.ErrNotSUP {
+		return startSingleProducer(ctx, tasks, src, dst, prefix, config, checkpointMgr)
+	} else if err != nil {
+		return fmt.Errorf("list %s with delimiter: %s", src, err)
+	}
+	var dcp chan object.Object
+	if config.DeleteDst {
+		dcp = commonPrefix // search common prefix in dst
+	}
+	var dstkeys <-chan object.Object
+	if config.ForceUpdate && !config.DeleteDst {
+		t := make(chan object.Object)
+		close(t)
+		dstkeys = t
+	} else {
+		dstkeys, err = listCommonPrefix(listCtx, dst, prefix, dcp, !config.Links, startAfter, nil, config.ExternalSortDir)
+		if err == utils.ErrNotSUP {
+			return startSingleProducer(ctx, tasks, src, dst, prefix, config, checkpointMgr)
+		} else if err != nil {
+			return fmt.Errorf("list %s with delimiter: %s", dst, err)
+		}
+	}
 	// sync returned objects
-	if err := produce(ctx, tasks, srckeys, dstkeys, config, checkpointMgr, prefix); err != nil {
+	err = produce(ctx, tasks, srckeys, dstkeys, config, checkpointMgr, prefix)
+	if err != nil {
 		cancel()
 		for range srckeys {
 		}
-		for range dstkeys {
-		}
-		close(commonPrefix)
-		<-config.concurrentList
-		<-done
-		config.concurrentList <- 1
-		return err
 	}
 	// consume all the keys from dst
 	for range dstkeys {
@@ -2273,22 +2253,18 @@ func startProducer(ctx context.Context, tasks chan<- object.Object, src, dst obj
 	<-config.concurrentList
 	<-done
 	config.concurrentList <- 1
-	return ctx.Err()
+	return err
 }
 
 // Sync syncs all the keys between to object storage
 func Sync(ctx context.Context, src, dst object.ObjectStorage, config *Config) error {
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
-	if err := ctx.Err(); err != nil {
-		return err
-	}
 
 	var checkpointMgr *CheckpointManager
 	var checkpoint *Checkpoint
 	var uploads multipartUploads
 	var workerUploads *workerMultipartUploads
-	var maxFailureReached atomic.Bool
 
 	if config.EnableCheckpoint {
 		if config.Manager == "" {
@@ -2332,10 +2308,6 @@ func Sync(ctx context.Context, src, dst object.ObjectStorage, config *Config) er
 					logger.Infof("No checkpoint found, starting fresh")
 				}
 			}
-			if err := ctx.Err(); err != nil {
-				return err
-			}
-
 			checkpointMgr.StartPeriodicSave(config.CheckpointInterval)
 		} else {
 			workerUploads = newWorkerMultipartUploads()
@@ -2378,15 +2350,9 @@ func Sync(ctx context.Context, src, dst object.ObjectStorage, config *Config) er
 		gLimit = &globalLimit{address: config.TrafficControlURL, localBW: config.BWLimit}
 		gLimit.healthy.Store(true)
 		go func() {
-			ticker := time.NewTicker(time.Millisecond * 10)
-			defer ticker.Stop()
 			for {
-				select {
-				case <-ticker.C:
-					gLimit.checkBalance()
-				case <-ctx.Done():
-					return
-				}
+				time.Sleep(time.Millisecond * 10)
+				gLimit.checkBalance()
 			}
 		}()
 	}
@@ -2498,9 +2464,6 @@ func Sync(ctx context.Context, src, dst object.ObjectStorage, config *Config) er
 						logger.Infof("Checkpoint saved successfully")
 					}
 				}
-				if maxFailureReached.Load() {
-					return fmt.Errorf("the maximum error limit of %d was reached", config.MaxFailure)
-				}
 				return ctx.Err()
 			}
 
@@ -2533,24 +2496,17 @@ func Sync(ctx context.Context, src, dst object.ObjectStorage, config *Config) er
 
 	if !config.Dry {
 		failed = progress.AddCountSpinner("Failed objects")
-		if config.MaxFailure > 0 && config.Manager == "" {
-			go func(failedBar *utils.Bar) {
-				ticker := time.NewTicker(time.Millisecond * 100)
-				defer ticker.Stop()
+		if config.MaxFailure > 0 {
+			go func() {
 				for {
-					select {
-					case <-ticker.C:
-						if failedBar.Current() >= config.MaxFailure {
-							logger.Infof("the maximum error limit of %d was reached, stop now", config.MaxFailure)
-							maxFailureReached.Store(true)
-							cancel()
-							return
-						}
-					case <-ctx.Done():
-						return
+					if failed.Current() >= config.MaxFailure {
+						logger.Infof("the maximum error limit of %d was reached, stop now", config.MaxFailure)
+						_ = syncExitFunc()
+						os.Exit(1)
 					}
+					time.Sleep(time.Millisecond * 100)
 				}
-			}(failed)
+			}()
 		}
 	}
 
@@ -2585,21 +2541,14 @@ func Sync(ctx context.Context, src, dst object.ObjectStorage, config *Config) er
 	}
 
 	var stopManager func()
-	var producerErr error
 	if config.Manager == "" {
 		if len(config.Workers) > 0 {
 			addr, stop, err := startManager(ctx, config, tasks, checkpointMgr)
 			if err != nil {
-				cancel()
-				close(tasks)
-				wg.Wait()
-				if checkpointMgr != nil {
-					checkpointMgr.Stop()
-				}
 				return err
 			}
 			stopManager = stop
-			launchWorker(ctx, addr, config, &wg)
+			launchWorker(addr, config, &wg)
 		}
 		logger.Infof("Syncing from %q to %q", src, dst)
 		if config.Start != "" {
@@ -2610,12 +2559,16 @@ func Sync(ctx context.Context, src, dst object.ObjectStorage, config *Config) er
 		}
 		config.concurrentList = make(chan int, config.ListThreads)
 
+		var err error
 		if config.FilesFrom != "" {
-			producerErr = produceFromList(ctx, tasks, src, dst, config, checkpointMgr)
+			err = produceFromList(ctx, tasks, src, dst, config, checkpointMgr)
 		} else if checkpoint != nil {
-			producerErr = restoreFromCheckpoint(ctx, tasks, src, dst, config, checkpointMgr)
+			err = restoreFromCheckpoint(ctx, tasks, src, dst, config, checkpointMgr)
 		} else {
-			producerErr = startProducer(ctx, tasks, src, dst, "", config.ListDepth, config, checkpointMgr)
+			err = startProducer(ctx, tasks, src, dst, "", config.ListDepth, config, checkpointMgr)
+		}
+		if err != nil && ctx.Err() == nil {
+			return err
 		}
 		close(tasks)
 	} else {
@@ -2638,22 +2591,12 @@ func Sync(ctx context.Context, src, dst object.ObjectStorage, config *Config) er
 	if stopManager != nil {
 		stopManager()
 	}
-	if len(config.Workers) > 0 && checkpointMgr != nil && !config.Dry && ctx.Err() == nil && producerErr == nil {
+	if len(config.Workers) > 0 && checkpointMgr != nil && !config.Dry && ctx.Err() == nil {
 		retryUnfinished(ctx, src, dst, config, checkpointMgr, resumedHandled)
 	}
 
 	if checkpointMgr != nil {
 		checkpointMgr.Stop()
-	}
-
-	if producerErr != nil && ctx.Err() == nil {
-		if checkpointMgr != nil {
-			if e := checkpointMgr.Save(checkpointMgr.checkpoint); e != nil {
-				logger.Warnf("Failed to save checkpoint after producer error: %v", e)
-			}
-		}
-		progress.Done()
-		return producerErr
 	}
 
 	if config.Manager == "" && ctx.Err() == nil {
@@ -2663,9 +2606,6 @@ func Sync(ctx context.Context, src, dst object.ObjectStorage, config *Config) er
 				sort.Strings(keys)
 			}
 			for i := len(keys) - 1; i >= 0; i-- {
-				if ctx.Err() != nil {
-					return
-				}
 				incrHandled(1)
 				_ = deleteObjWithLimit(storage, keys[i], config.Dry, config.Limit)
 			}
