@@ -1433,7 +1433,7 @@ var dstDelayDel []string
 var srcDelayDelMu sync.Mutex
 var srcDelayDel []string
 
-func handleExtraObject(ctx context.Context, tasks chan<- object.Object, dstobj object.Object, config *Config, checkpointMgr *CheckpointManager, prefix string) bool {
+func handleExtraObject(sendTask func(object.Object) bool, dstobj object.Object, config *Config, checkpointMgr *CheckpointManager) bool {
 	if checkpointMgr.isCheckpointKey(dstobj.Key()) {
 		return false
 	}
@@ -1451,16 +1451,8 @@ func handleExtraObject(ctx context.Context, tasks chan<- object.Object, dstobj o
 		dstDelayDelMu.Lock()
 		dstDelayDel = append(dstDelayDel, dstobj.Key())
 		dstDelayDelMu.Unlock()
-	} else {
-		obj := withSize(dstobj, markDeleteDst)
-		if checkpointMgr != nil {
-			checkpointMgr.AddPendingKey(prefix, obj)
-		}
-		select {
-		case tasks <- obj:
-		case <-ctx.Done():
-			return true
-		}
+	} else if !sendTask(withSize(dstobj, markDeleteDst)) {
+		return true
 	}
 	if config.Limit > 0 {
 		config.Limit--
@@ -1563,7 +1555,7 @@ func produce(ctx context.Context, tasks chan<- object.Object, srckeys, dstkeys <
 		}
 
 		if dstobj != nil && obj.Key() > dstobj.Key() {
-			if handleExtraObject(ctx, tasks, dstobj, config, checkpointMgr, prefix) {
+			if handleExtraObject(sendTask, dstobj, config, checkpointMgr) {
 				return ctx.Err()
 			}
 			dstobj = nil
@@ -1576,7 +1568,7 @@ func produce(ctx context.Context, tasks chan<- object.Object, srckeys, dstkeys <
 				if obj.Key() <= dstobj.Key() {
 					break
 				}
-				if handleExtraObject(ctx, tasks, dstobj, config, checkpointMgr, prefix) {
+				if handleExtraObject(sendTask, dstobj, config, checkpointMgr) {
 					return ctx.Err()
 				}
 				dstobj = nil
@@ -1642,7 +1634,7 @@ func produce(ctx context.Context, tasks chan<- object.Object, srckeys, dstkeys <
 	}
 	if config.DeleteDst && ctx.Err() == nil {
 		if dstobj != nil {
-			if handleExtraObject(ctx, tasks, dstobj, config, checkpointMgr, prefix) {
+			if handleExtraObject(sendTask, dstobj, config, checkpointMgr) {
 				return ctx.Err()
 			}
 		}
@@ -1650,7 +1642,7 @@ func produce(ctx context.Context, tasks chan<- object.Object, srckeys, dstkeys <
 			if dstobj == nil {
 				return fmt.Errorf("listing failed, stop syncing, waiting for pending ones")
 			}
-			if handleExtraObject(ctx, tasks, dstobj, config, checkpointMgr, prefix) {
+			if handleExtraObject(sendTask, dstobj, config, checkpointMgr) {
 				return ctx.Err()
 			}
 		}
