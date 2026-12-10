@@ -761,9 +761,8 @@ func TestReadAtFetchesItselfAfterJoiningCancelledFetches(t *testing.T) {
 
 	reader := store.NewReader(1, bs)
 	cancelled := NewOffPage(bs)
-	for i := 0; i < 3; i++ {
-		cancelled.Acquire()
-	}
+	cancelled.Acquire()
+	cancelled.Acquire()
 	defer cancelled.Release()
 	store.group.rs[reader.(*rSlice).key(0)] = &request{val: cancelled, err: context.Canceled}
 
@@ -772,4 +771,5 @@ func TestReadAtFetchesItselfAfterJoiningCancelledFetches(t *testing.T) {
 	n, err := reader.ReadAt(context.Background(), page, 0)
 	require.NoError(t, err)
 	require.Equal(t, want, page.Data[:n])
+	require.Equal(t, int32(1), atomic.LoadInt32(&cancelled.refs))
 }
