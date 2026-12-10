@@ -4206,13 +4206,9 @@ func testAttrFlags(t *testing.T, m Meta) {
 					{"mtime now with ctime", SetAttrMtime | SetAttrMtimeNow | SetAttrCtime, Attr{Mtime: 4000}},
 					{"atime now + explicit mtime", SetAttrAtimeNow | SetAttrMtime, Attr{Mtime: 4000}},
 					{"explicit atime + mtime now", SetAttrAtime | SetAttrMtimeNow, Attr{Atime: 3000}},
-				}
-				if target.ino != fileIno || !flagCase.allowTouch {
-					rejected = append(rejected, struct {
-						name string
-						set  uint16
-						attr Attr
-					}{"mtime with ctime", SetAttrMtime | SetAttrCtime, Attr{Mtime: 4000}})
+					{"mtime with ctime (ordinary)", SetAttrMtime | SetAttrCtime, Attr{Mtime: 4000}},
+					{"atime now + mtime with ctime (ordinary)", SetAttrAtimeNow | SetAttrMtime | SetAttrCtime, Attr{Mtime: 4000}},
+					{"writeback touch flags (ordinary)", SetAttrAtime | SetAttrAtimeNow | SetAttrMtime | SetAttrCtime, Attr{Atime: 1000, Mtime: 4000}},
 				}
 				for _, tc := range rejected {
 					if st := m.CheckSetAttr(ctx, target.ino, tc.set, tc.attr); st != syscall.EPERM {
@@ -4239,41 +4235,47 @@ func testAttrFlags(t *testing.T, m Meta) {
 				}
 				touchCases := []struct {
 					name string
+					ctx  Context
 					set  uint16
 					attr Attr
 				}{
-					{"now flags", SetAttrAtimeNow | SetAttrMtimeNow, Attr{}},
-					{"fuse now flags", SetAttrAtime | SetAttrAtimeNow | SetAttrMtime | SetAttrMtimeNow, Attr{Atime: 1000, Mtime: 2000}},
-					{"negative times", SetAttrAtime | SetAttrMtime, Attr{Atime: -1, Mtime: -1}},
+					{"now flags", ctx, SetAttrAtimeNow | SetAttrMtimeNow, Attr{}},
+					{"fuse now flags", ctx, SetAttrAtime | SetAttrAtimeNow | SetAttrMtime | SetAttrMtimeNow, Attr{Atime: 1000, Mtime: 2000}},
+					{"negative times", ctx, SetAttrAtime | SetAttrMtime, Attr{Atime: -1, Mtime: -1}},
 				}
+				wbCtx := WithWritebackSetAttr(ctx)
 				if target.ino == fileIno {
 					touchCases = append(touchCases, struct {
 						name string
+						ctx  Context
 						set  uint16
 						attr Attr
-					}{"writeback now flags", SetAttrAtime | SetAttrAtimeNow | SetAttrMtime | SetAttrCtime, Attr{Atime: 1000, Mtime: 2000}})
+					}{"writeback now flags", wbCtx, SetAttrAtime | SetAttrAtimeNow | SetAttrMtime | SetAttrCtime, Attr{Atime: 1000, Mtime: 2000}})
 				}
 				for _, tc := range touchCases {
-					if st := m.CheckSetAttr(ctx, target.ino, tc.set, tc.attr); st != wantTouch {
+					if st := m.CheckSetAttr(tc.ctx, target.ino, tc.set, tc.attr); st != wantTouch {
 						t.Fatalf("%s (%s) CheckSetAttr touch %s: got %s, want %s", target.name, flagCase.name, tc.name, st, wantTouch)
 					}
 					a := tc.attr
-					if st := m.SetAttr(ctx, target.ino, tc.set, 0, &a); st != wantTouch {
+					if st := m.SetAttr(tc.ctx, target.ino, tc.set, 0, &a); st != wantTouch {
 						t.Fatalf("%s (%s) SetAttr touch %s: got %s, want %s", target.name, flagCase.name, tc.name, st, wantTouch)
 					}
 				}
 
+				// Validated writeback flush: allowed only on append-only regular files.
+				wantFlush := syscall.EPERM
 				if target.ino == fileIno && flagCase.allowTouch {
-					flushAttr := Attr{Mtime: 2500}
-					if st := m.CheckSetAttr(ctx, fileIno, SetAttrMtime|SetAttrCtime, flushAttr); st != 0 {
-						t.Fatalf("file (%s) CheckSetAttr writeback flush: got %s, want 0", flagCase.name, st)
-					}
-					if st := m.SetAttr(ctx, fileIno, SetAttrMtime|SetAttrCtime, 0, &flushAttr); st != 0 {
-						t.Fatalf("file (%s) SetAttr writeback flush: got %s, want 0", flagCase.name, st)
-					}
-					if flushAttr.Mtime != 2500 {
-						t.Fatalf("file (%s) writeback flush mtime = %d, want 2500", flagCase.name, flushAttr.Mtime)
-					}
+					wantFlush = 0
+				}
+				flushAttr := Attr{Mtime: 2500}
+				if st := m.CheckSetAttr(wbCtx, target.ino, SetAttrMtime|SetAttrCtime, flushAttr); st != wantFlush {
+					t.Fatalf("%s (%s) CheckSetAttr writeback flush: got %s, want %s", target.name, flagCase.name, st, wantFlush)
+				}
+				if st := m.SetAttr(wbCtx, target.ino, SetAttrMtime|SetAttrCtime, 0, &flushAttr); st != wantFlush {
+					t.Fatalf("%s (%s) SetAttr writeback flush: got %s, want %s", target.name, flagCase.name, st, wantFlush)
+				}
+				if wantFlush == 0 && flushAttr.Mtime != 2500 {
+					t.Fatalf("%s (%s) writeback flush mtime = %d, want 2500", target.name, flagCase.name, flushAttr.Mtime)
 				}
 
 				if target.ino == fileIno {

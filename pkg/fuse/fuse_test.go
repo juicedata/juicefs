@@ -323,9 +323,12 @@ func TestSetAttrWritebackFlushFlags(t *testing.T) {
 		t.Fatalf("create mem storage: %s", err)
 	}
 	chunkConf := chunk.Config{
-		BlockSize: format.BlockSize * 1024,
-		CacheDir:  "memory",
-		CacheSize: 10 << 20,
+		BlockSize:   format.BlockSize * 1024,
+		MaxUpload:   2,
+		MaxDownload: 200,
+		BufferSize:  30 << 20,
+		CacheDir:    "memory",
+		CacheSize:   10 << 20,
 	}
 	store := chunk.NewCachedStore(blob, chunkConf, nil)
 	conf := &vfs.Config{
@@ -409,5 +412,34 @@ func TestSetAttrWritebackFlushFlags(t *testing.T) {
 	}
 	if code, _ := callSetAttr(gofuse.FATTR_MTIME|gofuse.FATTR_CTIME|gofuse.FATTR_FH, 0, 0, 0, 0, 5000, fh); code != gofuse.EPERM {
 		t.Fatalf("immutable flush: got %v, want EPERM", code)
+	}
+
+	// Without writeback_cache (and under default_permissions + root where ctx.CheckPermission() is false):
+	// 1. FATTR_MTIME|FATTR_CTIME must be rejected on append-only files.
+	// 2. Rejected explicit mtime updates must not leak into pending buffered writes.
+	if st := m.SetAttr(meta.Background(), entry.Inode, meta.SetAttrFlag, 0, &meta.Attr{Flags: meta.FlagAppend}); st != 0 {
+		t.Fatalf("restore FlagAppend: %s", st)
+	}
+	conf.FuseOpts.EnableWriteback = false
+	conf.NonDefaultPermission = false
+
+	if code, _ := callSetAttr(gofuse.FATTR_MTIME|gofuse.FATTR_CTIME, 0, 0, 0, 0, 1234, 0); code != gofuse.EPERM {
+		t.Fatalf("non-writeback append-only mtime+ctime: got %v, want EPERM", code)
+	}
+	if st := v.Write(rootCtx, entry.Inode, []byte("hello"), 0, fh); st != 0 {
+		t.Fatalf("buffered append write: %s", st)
+	}
+	if code, _ := callSetAttr(gofuse.FATTR_MTIME, 0, 0, 0, 0, 1234, 0); code != gofuse.EPERM {
+		t.Fatalf("default_permissions root explicit mtime with pending write: got %v, want EPERM", code)
+	}
+	if st := v.Flush(rootCtx, entry.Inode, fh, 0); st != 0 {
+		t.Fatalf("flush pending append write: %s", st)
+	}
+	var got meta.Attr
+	if st := m.GetAttr(meta.Background(), entry.Inode, &got); st != 0 {
+		t.Fatalf("getattr after flush: %s", st)
+	}
+	if got.Mtime == 1234 {
+		t.Fatalf("rejected mtime 1234 leaked into flushed write: %+v", got)
 	}
 }

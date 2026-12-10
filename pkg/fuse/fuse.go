@@ -128,7 +128,11 @@ func toSetAttrMask(valid uint32) int {
 func (fs *fileSystem) SetAttr(cancel <-chan struct{}, in *fuse.SetAttrIn, out *fuse.AttrOut) (code fuse.Status) {
 	ctx := fs.newContext(cancel, &in.InHeader)
 	defer releaseContext(ctx)
-	entry, err := fs.v.SetAttr(ctx, Ino(in.NodeId), toSetAttrMask(in.Valid), in.Fh, in.Mode, in.Uid, in.Gid, int64(in.Atime), int64(in.Mtime), in.Atimensec, in.Mtimensec, in.Size)
+	var vfsCtx Context = ctx
+	if fs.conf.FuseOpts != nil && fs.conf.FuseOpts.EnableWriteback && in.Valid&fuse.FATTR_CTIME != 0 {
+		vfsCtx = vfs.NewLogContext(meta.WithWritebackSetAttr(ctx))
+	}
+	entry, err := fs.v.SetAttr(vfsCtx, Ino(in.NodeId), toSetAttrMask(in.Valid), in.Fh, in.Mode, in.Uid, in.Gid, int64(in.Atime), int64(in.Mtime), in.Atimensec, in.Mtimensec, in.Size)
 	if err != 0 {
 		return fuse.Status(err)
 	}
@@ -515,6 +519,9 @@ func Serve(v *vfs.VFS, options string, xattrs, ioctl bool) error {
 			opt.Debug = true
 		} else if n == "writeback_cache" {
 			opt.EnableWriteback = true
+			if conf.FuseOpts != nil {
+				conf.FuseOpts.EnableWriteback = true
+			}
 		} else if n == "async_dio" {
 			opt.OtherCaps |= fuse.CAP_ASYNC_DIO
 		} else if strings.TrimSpace(n) != "" {
