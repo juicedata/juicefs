@@ -1421,68 +1421,73 @@ func TestFileCloseWaitsForPread(t *testing.T) {
 		blockSize = 64 << 10
 		readLen   = 4096
 	)
-	base, _ := object.CreateStorage("mem", "", "", "", "")
-	// want=2 never arrives, so the single read below sits in Get for 2s.
-	gated := newGatedStorage(base, 2, 2*time.Second)
-	fs := createTestFSWithStorage(t, gated, blockSize>>10)
-	ctx := meta.NewContext(1, 1, []uint32{2})
+	for _, flags := range []uint32{vfs.MODE_MASK_R, 0} {
+		t.Run(fmt.Sprintf("flags=%d", flags), func(t *testing.T) {
+			base, _ := object.CreateStorage("mem", "", "", "", "")
+			// want=2 never arrives, so the single read below sits in Get for 2s.
+			gated := newGatedStorage(base, 2, 2*time.Second)
+			fs := createTestFSWithStorage(t, gated, blockSize>>10)
+			ctx := meta.NewContext(1, 1, []uint32{2})
 
-	data := make([]byte, 4*blockSize)
-	for i := range data {
-		data[i] = byte(i * 13)
-	}
-	f, err := fs.Create(ctx, "/pread-close", 0644, 022)
-	if err != 0 {
-		t.Fatalf("create: %s", err)
-	}
-	if _, err := f.Write(ctx, data); err != 0 {
-		t.Fatalf("write: %s", err)
-	}
-	if err := f.Close(ctx); err != 0 {
-		t.Fatalf("close: %s", err)
-	}
+			data := make([]byte, 4*blockSize)
+			for i := range data {
+				data[i] = byte(i * 13)
+			}
+			f, err := fs.Create(ctx, "/pread-close", 0644, 022)
+			if err != 0 {
+				t.Fatalf("create: %s", err)
+			}
+			if _, err := f.Write(ctx, data); err != 0 {
+				t.Fatalf("write: %s", err)
+			}
+			if err := f.Close(ctx); err != 0 {
+				t.Fatalf("close: %s", err)
+			}
 
-	f, err = fs.Open(ctx, "/pread-close", vfs.MODE_MASK_R)
-	if err != 0 {
-		t.Fatalf("open: %s", err)
-	}
-	type result struct {
-		n   int
-		err error
-	}
-	got := make(chan result, 1)
-	off := int64(blockSize)
-	buf := make([]byte, readLen)
-	go func() {
-		n, err := f.Pread(ctx, buf, off)
-		got <- result{n, err}
-	}()
-	deadline := time.Now().Add(5 * time.Second)
-	for atomic.LoadInt32(&gated.arrived) == 0 {
-		if time.Now().After(deadline) {
-			t.Fatal("pread never reached the storage")
-		}
-		time.Sleep(time.Millisecond)
-	}
+			f, err = fs.Open(ctx, "/pread-close", flags)
+			if err != 0 {
+				t.Fatalf("open: %s", err)
+			}
+			type result struct {
+				n   int
+				err error
+			}
+			got := make(chan result, 1)
+			off := int64(blockSize)
+			buf := make([]byte, readLen)
+			go func() {
+				n, err := f.Pread(ctx, buf, off)
+				got <- result{n, err}
+			}()
+			deadline := time.Now().Add(5 * time.Second)
+			for atomic.LoadInt32(&gated.arrived) == 0 {
+				if time.Now().After(deadline) {
+					t.Fatal("pread never reached the storage")
+				}
+				time.Sleep(time.Millisecond)
+			}
 
-	if err := f.Close(ctx); err != 0 {
-		t.Fatalf("close: %s", err)
-	}
-	// A drained read has already returned; one still stuck in Get needs ~2s.
-	var r result
-	select {
-	case r = <-got:
-	case <-time.After(time.Second):
-		t.Fatal("Close returned while a positioned read was still in flight")
-	}
-	if r.err != nil || r.n != readLen {
-		t.Fatalf("pread during close: (%d,%v), want (%d,<nil>)", r.n, r.err, readLen)
-	}
-	if !bytes.Equal(buf, data[off:off+readLen]) {
-		t.Fatal("pread during close returned wrong data")
-	}
-	if _, err := f.Pread(ctx, buf, off); err != syscall.EBADF {
-		t.Fatalf("pread after close: %v, want EBADF", err)
+			if err := f.Close(ctx); err != 0 {
+				t.Fatalf("close: %s", err)
+			}
+			// A drained read has already returned; one still stuck in Get needs ~2s.
+			var r result
+			select {
+			case r = <-got:
+			case <-time.After(time.Second):
+				t.Fatal("Close returned while a positioned read was still in flight")
+			}
+			if r.err != nil || r.n != readLen {
+				t.Fatalf("pread during close: (%d,%v), want (%d,<nil>)", r.n, r.err, readLen)
+			}
+			if !bytes.Equal(buf, data[off:off+readLen]) {
+				t.Fatal("pread during close returned wrong data")
+			}
+			// A file opened without flags may be read again after Close.
+			if _, err := f.Pread(ctx, buf, off); flags != 0 && err != syscall.EBADF {
+				t.Fatalf("pread after close: %v, want EBADF", err)
+			}
+		})
 	}
 }
 

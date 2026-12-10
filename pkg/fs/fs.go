@@ -1813,6 +1813,13 @@ func (f *File) Close(ctx meta.Context) (err syscall.Errno) {
 	defer func() { f.fs.log(l, "Close (%s): %s", f.path, errstr(err)) }()
 	f.Lock()
 	defer f.Unlock()
+	if f.flags != 0 && !f.info.IsDir() {
+		// Later reads fail with EBADF instead of opening a new reader on a
+		// closed file.
+		f.closed = true
+	}
+	// Drain the positioned reads already in flight before the reader goes away.
+	f.preads.Wait()
 	// A file opened without flags can still be read, so its reader needs
 	// closing even though it was never opened in the metadata engine.
 	if f.rdata != nil {
@@ -1823,10 +1830,6 @@ func (f *File) Close(ctx meta.Context) (err syscall.Errno) {
 		})
 	}
 	if f.flags != 0 && !f.info.IsDir() {
-		// Later reads fail with EBADF instead of opening a new reader on a
-		// closed file; then drain the positioned reads already in flight.
-		f.closed = true
-		f.preads.Wait()
 		f.offset = 0
 		if f.wdata != nil {
 			err = f.wdata.Close(meta.Background())
