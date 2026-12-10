@@ -32,6 +32,7 @@ import (
 	"strconv"
 	"strings"
 	"syscall"
+	"time"
 
 	"github.com/juicedata/juicefs/pkg/fs"
 	"github.com/juicedata/juicefs/pkg/metric"
@@ -668,18 +669,27 @@ func doSync(c *cli.Context) error {
 		close(done)
 	}()
 	go func() {
+		var firstSig os.Signal
 		select {
-		case sig := <-sigCh:
-			logger.Infof("Received signal %s, cancelling sync...", sig)
+		case firstSig = <-sigCh:
+			logger.Infof("Received signal %s, cancelling sync...", firstSig)
 			cancel()
 		case <-done:
 			return
 		}
-		select {
-		case sig := <-sigCh:
-			logger.Warnf("Received signal %s again, exiting immediately", sig)
-			os.Exit(1)
-		case <-done:
+		first := time.Now()
+		for {
+			select {
+			case sig := <-sigCh:
+				// the same signal may be delivered twice, e.g. by timeout(1) to the process group and relayed by sudo
+				if sig == firstSig && time.Since(first) < time.Second {
+					continue
+				}
+				logger.Warnf("Received signal %s again, exiting immediately", sig)
+				os.Exit(1)
+			case <-done:
+				return
+			}
 		}
 	}()
 
