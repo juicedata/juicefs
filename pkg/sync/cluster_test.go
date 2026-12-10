@@ -17,12 +17,15 @@ package sync
 
 import (
 	"bytes"
+	"context"
+	"fmt"
 	"io"
 	"net/http"
 	_ "net/http/pprof"
 	"os"
 	"os/user"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -67,7 +70,7 @@ func TestCluster(t *testing.T) {
 	todo := make(chan object.Object, 100)
 	var conf Config
 	conf.Workers = []string{workerAddr}
-	addr, err := startManager(&conf, todo, nil)
+	addr, err := startManager(ctx, &conf, todo, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -124,6 +127,9 @@ func TestPrepareWorkerCommandRedactsSecretsInArgs(t *testing.T) {
 		t.Fatal(err)
 	}
 	command := strings.Join(args, " ")
+	if !strings.HasPrefix(command, "-o BatchMode=yes worker.example.com ") {
+		t.Fatalf("worker command should enable batch mode: %s", command)
+	}
 	for _, secret := range []string{"test-secret-key", "env-secret-key", "env-session-token"} {
 		if strings.Contains(command, secret) {
 			t.Fatalf("worker command leaked %q: %s", secret, command)
@@ -240,5 +246,73 @@ func TestMarshal(t *testing.T) {
 	}
 	if objs2[3].Key() != "test3" || objs2[3].Size() != -1 || withoutSize(objs2[3]).Size() != 200 && objs2[3].IsSymlink() != true {
 		t.Fatalf("expect withFSize but got %s", objs2[3].Key())
+	}
+}
+
+func TestClusterCancelFinishesFetchedBatch(t *testing.T) {
+	src, _ := object.CreateStorage("mem", "", "", "", "")
+	dstBase, _ := object.CreateStorage("mem", "", "", "", "")
+	mgrCfg := newTestConfig()
+	mgrCfg.Threads, mgrCfg.Workers, mgrCfg.ManagerAddr = 1, []string{"127.0.0.1"}, "127.0.0.1:0"
+	ckptMgr := NewCheckpointManager(src, dstBase, mgrCfg)
+
+	todo := make(chan object.Object, 20)
+	addJob := func(i int) string {
+		key := fmt.Sprintf("k-%02d", i)
+		putObjects(t, src, key)
+		o, err := src.Head(ctx, key)
+		if err != nil {
+			t.Fatalf("head %s: %v", key, err)
+		}
+		ckptMgr.AddPendingKey("", o)
+		todo <- o
+		return key
+	}
+	// Seed 3 jobs so the first batch blocks fetchJobs on tasks (buffer 1) while k-00 is in flight.
+	fetched := []string{addJob(0), addJob(1), addJob(2)}
+
+	mgrCtx, mgrCancel := context.WithCancel(context.Background())
+	addr, err := startManager(mgrCtx, mgrCfg, todo, ckptMgr)
+	if err != nil {
+		t.Fatalf("startManager: %v", err)
+	}
+
+	putStarted, putRelease := make(chan struct{}, 1), make(chan struct{})
+	var puts atomic.Int32
+	dst := &hookPutStore{
+		ObjectStorage: dstBase,
+		onPut: func(string) {
+			if puts.Add(1) == 1 {
+				putStarted <- struct{}{}
+				<-putRelease
+			}
+		},
+	}
+
+	workerCfg := newTestConfig()
+	workerCfg.Threads, workerCfg.Manager = 1, addr
+	errCh := make(chan error, 1)
+	go func() { errCh <- Sync(context.Background(), src, dst, workerCfg) }()
+
+	<-putStarted
+	for i := 3; i < 10; i++ {
+		addJob(i)
+	}
+	mgrCancel()
+	close(putRelease)
+
+	if err := <-errCh; err != nil {
+		t.Fatalf("worker Sync: %v", err)
+	}
+	if n := puts.Load(); n != 3 {
+		t.Fatalf("expected 3 Puts, got %d", n)
+	}
+	assertDstHasKeys(t, dstBase, fetched...)
+	state := ckptMgr.GetOrCreatePrefixState("")
+	state.RLock()
+	pendingCount, failedCount := len(state.PendingKeys), len(state.FailedKeys)
+	state.RUnlock()
+	if failedCount != 0 || pendingCount != 7 {
+		t.Fatalf("expected 7 pending and 0 failed, got %d pending, %d failed", pendingCount, failedCount)
 	}
 }

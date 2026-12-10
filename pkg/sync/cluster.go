@@ -19,6 +19,7 @@ package sync
 import (
 	"bufio"
 	"bytes"
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -238,14 +239,27 @@ func sendStats(addr string, multipartUploads *workerMultipartUploads) {
 	}
 }
 
-func startManager(config *Config, tasks <-chan object.Object, checkpointMgr *CheckpointManager) (string, error) {
+func startManager(ctx context.Context, config *Config, tasks <-chan object.Object, checkpointMgr *CheckpointManager) (string, error) {
 	mux := http.NewServeMux()
 	mux.HandleFunc("/fetch", func(w http.ResponseWriter, req *http.Request) {
+		if ctx.Err() != nil {
+			_, _ = w.Write([]byte("[]"))
+			return
+		}
 		var objs []object.Object
 		var total int64
-		obj, ok := <-tasks
-		if !ok {
+		var obj object.Object
+		var ok bool
+		select {
+		case obj, ok = <-tasks:
+			if !ok {
+				_, _ = w.Write([]byte("[]"))
+				return
+			}
+		case <-ctx.Done():
 			_, _ = w.Write([]byte("[]"))
+			return
+		case <-req.Context().Done():
 			return
 		}
 		objs = append(objs, obj)
@@ -398,7 +412,7 @@ func prepareWorkerCommand(host, address, path string, config *Config) ([]string,
 		return nil, nil, fmt.Errorf("marshal worker config: %s", err)
 	}
 
-	args := []string{host, path}
+	args := []string{"-o", "BatchMode=yes", host, path}
 	args = append(args, workerArgs...)
 	args = append(args, "--manager", address)
 	if !config.Verbose && !config.Quiet {
@@ -461,6 +475,7 @@ func launchWorker(address string, config *Config, wg *sync.WaitGroup) {
 			defer clear(payload)
 			logger.Debugf("launch worker command args: [ssh, %q]", strings.Join(args, ", "))
 			cmd = exec.Command("ssh", args...)
+			isolateWorkerProcess(cmd)
 			cmd.Stdin = bytes.NewReader(payload)
 			stderr, err := cmd.StderrPipe()
 			if err != nil {
