@@ -1497,9 +1497,6 @@ var errListFailed = fmt.Errorf("listing failed, stop syncing, waiting for pendin
 // nextObj reads the next object from a listing channel.
 // It returns (nil, nil) only on clean EOF; cancellation or a nil sentinel returns a non-nil error.
 func nextObj(ctx context.Context, ch <-chan object.Object) (object.Object, error) {
-	if err := ctx.Err(); err != nil {
-		return nil, err
-	}
 	select {
 	case <-ctx.Done():
 		return nil, ctx.Err()
