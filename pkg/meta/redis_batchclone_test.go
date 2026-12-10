@@ -856,4 +856,24 @@ func TestRedisBatchCloneSplitsChunks(t *testing.T) {
 			}
 		})
 	}
+
+	// The first transaction is counted, also if the context is canceled before the next one.
+	var quotaDir, dstDir Ino
+	if st := m.Mkdir(ctx, RootInode, "quota", 0777, 022, 0, &quotaDir, nil); st != 0 {
+		t.Fatalf("mkdir quota: %s", st)
+	}
+	if st := m.Mkdir(ctx, quotaDir, "dst", 0777, 022, 0, &dstDir, nil); st != 0 {
+		t.Fatalf("mkdir dst: %s", st)
+	}
+	quota := &Quota{MaxSpace: -1, MaxInodes: -1}
+	m.dirQuotas[uint64(quotaDir)] = quota
+	delete(m.dirParents, dstDir) // a cloned directory is not cached
+	m.rdb.AddHook(&cmdHook{name: "exec", fn: func(int) { ctx.Cancel() }})
+	var count uint64
+	if st := m.BatchClone(ctx, srcDir, dstDir, entries, 0, 022, &count); st != syscall.EINTR || count != 2 {
+		t.Fatalf("canceled batch clone: %d files, %s", count, st)
+	}
+	if quota.newInodes != 2 {
+		t.Errorf("inodes in the directory quota: got %d, want 2", quota.newInodes)
+	}
 }

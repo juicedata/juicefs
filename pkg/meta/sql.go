@@ -5995,6 +5995,7 @@ func (m *dbMeta) doBatchClone(ctx Context, srcParent Ino, dstParent Ino, entries
 		return nil
 	})
 	if err != nil {
+		*result = batchCloneResult{} // rolled back
 		return errno(err)
 	}
 	return 0

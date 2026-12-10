@@ -4723,7 +4723,7 @@ func (m *kvMeta) doBatchClone(ctx Context, srcParent Ino, dstParent Ino, entries
 		}
 	}
 
-	return errno(m.txn(ctx, func(tx *kvTxn) error {
+	err := m.txn(ctx, func(tx *kvTxn) error {
 		now := m.now()
 		*result = batchCloneResult{deltas: make(ugQuotaDeltas)}
 
@@ -4890,7 +4890,12 @@ func (m *kvMeta) doBatchClone(ctx Context, srcParent Ino, dstParent Ino, entries
 		}
 
 		return nil
-	}, dstParent))
+	}, dstParent)
+	if err != nil {
+		*result = batchCloneResult{} // rolled back
+		return errno(err)
+	}
+	return 0
 }
 
 func (m *kvMeta) doAttachDirNode(ctx Context, parent Ino, inode Ino, name string) syscall.Errno {

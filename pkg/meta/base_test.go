@@ -218,6 +218,7 @@ func testMeta(t *testing.T, m Meta) {
 	testClone(t, m)
 	testCleanupDetachedNodes(t, m)
 	testBatchClone(t, m)
+	testBatchCloneFailure(t, m)
 	testACL(t, m)
 	testKerberosToken(t, m)
 	base.conf.ReadOnly = true
@@ -5386,6 +5387,115 @@ func testBatchClone(t *testing.T, m Meta) {
 	m.Remove(ctx, RootInode, "batchSrc", false, RmrDefaultThreads, nil)
 	m.Remove(ctx, RootInode, "batchDst", false, RmrDefaultThreads, nil)
 	m.Remove(ctx, RootInode, "batchDst2", false, RmrDefaultThreads, nil)
+}
+
+// testBatchCloneFailure clones two files, the second one is not readable. Redis has cloned the first one
+// in an earlier transaction then, as both have more than 1000 chunks together; the others clone nothing.
+// The usage must match, and removing the cloned file must bring it back.
+func testBatchCloneFailure(t *testing.T, m Meta) {
+	ctx, base := Background(), m.getBase()
+	format := base.getFormat()
+	defer func(enabled bool) { format.UserGroupQuota = enabled }(format.UserGroupQuota)
+	format.UserGroupQuota = true
+
+	const uid, gid, length = 5001, 5002, 40 << 30
+	user := NewContext(1, uid, []uint32{gid})
+	var src, quotaDir, dst Ino
+	if st := m.Mkdir(ctx, RootInode, "failedBatchSrc", 0755, 0, 0, &src, nil); st != 0 {
+		t.Fatalf("mkdir src: %s", st)
+	}
+	if st := m.Mkdir(ctx, RootInode, "failedBatchQuota", 0777, 0, 0, &quotaDir, nil); st != 0 {
+		t.Fatalf("mkdir quota: %s", st)
+	}
+	if st := m.Mkdir(user, quotaDir, "dst", 0755, 0, 0, &dst, nil); st != 0 {
+		t.Fatalf("mkdir dst: %s", st)
+	}
+	var entries []*Entry
+	for name, mode := range map[string]uint16{"a": 0644, "b": 0600} {
+		e := &Entry{Name: []byte(name), Attr: &Attr{}}
+		if st := m.Mknod(ctx, src, name, TypeFile, mode, 0, 0, "", &e.Inode, nil); st != 0 {
+			t.Fatalf("mknod %s: %s", name, st)
+		}
+		if st := m.Truncate(ctx, e.Inode, 0, length, e.Attr, false); st != 0 {
+			t.Fatalf("truncate %s: %s", name, st)
+		}
+		entries = append(entries, e)
+	}
+	sort.Slice(entries, func(i, j int) bool { return string(entries[i].Name) < string(entries[j].Name) })
+	quotas := map[uint32]uint64{DirQuotaType: uint64(quotaDir), UserQuotaType: uid, GroupQuotaType: gid}
+	for qtype, key := range quotas {
+		if _, err := base.en.doSetQuota(ctx, qtype, key, &Quota{MaxSpace: -1, MaxInodes: -1}); err != nil {
+			t.Fatalf("set quota: %s", err)
+		}
+	}
+	base.loadQuotas()
+
+	type usage struct{ stat, dir, user, group, volume dirStat }
+	getUsage := func() usage {
+		t.Helper()
+		base.doFlushDirStat()
+		base.doFlushQuotas()
+		base.doFlushStats()
+		stat, st := base.en.doGetDirStat(ctx, dst, false)
+		if st != 0 || stat == nil {
+			t.Fatalf("get dir stat: %+v, %s", stat, st)
+		}
+		dirs, users, groups, err := base.en.doLoadQuotas(ctx)
+		if err != nil {
+			t.Fatalf("load quotas: %s", err)
+		}
+		u := usage{stat: *stat}
+		for q, d := range map[*Quota]*dirStat{dirs[uint64(quotaDir)]: &u.dir, users[uid]: &u.user, groups[gid]: &u.group} {
+			d.space, d.inodes = q.UsedSpace, q.UsedInodes
+		}
+		if u.volume.space, err = base.en.getCounter(usedSpace); err != nil {
+			t.Fatalf("get used space: %s", err)
+		}
+		if u.volume.inodes, err = base.en.getCounter(totalInodes); err != nil {
+			t.Fatalf("get total inodes: %s", err)
+		}
+		return u
+	}
+
+	before := getUsage()
+	expect := before
+	var cloned, count uint64
+	if _, ok := m.(*redisMeta); ok {
+		cloned = 1
+		expect.stat.length += length
+		for _, d := range []*dirStat{&expect.stat, &expect.dir, &expect.user, &expect.group, &expect.volume} {
+			d.space += length
+			d.inodes++
+		}
+	}
+	if st := base.BatchClone(user, src, dst, entries, 0, 022, &count); st != syscall.EACCES {
+		t.Fatalf("batch clone: got %s, want %s", st, syscall.EACCES)
+	}
+	if count != cloned {
+		t.Errorf("cloned files: got %d, want %d", count, cloned)
+	}
+	if got := getUsage(); got != expect {
+		t.Errorf("usage after the failure:\n got %+v\nwant %+v", got, expect)
+	}
+	// as the cleanup of a failed clone does
+	if st := base.emptyDir(user, dst, true, nil, make(chan int, 1)); st != 0 {
+		t.Fatalf("empty dst: %s", st)
+	}
+	if got := getUsage(); got != before {
+		t.Errorf("usage after the cleanup:\n got %+v\nwant %+v", got, before)
+	}
+
+	for qtype, key := range quotas {
+		if err := base.en.doDelQuota(ctx, qtype, key); err != nil {
+			t.Fatalf("delete quota: %s", err)
+		}
+	}
+	base.loadQuotas()
+	for _, name := range []string{"failedBatchSrc", "failedBatchQuota"} {
+		if st := m.Remove(ctx, RootInode, name, true, RmrDefaultThreads, nil); st != 0 {
+			t.Fatalf("remove %s: %s", name, st)
+		}
+	}
 }
 
 type failingAttachEngine struct {
