@@ -8,9 +8,14 @@ The Go SDK lets Go programs access a JuiceFS volume directly through the metadat
 
 The API follows the Go standard library: a `Client` is a handle to one volume modeled on [`os.Root`](https://pkg.go.dev/os#Root), a `File` mirrors [`os.File`](https://pkg.go.dev/os#File), and `Client.FS()` returns an [`io/fs`](https://pkg.go.dev/io/fs) file system. The supported operations and differences from the standard library are described below.
 
+The Go SDK supports two modes with the same API and semantics:
+
+- **Direct `pkg/fs` (default)**: Compiles and calls JuiceFS's `pkg/fs` package directly.
+- **[libjfs backend](#libjfs-backend)**: Enabled with the `libjfs` build tag, calling the libjfs shared library through cgo without compiling the JuiceFS source code (for example, in the Enterprise Edition).
+
 ## Quick start
 
-Use Go 1.25.10 or later, with cgo enabled and a C compiler installed. The SDK's import path is `github.com/juicedata/juicefs/sdk/go`, and its package name is `juicefs`. To use the libjfs shared library instead of compiling the code of JuiceFS, see [libjfs backend](#libjfs-backend).
+Use Go 1.25.10 or later, with cgo enabled and a C compiler installed. The SDK's import path is `github.com/juicedata/juicefs/sdk/go`, and its package name is `juicefs`. The steps below use the default `pkg/fs` mode.
 
 If you are starting a new project, run `go mod init example.com/myapp`. Set `JUICEFS_VERSION` to a tag or commit that contains the SDK. The following command prints the path to that version's `go.mod`.
 
@@ -200,7 +205,7 @@ http.Handle("/", http.FileServerFS(fsys))
 
 ### Metrics
 
-Each `Client` has its own Prometheus registry (see [below](#libjfs-backend) for the libjfs backend). `Client.Gatherer()` returns it, allowing the application to expose JuiceFS metrics alongside its own:
+Each `Client` has its own Prometheus registry. `Client.Gatherer()` returns it, allowing the application to expose JuiceFS metrics alongside its own:
 
 ```go
 http.Handle("/metrics", promhttp.HandlerFor(

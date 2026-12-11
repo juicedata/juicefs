@@ -7,9 +7,14 @@ Go SDK 让 Go 程序直接通过元数据引擎和对象存储访问 JuiceFS 文
 
 API 遵循 Go 标准库：`Client` 是绑定到一个文件系统的句柄，以 [`os.Root`](https://pkg.go.dev/os#Root) 为模型；`File` 对应 [`os.File`](https://pkg.go.dev/os#File)；`Client.FS()` 返回 [`io/fs`](https://pkg.go.dev/io/fs) 文件系统。支持的操作及与标准库的行为差异见下文。
 
+Go SDK 支持两种调用模式，提供相同的 API 和语义：
+
+- **直接调用 `pkg/fs`（默认）**：直接编译并调用 JuiceFS 的 `pkg/fs` 包。
+- **[libjfs 后端](#libjfs-backend)**：通过 `libjfs` 构建标签启用，经由 cgo 调用 libjfs 动态库，无需编译 JuiceFS 源码（例如用于企业版）。
+
 ## 快速上手
 
-使用 Go 1.25.10 及以上版本，启用 cgo 并安装 C 编译器。SDK 的包路径为 `github.com/juicedata/juicefs/sdk/go`，包名为 `juicefs`。也可以不编译 JuiceFS 的代码，改用 libjfs 动态库，见 [libjfs 后端](#libjfs-backend)。
+使用 Go 1.25.10 及以上版本，启用 cgo 并安装 C 编译器。SDK 的包路径为 `github.com/juicedata/juicefs/sdk/go`，包名为 `juicefs`。以下步骤以默认的 `pkg/fs` 模式为例。
 
 新项目先运行 `go mod init example.com/myapp`。将 `JUICEFS_VERSION` 设为包含 Go SDK 的 JuiceFS 标签或提交。下面的命令会输出对应版本的 `go.mod` 路径。
 
@@ -199,7 +204,7 @@ http.Handle("/", http.FileServerFS(fsys))
 
 ### 监控指标
 
-每个 `Client` 有独立的 Prometheus registry（libjfs 后端的差异见[下文](#libjfs-backend)）。`Client.Gatherer()` 返回该 registry，程序可以将其与自身的指标一起暴露：
+每个 `Client` 有独立的 Prometheus registry。`Client.Gatherer()` 返回该 registry，程序可以将其与自身的指标一起暴露：
 
 ```go
 http.Handle("/metrics", promhttp.HandlerFor(
