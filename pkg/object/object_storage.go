@@ -282,15 +282,19 @@ func CreateVolumeStorage(config VolumeConfig) (ObjectStorage, error) {
 		}
 	}
 
+	bucket, prefix := SplitBucketPrefix(config.Storage, config.Bucket)
+	if prefix == "" {
+		prefix = config.Name
+	}
 	if config.Shards > 1 {
-		blob, err = NewSharded(strings.ToLower(config.Storage), config.Bucket, config.AccessKey, config.SecretKey, config.SessionToken, config.Shards)
+		blob, err = NewSharded(strings.ToLower(config.Storage), bucket, config.AccessKey, config.SecretKey, config.SessionToken, config.Shards)
 	} else {
-		blob, err = CreateStorage(strings.ToLower(config.Storage), config.Bucket, config.AccessKey, config.SecretKey, config.SessionToken)
+		blob, err = CreateStorage(strings.ToLower(config.Storage), bucket, config.AccessKey, config.SecretKey, config.SessionToken)
 	}
 	if err != nil {
 		return nil, err
 	}
-	blob = WithPrefix(blob, config.Name+"/")
+	blob = WithPrefix(blob, prefix+"/")
 	InitStorageTiers(blob, config.Tiers)
 	if config.EncryptKey != "" {
 		privKey, err := ParsePrivateKeyFromPem([]byte(config.EncryptKey), []byte(os.Getenv("JFS_RSA_PASSPHRASE")))

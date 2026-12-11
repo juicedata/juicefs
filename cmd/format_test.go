@@ -115,6 +115,48 @@ func TestCreateStorageTierWarning(t *testing.T) {
 	}
 }
 
+func TestS3BucketPrefixMinClientVersion(t *testing.T) {
+	t.Setenv("JFS_NO_CHECK_OBJECT_STORAGE", "1")
+
+	t.Run("format with prefix", func(t *testing.T) {
+		metaURL := "sqlite3://" + filepath.Join(t.TempDir(), "format.db")
+		if err := Main([]string{"", "format", "--storage", "s3", "--bucket", "http://minio:9000/mybucket/team-a/vol1", metaURL, "myjfs"}); err != nil {
+			t.Fatalf("format: %s", err)
+		}
+		format, err := meta.NewClient(metaURL, nil).Load(true)
+		if err != nil {
+			t.Fatalf("load: %s", err)
+		}
+		if format.MinClientVersion != "1.5.0-A" {
+			t.Fatalf("MinClientVersion = %q, want 1.5.0-A", format.MinClientVersion)
+		}
+	})
+
+	t.Run("config adds prefix", func(t *testing.T) {
+		metaURL := "sqlite3://" + filepath.Join(t.TempDir(), "config.db")
+		if err := Main([]string{"", "format", "--storage", "s3", "--bucket", "http://minio:9000/mybucket", metaURL, "myjfs"}); err != nil {
+			t.Fatalf("format: %s", err)
+		}
+		format, err := meta.NewClient(metaURL, nil).Load(true)
+		if err != nil {
+			t.Fatalf("load: %s", err)
+		}
+		if format.MinClientVersion != "1.1.0-A" {
+			t.Fatalf("initial MinClientVersion = %q, want 1.1.0-A", format.MinClientVersion)
+		}
+		if err := Main([]string{"", "config", "--bucket", "http://minio:9000/mybucket/team-a/vol1", "--force", metaURL}); err != nil {
+			t.Fatalf("config: %s", err)
+		}
+		format, err = meta.NewClient(metaURL, nil).Load(true)
+		if err != nil {
+			t.Fatalf("load: %s", err)
+		}
+		if format.MinClientVersion != "1.5.0-A" {
+			t.Fatalf("MinClientVersion = %q, want 1.5.0-A", format.MinClientVersion)
+		}
+	})
+}
+
 func TestFormat(t *testing.T) {
 	rdb := resetTestMeta()
 	if err := Main([]string{"", "format", "--bucket", t.TempDir(), testMeta, testVolume}); err != nil {
