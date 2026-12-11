@@ -69,6 +69,7 @@ var (
 	deleted, failed         *utils.Bar
 	listedPrefix            *utils.Bar
 	concurrent              = make(chan int, 10)
+	downloadBufs            = make(chan int, 10)
 	limiter                 *mixedLimiter
 	totalHandled            atomic.Int64
 )
@@ -705,7 +706,7 @@ func doCopySingle(src, dst object.ObjectStorage, key string, size int64, calChks
 	if size > maxBlock && !inMap(dst, readInMem) && !inMap(src, fastStreamRead) {
 		var err error
 		var in io.Reader
-		downer := newParallelDownloader(src, key, size, downloadBufSize, concurrent)
+		downer := newParallelDownloader(src, key, size, downloadBufSize, concurrent, downloadBufs)
 		defer downer.Close()
 		if inMap(dst, streamWrite) {
 			in = downer
@@ -2365,6 +2366,7 @@ func Sync(ctx context.Context, src, dst object.ObjectStorage, config *Config) er
 	tasks := make(chan object.Object, bufferSize)
 	wg := sync.WaitGroup{}
 	concurrent = make(chan int, config.Threads)
+	downloadBufs = make(chan int, config.Threads)
 	var localLimit *ratelimit.Bucket
 	if config.BWLimit > 0 {
 		bps := float64(config.BWLimit*1e6/8) * 0.85 // 15% overhead

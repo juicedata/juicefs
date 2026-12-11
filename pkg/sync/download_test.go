@@ -22,6 +22,7 @@ import (
 	"errors"
 	"io"
 	"os"
+	"path/filepath"
 	"syscall"
 	"testing"
 	"testing/synctest"
@@ -160,10 +161,10 @@ func TestDownload(t *testing.T) {
 		content := make([]byte, c.config.fsize)
 		utils.RandRead(content)
 		_ = a.Put(ctx, key, bytes.NewReader(content))
-		c.tfunc(t, newParallelDownloader(a, key, c.config.fsize, downloadBufSize, make(chan int, c.concurrent)), content)
+		c.tfunc(t, newParallelDownloader(a, key, c.config.fsize, downloadBufSize, make(chan int, c.concurrent), make(chan int, c.concurrent)), content)
 	}
 
-	downloader := newParallelDownloader(a, "notExist", 10*downloadBufSize, downloadBufSize, make(chan int, 5))
+	downloader := newParallelDownloader(a, "notExist", 10*downloadBufSize, downloadBufSize, make(chan int, 5), make(chan int, 5))
 	res := make([]byte, 1)
 	n, err := downloader.Read(res)
 	if !os.IsNotExist(err) || n != 0 {
@@ -201,7 +202,8 @@ func TestDownloadClose(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
 				sem := make(chan int, tc.slots)
-				r := newParallelDownloader(src, "key", int64(tc.size), 2, sem)
+				bufs := make(chan int, tc.slots)
+				r := newParallelDownloader(src, "key", int64(tc.size), 2, sem, bufs)
 				if _, err := io.ReadFull(r, make([]byte, tc.read)); err != nil {
 					t.Fatal(err)
 				}
@@ -209,11 +211,11 @@ func TestDownloadClose(t *testing.T) {
 				r.Close()
 				r.Close()
 				synctest.Wait()
-				if n := len(sem); n != 0 {
+				if n := len(sem) + len(bufs); n != 0 {
 					t.Fatalf("Close retained %d slots", n)
 				}
 
-				next := newParallelDownloader(src, "key", int64(len(content)), 2, sem)
+				next := newParallelDownloader(src, "key", int64(len(content)), 2, sem, bufs)
 				defer next.Close()
 				if data, err := io.ReadAll(next); err != nil || !bytes.Equal(data, content) {
 					t.Fatalf("read using released slots: data=%q err=%v", data, err)
@@ -225,11 +227,13 @@ func TestDownloadClose(t *testing.T) {
 	t.Run("slots held by another copy", func(t *testing.T) {
 		synctest.Test(t, func(t *testing.T) {
 			sem := make(chan int, 1)
+			bufs := make(chan int, 1)
 			sem <- 1
-			r := newParallelDownloader(src, "key", int64(len(content)), 2, sem)
+			r := newParallelDownloader(src, "key", int64(len(content)), 2, sem, bufs)
 			synctest.Wait()
 			r.Close()
-			if n := len(sem); n != 1 {
+			synctest.Wait()
+			if n := len(sem) + len(bufs); n != 1 {
 				t.Fatalf("Close released another copy's slot: got %d", n)
 			}
 		})
@@ -249,7 +253,8 @@ func TestDownloadClose(t *testing.T) {
 					return src.get(off, size)
 				}}
 				sem := make(chan int, 3)
-				r := newParallelDownloader(store, "key", int64(len(content)), 2, sem)
+				bufs := make(chan int, 3)
+				r := newParallelDownloader(store, "key", int64(len(content)), 2, sem, bufs)
 				synctest.Wait()
 				if name == "download error" {
 					close(release)
@@ -262,7 +267,7 @@ func TestDownloadClose(t *testing.T) {
 					close(release)
 				}
 				synctest.Wait()
-				if n := len(sem); n != 0 {
+				if n := len(sem) + len(bufs); n != 0 {
 					t.Fatalf("Close retained %d slots", n)
 				}
 			})
@@ -278,7 +283,8 @@ func TestDownloadClose(t *testing.T) {
 				return nil, syscall.EACCES
 			}}
 			sem := make(chan int, blocks)
-			r := newParallelDownloader(store, "key", blocks, 1, sem)
+			bufs := make(chan int, blocks)
+			r := newParallelDownloader(store, "key", blocks, 1, sem, bufs)
 			defer r.Close()
 			synctest.Wait()
 			close(release)
@@ -288,7 +294,7 @@ func TestDownloadClose(t *testing.T) {
 				}
 			}
 			synctest.Wait()
-			if n := len(sem); n != 0 {
+			if n := len(sem) + len(bufs); n != 0 {
 				t.Fatalf("failed downloads retained %d slots", n)
 			}
 		})
@@ -297,8 +303,9 @@ func TestDownloadClose(t *testing.T) {
 	t.Run("close concurrent with blocked read", func(t *testing.T) {
 		synctest.Test(t, func(t *testing.T) {
 			sem := make(chan int, 1)
+			bufs := make(chan int, 1)
 			sem <- 1
-			r := newParallelDownloader(src, "key", int64(len(content)), 2, sem)
+			r := newParallelDownloader(src, "key", int64(len(content)), 2, sem, bufs)
 			done := make(chan error)
 			go func() { _, err := r.Read(make([]byte, 1)); done <- err }()
 			synctest.Wait()
@@ -307,7 +314,7 @@ func TestDownloadClose(t *testing.T) {
 				t.Fatal("Read should fail after Close")
 			}
 			synctest.Wait()
-			if n := len(sem); n != 1 {
+			if n := len(sem) + len(bufs); n != 1 {
 				t.Fatalf("got %d slots", n)
 			}
 		})
@@ -326,16 +333,61 @@ func TestDownloadClose(t *testing.T) {
 				return src.get(off, size)
 			}}
 			sem := make(chan int, 3)
-			r := newParallelDownloader(store, "key", int64(len(content)), 2, sem)
+			bufs := make(chan int, 3)
+			r := newParallelDownloader(store, "key", int64(len(content)), 2, sem, bufs)
 			if _, err := r.Read(make([]byte, 1)); !errors.Is(err, syscall.EACCES) {
 				t.Fatalf("Read: %v", err)
 			}
 			close(release)
 			synctest.Wait()
-			if n := len(sem); n != 0 {
+			if n := len(sem) + len(bufs); n != 0 {
 				t.Fatalf("failed download retained %d slots", n)
 			}
 			r.Close()
 		})
+	})
+
+	t.Run("concurrent released after download", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			sem, bufs := make(chan int, 1), make(chan int, 3)
+			r := newParallelDownloader(src, "key", int64(len(content)), 2, sem, bufs)
+			defer r.Close()
+			synctest.Wait()
+			if len(sem) != 0 || len(bufs) != 3 {
+				t.Fatalf("unread blocks should hold only bufs: sem=%d bufs=%d", len(sem), len(bufs))
+			}
+		})
+	})
+}
+
+type cifsLikeStore struct{ object.ObjectStorage }
+
+func (s cifsLikeStore) String() string { return "cifs://" + s.ObjectStorage.String() }
+
+func TestCopySingleTempFileFallback(t *testing.T) {
+	t.Setenv("TMPDIR", filepath.Join(t.TempDir(), "missing"))
+	savedConcurrent, savedBufs := concurrent, downloadBufs
+	t.Cleanup(func() { concurrent, downloadBufs = savedConcurrent, savedBufs })
+	synctest.Test(t, func(t *testing.T) {
+		concurrent, downloadBufs = make(chan int, 1), make(chan int, 1)
+		src, _ := object.CreateStorage("mem", "fallback-src", "", "", "")
+		dst, _ := object.CreateStorage("mem", "fallback-dst", "", "", "")
+		content := make([]byte, maxBlock+1)
+		utils.RandRead(content)
+		_ = src.Put(ctx, "key", bytes.NewReader(content))
+		if _, err := doCopySingle(src, cifsLikeStore{dst}, "key", int64(len(content)), false); err != nil {
+			t.Fatal(err)
+		}
+		in, err := dst.Get(ctx, "key", 0, -1)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if data, _ := io.ReadAll(in); !bytes.Equal(data, content) {
+			t.Fatal("wrong content")
+		}
+		synctest.Wait()
+		if len(concurrent) != 0 || len(downloadBufs) != 0 {
+			t.Fatalf("retained slots: concurrent=%d bufs=%d", len(concurrent), len(downloadBufs))
+		}
 	})
 }
