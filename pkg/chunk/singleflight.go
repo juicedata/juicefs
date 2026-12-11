@@ -78,17 +78,12 @@ func (con *Controller) Execute(ctx context.Context, key string, fn func() (*Page
 		case <-c.done:
 		case <-ctx.Done():
 			con.Lock()
-			select {
-			case <-c.done:
-				con.Unlock()
-				if c.err != errOwnerCanceled {
-					c.val.Release()
-				}
-			default:
+			if con.rs[key] == c {
 				c.dups--
 				con.Unlock()
+				return nil, ctx.Err()
 			}
-			return nil, ctx.Err()
+			con.Unlock()
 		}
 		if c.err != errOwnerCanceled {
 			return c.val, c.err
