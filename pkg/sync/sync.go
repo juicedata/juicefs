@@ -446,21 +446,21 @@ func deleteObj(storage object.ObjectStorage, key string, dry bool) error {
 
 func deleteObjWithLimit(storage object.ObjectStorage, key string, dry bool, limit int64) error {
 	if dry {
-		logger.Debugf("Will delete %s from %s", key, storage)
+		logger.Debugf("Will delete %q from %s", key, storage)
 		deleted.Increment()
 		return nil
 	}
 	start := time.Now()
 	if err := try(3, func() error { return storage.Delete(ctx, key) }); err == nil {
 		deleted.Increment()
-		logger.Debugf("Deleted %s from %s in %s", key, storage, time.Since(start))
+		logger.Debugf("Deleted %q from %s in %s", key, storage, time.Since(start))
 		return nil
 	} else if limit == 0 {
-		logger.Warnf("Deferring deletion of non-empty directory %s from %s; the object limit may have been reached: %s", key, storage, err)
+		logger.Warnf("Deferring deletion of non-empty directory %q from %s; the object limit may have been reached: %q", key, storage, err)
 		return nil
 	} else {
 		failed.Increment()
-		logger.Errorf("Failed to delete %s from %s in %s: %s", key, storage, time.Since(start), err)
+		logger.Errorf("Failed to delete %q from %s in %s: %q", key, storage, time.Since(start), err)
 		return err
 	}
 }

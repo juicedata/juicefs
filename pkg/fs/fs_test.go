@@ -35,7 +35,29 @@ import (
 	"github.com/juicedata/juicefs/pkg/meta"
 	"github.com/juicedata/juicefs/pkg/object"
 	"github.com/juicedata/juicefs/pkg/vfs"
+	"github.com/prometheus/client_golang/prometheus"
 )
+
+func TestAccessLogFormatting(t *testing.T) {
+	fs := &FileSystem{
+		logBuffer:             make(chan string, 1),
+		opsDurationsHistogram: prometheus.NewHistogram(prometheus.HistogramOpts{Name: "ops_duration_seconds"}),
+	}
+	ctx := vfs.NewLogContext(meta.NewContext(1, 0, []uint32{0}))
+	for _, tc := range []struct {
+		path string
+		want string
+	}{
+		{"/ordinary name", "Stat (/ordinary name)"},
+		{"/notes\n2026", `Stat (/notes\n2026)`},
+	} {
+		fs.log(ctx, "Stat (%s): %s", tc.path, "OK")
+		line := <-fs.logBuffer
+		if !strings.Contains(line, tc.want) || strings.Count(line, "\n") != 1 {
+			t.Fatalf("unexpected access log: %q", line)
+		}
+	}
+}
 
 // mutate_test_job_number: 5
 func TestFileStat(t *testing.T) {

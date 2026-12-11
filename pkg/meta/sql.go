@@ -2250,7 +2250,7 @@ func (m *dbMeta) doUnlink(ctx Context, parent Ino, name string, attr *Attr, skip
 				n.Parent = trash
 			}
 		} else {
-			logger.Warnf("no attribute for inode %d (%d, %s)", e.Inode, parent, name)
+			logger.Warnf("no attribute for inode %d (%d, %q)", e.Inode, parent, name)
 			trash = 0
 		}
 		defer func() { m.of.InvalidateChunk(e.Inode, invalidateAttrOnly) }()
@@ -2426,7 +2426,7 @@ func (m *dbMeta) doRmdir(ctx Context, parent Ino, name string, pinode *Ino, attr
 				n.Parent = trash
 			}
 		} else {
-			logger.Warnf("no attribute for inode %d (%d, %s)", e.Inode, parent, name)
+			logger.Warnf("no attribute for inode %d (%d, %q)", e.Inode, parent, name)
 			trash = 0
 		}
 		pn.Nlink--
@@ -2611,7 +2611,7 @@ func (m *dbMeta) doRename(ctx Context, parentSrc Ino, nameSrc string, parentDst 
 				return err
 			}
 			if !ok { // corrupt entry
-				logger.Warnf("no attribute for inode %d (%d, %s)", dino, parentDst, de.Name)
+				logger.Warnf("no attribute for inode %d (%d, %q)", dino, parentDst, de.Name)
 				trash = 0
 			}
 			if (dn.Flags&FlagAppend) != 0 || (dn.Flags&FlagImmutable) != 0 {

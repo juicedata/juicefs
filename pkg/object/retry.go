@@ -99,7 +99,7 @@ func (r *withRetry) run(ctx context.Context, method, key string, reqID *string, 
 		if reqID != nil {
 			id = *reqID
 		}
-		logger.Warnf("%s %s (req_id: %q): %s, retry %d/%d after %s", method, key, id, err, i+1, maxRetries, d)
+		logger.Warnf("%s %q (req_id: %q): %q, retry %d/%d after %s", method, key, id, err, i+1, maxRetries, d)
 		t := time.NewTimer(d)
 		select {
 		case <-ctx.Done():

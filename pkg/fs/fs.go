@@ -344,6 +344,12 @@ func (fs *FileSystem) log(ctx LogContext, format string, args ...interface{}) {
 	if fs.logBuffer == nil {
 		return
 	}
+	for i, arg := range args {
+		if s, ok := arg.(string); ok && !strconv.CanBackquote(s) {
+			quoted := strconv.Quote(s)
+			args[i] = quoted[1 : len(quoted)-1]
+		}
+	}
 	now := utils.Now()
 	cmd := fmt.Sprintf(format, args...)
 	ts := now.Format("2006.01.02 15:04:05.000000")
@@ -352,7 +358,7 @@ func (fs *FileSystem) log(ctx LogContext, format string, args ...interface{}) {
 	select {
 	case fs.logBuffer <- line:
 	default:
-		logger.Debugf("log dropped: %s", line[:len(line)-1])
+		logger.Debugf("log dropped: %q", line[:len(line)-1])
 	}
 }
 
@@ -1290,7 +1296,7 @@ func (fs *FileSystem) doResolve(ctx meta.Context, p string, followLastSymlink, r
 				} else {
 					fi = AttrToFileInfo(inode, attr)
 					fi.name = "file:" + target
-					logger.Errorf("external link: %s -> %s", p, target)
+					logger.Errorf("external link: %q -> %q", p, target)
 					return fi, utils.ErrExtlink
 				}
 			} else {
