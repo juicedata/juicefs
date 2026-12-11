@@ -61,7 +61,7 @@ func libjfsConfKeys(t *testing.T) map[string]bool {
 }
 
 // The values are parsed back as jfs_init does.
-func TestLibjfsInitConfig(t *testing.T) {
+func TestLibjfsConfig(t *testing.T) {
 	conf := DefaultConfig()
 	conf.OpenCache = 1500 * time.Millisecond
 	conf.CacheExpire = 36 * time.Hour
@@ -70,7 +70,7 @@ func TestLibjfsInitConfig(t *testing.T) {
 	conf.CachePartialOnly = true
 	conf.MaxReadahead = 32 << 20
 	conf.UploadLimit = 100
-	j := conf.libjfsInitConfig("sqlite3://x.db")
+	j := conf.libjfsConfig("sqlite3://x.db")
 
 	data, err := json.Marshal(j)
 	if err != nil {
@@ -128,14 +128,14 @@ func TestLibjfsInitConfig(t *testing.T) {
 	}
 	for mode, want := range map[fs.FileMode]uint64{0644: 0644, 0640: 0640} {
 		conf.CacheMode = mode
-		s := conf.libjfsInitConfig("").CacheMode
+		s := conf.libjfsConfig("").CacheMode
 		if got, err := strconv.ParseUint(s, 8, 32); err != nil || got != want {
 			t.Errorf("cacheMode of %v: %q, want %o", mode, s, want)
 		}
 	}
 	if j.MetaURL != "sqlite3://x.db" || !j.AutoCreate || j.CacheFullBlock || j.MaxDownloads != 200 ||
 		j.Caller != 1 || j.UsageTag != "go-sdk" || j.MaxDeletes != conf.MaxDeletes {
-		t.Errorf("libjfsInitConfig: %+v", j)
+		t.Errorf("libjfsConfig: %+v", j)
 	}
 }
 
