@@ -16,10 +16,18 @@
 
 package chunk
 
-import "sync"
+import (
+	"context"
+	"errors"
+	"sync"
+)
+
+// errOwnerCanceled marks a request whose owner gave up because its own context was canceled.
+// Waiters must not inherit that cancellation, so they retry and one of them becomes the new owner.
+var errOwnerCanceled = errors.New("singleflight owner canceled")
 
 type request struct {
-	wg   sync.WaitGroup
+	done chan struct{}
 	val  *Page
 	dups int
 	err  error
@@ -36,40 +44,75 @@ func NewController() *Controller {
 	}
 }
 
-func (con *Controller) Execute(key string, fn func() (*Page, error)) (*Page, error) {
-	con.Lock()
-	if c, ok := con.rs[key]; ok {
+// Execute runs fn for key, or waits for the running one and shares its result.
+// If the owner's ctx is canceled before fn succeeds, the owner returns its own error
+// and a waiter takes over; a waiter whose ctx is canceled returns nil and ctx.Err().
+func (con *Controller) Execute(ctx context.Context, key string, fn func() (*Page, error)) (*Page, error) {
+	for {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		con.Lock()
+		c, ok := con.rs[key]
+		if !ok {
+			c = &request{done: make(chan struct{})}
+			con.rs[key] = c
+			con.Unlock()
+
+			val, err := fn()
+
+			con.Lock()
+			delete(con.rs, key)
+			if err != nil && ctx.Err() != nil {
+				c.err = errOwnerCanceled
+			} else {
+				c.val, c.err = val, err
+				for i := 0; i < c.dups; i++ {
+					// Acquire for the pending Execute
+					c.val.Acquire()
+				}
+			}
+			close(c.done)
+			con.Unlock()
+			return val, err
+		}
 		c.dups++
 		con.Unlock()
-		c.wg.Wait()
-		return c.val, c.err
+
+		select {
+		case <-c.done:
+		case <-ctx.Done():
+			con.Lock()
+			select {
+			case <-c.done:
+				// finished concurrently, the owner may have acquired the page for us
+				con.Unlock()
+				if c.err != errOwnerCanceled {
+					c.val.Release()
+				}
+			default:
+				c.dups--
+				con.Unlock()
+			}
+			return nil, ctx.Err()
+		}
+		if c.err != errOwnerCanceled {
+			return c.val, c.err
+		}
 	}
-	c := new(request)
-	c.wg.Add(1)
-	con.rs[key] = c
-	con.Unlock()
-
-	c.val, c.err = fn()
-
-	con.Lock()
-	for i := 0; i < c.dups; i++ {
-		// Acquire for the pending Execute
-		c.val.Acquire()
-	}
-	delete(con.rs, key)
-	con.Unlock()
-
-	c.wg.Done()
-
-	return c.val, c.err
 }
 
+// TryPiggyback waits for the running request of key and shares its result.
+// It returns nil, nil if there is none or its owner was canceled.
 func (con *Controller) TryPiggyback(key string) (*Page, error) {
 	con.Lock()
 	if c, ok := con.rs[key]; ok {
 		c.dups++
 		con.Unlock()
-		c.wg.Wait()
+		<-c.done
+		if c.err == errOwnerCanceled {
+			return nil, nil
+		}
 		return c.val, c.err
 	}
 	con.Unlock()
