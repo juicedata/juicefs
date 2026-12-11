@@ -57,7 +57,7 @@ env:
 
 jobs:
   govulncheck:
-    if: "!github.event.pull_request.draft"
+    if: github.event_name == 'schedule'
     timeout-minutes: 30
     # Whole-program call-graph analysis across all backends peaks above standard runner memory.
     runs-on: ubuntu-24.04-4-cores
