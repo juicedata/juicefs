@@ -49,6 +49,10 @@ import (
 	"github.com/juicedata/juicefs/pkg/vfs"
 )
 
+const MountFlushExitCode = 12
+
+var ErrMountFlush = errors.New("flush all delayed data")
+
 func cmdMount() *cli.Command {
 	return &cli.Command{
 		Name:      "mount",
@@ -663,10 +667,6 @@ func mount(c *cli.Context) error {
 	}
 	return err
 }
-
-const MountFlushExitCode = 12
-
-var ErrMountFlush = errors.New("flush all delayed data")
 
 func mountShutdownError(flushErr, closeErr error) error {
 	if flushErr != nil {

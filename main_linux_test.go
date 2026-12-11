@@ -62,23 +62,28 @@ func TestForegroundMountFlushError(t *testing.T) {
 	require.NoError(t, err, "%s", out)
 
 	var log bytes.Buffer
-	mount := exec.CommandContext(ctx, os.Args[0], "mount", "--no-usage-report", "--cache-dir", filepath.Join(dir, "cache"), meta, mp)
+	mount := exec.CommandContext(ctx, os.Args[0], "mount", "--log-level=fatal", "--no-usage-report", "--cache-dir", filepath.Join(dir, "cache"), meta, mp)
 	mount.Stdout, mount.Stderr = &log, &log
 	mount.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
 	mount.Cancel = func() error { return syscall.Kill(-mount.Process.Pid, syscall.SIGKILL) }
 	require.NoError(t, mount.Start())
 	defer func() {
+		_ = syscall.Unmount(mp, syscall.MNT_DETACH)
 		if mount.ProcessState == nil {
 			cancel()
 			_ = mount.Wait()
 		}
-		_ = syscall.Unmount(mp, syscall.MNT_DETACH)
 	}()
 	require.Eventually(t, func() bool {
 		ino, err := utils.GetFileInode(mp)
 		return err == nil && ino == 1
 	}, 15*time.Second, 50*time.Millisecond)
-	require.NoError(t, syscall.Unmount(mp, 0))
+	var unmountErr error
+	require.Eventually(t, func() bool {
+		unmountErr = syscall.Unmount(mp, 0)
+		return unmountErr != syscall.EBUSY
+	}, 5*time.Second, 50*time.Millisecond)
+	require.NoError(t, unmountErr)
 	err = mount.Wait()
 	var exit *exec.ExitError
 	require.NoError(t, ctx.Err())
