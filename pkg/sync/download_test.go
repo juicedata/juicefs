@@ -312,4 +312,30 @@ func TestDownloadClose(t *testing.T) {
 			}
 		})
 	})
+
+	t.Run("error fails fast", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			release := make(chan struct{})
+			store := &downloadTestStore{get: func(off, size int64) (io.ReadCloser, error) {
+				switch off {
+				case 0:
+					<-release
+				case 2:
+					return nil, syscall.EACCES
+				}
+				return src.get(off, size)
+			}}
+			sem := make(chan int, 3)
+			r := newParallelDownloader(store, "key", int64(len(content)), 2, sem)
+			if _, err := r.Read(make([]byte, 1)); !errors.Is(err, syscall.EACCES) {
+				t.Fatalf("Read: %v", err)
+			}
+			close(release)
+			synctest.Wait()
+			if n := len(sem); n != 0 {
+				t.Fatalf("failed download retained %d slots", n)
+			}
+			r.Close()
+		})
+	})
 }
