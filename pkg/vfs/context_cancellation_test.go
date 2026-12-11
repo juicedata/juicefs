@@ -37,6 +37,8 @@ func (r *blockingChunkReader) ReadAt(ctx context.Context, p *chunk.Page, off int
 	}
 }
 
+func (r *blockingChunkReader) ReadCachedAt(p []byte, off int) (int, bool) { return 0, false }
+
 type blockingChunkStore struct {
 	reader *blockingChunkReader
 }

@@ -25,6 +25,10 @@ import (
 
 type Reader interface {
 	ReadAt(ctx context.Context, p *Page, off int) (int, error)
+	// ReadCachedAt fills p from the local cache alone, without contacting the
+	// object storage. It returns false as soon as any part of the range is not
+	// cached; the caller then falls back to ReadAt.
+	ReadCachedAt(p []byte, off int) (int, bool)
 }
 
 type Writer interface {
