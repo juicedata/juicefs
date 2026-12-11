@@ -25,19 +25,23 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math"
 	"math/rand"
 	"os"
 	"reflect"
 	"runtime"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"testing"
 	"time"
 
 	aclAPI "github.com/juicedata/juicefs/pkg/acl"
+	"github.com/juicedata/juicefs/pkg/object"
 	"github.com/juicedata/juicefs/pkg/utils"
 	"github.com/redis/go-redis/v9"
 	"github.com/stretchr/testify/assert"
@@ -172,10 +176,13 @@ func testMeta(t *testing.T, m Meta) {
 	}
 
 	testMetaClient(t, m)
+	testSubdirOperations(t, m)
 	testTruncateAndDelete(t, m)
 	testTrash(t, m)
 	testRenameOverRelinkedHardlink(t, m)
 	testParents(t, m)
+	testIsUnderRoot(t, m)
+	testLinkOpenUnlinkedFile(t, m)
 	testRemove(t, m)
 	testResolve(t, m)
 	testStickyBit(t, m)
@@ -191,10 +198,12 @@ func testMeta(t *testing.T, m Meta) {
 	testCloseSession(t, m)
 	testConcurrentDir(t, m)
 	testAttrFlags(t, m)
+	testAttrFlagGroups(t, m)
 	testQuota(t, m)
 	testUserGroupQuota(t, m)
 	testAtime(t, m)
 	testAccess(t, m)
+	testChownPermission(t, m)
 	base := m.getBase()
 	base.conf.OpenCache = time.Second
 	base.of.expire = time.Second
@@ -238,6 +247,76 @@ func testXattr(t *testing.T, m Meta) {
 		if st := m.RemoveXattr(ctx, inode, "user.test"); st != syscall.ENOENT {
 			t.Fatalf("removexattr after unlink: got %s, want %s", st, syscall.ENOENT)
 		}
+	})
+
+	// An open file keeps its xattrs after its last name is removed, the same as its data and attributes.
+	// The xattrs go away with the inode at the last close, also the ones set after the removal.
+	t.Run("OpenFileKeepsXattrsAfterLastNameRemoved", func(t *testing.T) {
+		ctx := Background()
+		check := func(t *testing.T, inode Ino, removeLastName func() syscall.Errno) {
+			t.Helper()
+			if st := m.SetXattr(ctx, inode, "user.before", []byte("b"), XattrCreate); st != 0 {
+				t.Fatalf("setxattr before the removal: %s", st)
+			}
+			var attr Attr
+			if st := m.Open(ctx, inode, syscall.O_RDWR, &attr); st != 0 {
+				t.Fatalf("open: %s", st)
+			}
+			if st := removeLastName(); st != 0 {
+				t.Fatalf("remove the last name: %s", st)
+			}
+			var value []byte
+			if st := m.GetXattr(ctx, inode, "user.before", &value); st != 0 || string(value) != "b" {
+				t.Fatalf("getxattr after the removal: %q, %s; want %q", value, st, "b")
+			}
+			if st := m.SetXattr(ctx, inode, "user.after", []byte("a"), XattrCreate); st != 0 {
+				t.Fatalf("setxattr after the removal: %s", st)
+			}
+			if st := m.Close(ctx, inode); st != 0 {
+				t.Fatalf("close: %s", st)
+			}
+			for _, name := range []string{"user.before", "user.after"} {
+				value = nil
+				if st := m.GetXattr(ctx, inode, name, &value); st != ENOATTR {
+					t.Fatalf("getxattr %s after the last close: %q, %s; want it removed with the inode", name, value, st)
+				}
+			}
+		}
+		mknod := func(t *testing.T, parent Ino, name string) Ino {
+			t.Helper()
+			var inode Ino
+			if st := m.Mknod(ctx, parent, name, TypeFile, 0644, 022, 0, "", &inode, nil); st != 0 {
+				t.Fatalf("mknod %s: %s", name, st)
+			}
+			return inode
+		}
+		t.Run("Unlink", func(t *testing.T) {
+			inode := mknod(t, RootInode, "xattr-open-unlink")
+			check(t, inode, func() syscall.Errno { return m.Unlink(ctx, RootInode, "xattr-open-unlink") })
+		})
+		t.Run("RenameOver", func(t *testing.T) {
+			mknod(t, RootInode, "xattr-open-rename-src")
+			inode := mknod(t, RootInode, "xattr-open-rename-dst")
+			check(t, inode, func() syscall.Errno {
+				var ino Ino
+				var attr Attr
+				return m.Rename(ctx, RootInode, "xattr-open-rename-src", RootInode, "xattr-open-rename-dst", 0, &ino, &attr)
+			})
+			if st := m.Unlink(ctx, RootInode, "xattr-open-rename-dst"); st != 0 {
+				t.Fatalf("unlink the renamed file: %s", st)
+			}
+		})
+		t.Run("Remove", func(t *testing.T) {
+			var dir Ino
+			if st := m.Mkdir(ctx, RootInode, "xattr-open-remove", 0755, 022, 0, &dir, nil); st != 0 {
+				t.Fatalf("mkdir: %s", st)
+			}
+			inode := mknod(t, dir, "f")
+			check(t, inode, func() syscall.Errno {
+				var count uint64
+				return m.Remove(ctx, RootInode, "xattr-open-remove", false, 1, &count)
+			})
+		})
 	})
 }
 
@@ -308,6 +387,85 @@ type aclCacheWithMissCount struct {
 func (c *aclCacheWithMissCount) GetMissIds() []uint32 {
 	c.missCalls++
 	return c.Cache.GetMissIds()
+}
+
+type noTxnClient struct {
+	tkvClient
+}
+
+func (noTxnClient) txn(context.Context, func(*kvTxn) error, int) error {
+	return errors.New("unexpected transaction")
+}
+
+func TestExpireTime(t *testing.T) {
+	for _, c := range []struct{ heartbeat, timeout, expected time.Duration }{
+		{12 * time.Second, 0, time.Minute},
+		{12 * time.Second, 30 * time.Second, time.Minute},
+		{12 * time.Second, 5 * time.Minute, 5 * time.Minute},
+	} {
+		m := &baseMeta{conf: &Config{Heartbeat: c.heartbeat, SessionTimeout: c.timeout}}
+		if ttl := time.Until(time.Unix(m.expireTime(), 0)); ttl < c.expected-2*time.Second || ttl > c.expected {
+			t.Fatalf("heartbeat %s, session timeout %s: expires in %s, expected %s", c.heartbeat, c.timeout, ttl, c.expected)
+		}
+	}
+}
+
+func TestMergeFacl(t *testing.T) {
+	minimal := &aclAPI.Rule{Owner: 6, Group: 4, Mask: 0xFFFF, Other: 0}
+	extended := &aclAPI.Rule{Owner: 7, Group: 7, Mask: 5, Other: 1, NamedUsers: aclAPI.Entries{{Id: 1001, Perm: 4}}}
+	srcMode := uint16(0640)
+	replay := &replayState{Mode: &srcMode}
+	for _, c := range []struct {
+		name    string
+		ctx     Context
+		state   *replayState
+		aclType uint8
+		rule    *aclAPI.Rule
+		mode    uint16
+		aclId   uint32
+	}{
+		{"non-member clears sgid", NewContext(1, 1000, []uint32{1000}), nil, aclAPI.TypeAccess, minimal, 0640, aclAPI.None},
+		{"extended access uses mask", Background(), nil, aclAPI.TypeAccess, extended, 02751, 7},
+		{"default keeps mode", Background(), nil, aclAPI.TypeDefault, extended, 02755, 7},
+		{"replay keeps source mode", Background(), replay, aclAPI.TypeAccess, minimal, srcMode, aclAPI.None},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			attr := &Attr{Mode: 02755, Uid: 1000, Gid: 2000}
+			insert := func(*aclAPI.Rule) (uint32, error) { return 7, nil }
+			m := &baseMeta{}
+			m.replay.Store(c.state)
+			require.NoError(t, m.mergeFacl(c.ctx, attr, c.aclType, c.rule.Dup(), insert))
+			assert.Equal(t, c.mode, attr.Mode)
+			assert.Equal(t, c.aclId, getAttrACLId(attr, c.aclType))
+		})
+	}
+}
+
+func TestMergeAttrReplayMode(t *testing.T) {
+	srcMode := uint16(0640)
+	replay := &replayState{Mode: &srcMode}
+	for _, c := range []struct {
+		name  string
+		ctx   Context
+		state *replayState
+		set   uint16
+		mode  uint16
+	}{
+		{"root chgrp keeps sgid", Background(), nil, SetAttrGID, 02644},
+		{"replay chgrp keeps source mode", Background(), replay, SetAttrGID, srcMode},
+		{"replay chown and chmod keep source mode", Background(), replay, SetAttrUID | SetAttrMode, srcMode},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			cur := &Attr{Typ: TypeFile, Mode: 02644, Uid: 1000, Gid: 1000}
+			attr := &Attr{Mode: srcMode, Uid: 1001, Gid: 1001}
+			m := &baseMeta{}
+			m.replay.Store(c.state)
+			dirty, st := m.mergeAttr(c.ctx, 2, c.set, cur, attr, time.Now(), nil)
+			require.Zero(t, st)
+			require.NotNil(t, dirty)
+			assert.Equal(t, c.mode, dirty.Mode)
+		})
+	}
 }
 
 func testACL(t *testing.T, m Meta) {
@@ -480,6 +638,26 @@ func testACL(t *testing.T, m Meta) {
 		assert.True(t, got.IsEqual(uncached))
 	})
 
+	t.Run("CachedACLSkipsTxn", func(t *testing.T) {
+		base := m.getBase()
+		var attr Attr
+		require.Zero(t, m.GetAttr(ctx, subDirIno, &attr))
+		cached := base.aclCache.Get(attr.AccessACL)
+		require.NotNil(t, cached)
+
+		if km, ok := m.(*kvMeta); ok {
+			client := km.client
+			km.client = noTxnClient{client}
+			defer func() { km.client = client }()
+		}
+		// SQL transactions fail on a canceled context.
+		cctx := WrapWithCancel(context.Background(), 0, 0, []uint32{0})
+		cctx.Cancel()
+		var got aclAPI.Rule
+		require.Zero(t, base.en.doGetFacl(cctx, subDirIno, aclAPI.TypeAccess, attr.AccessACL, &got))
+		assert.True(t, got.IsEqual(cached))
+	})
+
 	// case: set minimal default acl
 	rule = &aclAPI.Rule{
 		Owner:       5,
@@ -523,6 +701,209 @@ func testACL(t *testing.T, m Meta) {
 	rule3 = &aclAPI.Rule{}
 	st = m.GetFacl(ctx, subDirIno2, aclAPI.TypeAccess, rule3)
 	assert.Equal(t, ENOATTR, st)
+
+	t.Run("resolve", func(t *testing.T) {
+		conf := m.getBase().conf
+		caseInsensi := conf.CaseInsensi
+		conf.CaseInsensi = false
+		defer func() { conf.CaseInsensi = caseInsensi }()
+		owner := NewContext(0, 100, []uint32{100})
+		var dir, file Ino
+		require.Zero(t, m.Mkdir(owner, RootInode, "acl_resolve", 0755, 0, 0, &dir, &Attr{}))
+		defer m.Rmdir(owner, RootInode, "acl_resolve")
+		require.Zero(t, m.SetAttr(ctx, dir, SetAttrGID, 0, &Attr{Gid: 100}))
+		require.Zero(t, m.Create(owner, dir, "f", 0644, 0, 0, &file, &Attr{}))
+		defer m.Unlink(owner, dir, "f")
+
+		type access struct {
+			uid  uint32
+			gids []uint32
+			want syscall.Errno
+		}
+		for _, c := range []struct {
+			mask, other uint16
+			list        []access
+		}{
+			{7, 0, []access{ // granted only by ACL entries
+				{1001, []uint32{3000}, 0},
+				{1003, []uint32{2001}, 0},
+				{1003, []uint32{3000}, syscall.EACCES},
+			}},
+			{7, 1, []access{
+				{100, []uint32{3000}, 0},
+				{1001, []uint32{3000}, 0},
+				{1002, []uint32{3000}, syscall.EACCES}, // named user wins over other
+				{1003, []uint32{2001}, 0},
+				{1003, []uint32{2002}, syscall.EACCES},
+				{1003, []uint32{100}, syscall.EACCES},
+				{1003, []uint32{100, 2001}, 0},
+				{1003, []uint32{3000}, 0},
+			}},
+			{6, 1, []access{
+				{100, []uint32{3000}, 0},
+				{1001, []uint32{3000}, syscall.EACCES},
+				{1003, []uint32{2001}, syscall.EACCES},
+				{1003, []uint32{3000}, 0},
+			}},
+			{0, 1, []access{ // empty mask falls back to mode bits
+				{1002, []uint32{3000}, 0},
+				{1003, []uint32{100}, syscall.EACCES},
+			}},
+		} {
+			rule := &aclAPI.Rule{
+				Owner:       7,
+				Group:       6,
+				Mask:        c.mask,
+				Other:       c.other,
+				NamedUsers:  aclAPI.Entries{{Id: 1001, Perm: 1}, {Id: 1002, Perm: 6}},
+				NamedGroups: aclAPI.Entries{{Id: 2001, Perm: 1}, {Id: 2002, Perm: 6}},
+			}
+			require.Zero(t, m.SetFacl(ctx, dir, aclAPI.TypeAccess, rule))
+			for _, a := range c.list {
+				actx := NewContext(0, a.uid, a.gids)
+				assert.Equal(t, a.want, m.Access(actx, dir, MODE_MASK_X, nil), "access mask %o other %o uid %d gids %v", c.mask, c.other, a.uid, a.gids)
+				var inode Ino
+				if st := m.Resolve(actx, RootInode, "/acl_resolve/f", &inode, &Attr{}, false); st != syscall.ENOTSUP {
+					assert.Equal(t, a.want, st, "resolve mask %o other %o uid %d gids %v", c.mask, c.other, a.uid, a.gids)
+					if st == 0 {
+						assert.Equal(t, file, inode)
+					}
+				}
+			}
+		}
+	})
+
+	t.Run("chmod", func(t *testing.T) {
+		squashed := NewContext(0, 65534, []uint32{65534})
+		grantee := NewContext(0, 1001, []uint32{1001})
+
+		var dir, aclFile, plainFile, inheritFile, suidFile Ino
+		require.Zero(t, m.Mkdir(ctx, RootInode, "acl_chmod", 02755, 0, 0, &dir, &Attr{}))
+		defer m.Rmdir(ctx, RootInode, "acl_chmod")
+		defRule := &aclAPI.Rule{
+			Owner:      7,
+			Group:      5,
+			Mask:       7,
+			Other:      0,
+			NamedUsers: aclAPI.Entries{{Id: 1001, Perm: 7}},
+		}
+		require.Zero(t, m.SetFacl(ctx, dir, aclAPI.TypeDefault, defRule))
+		require.Zero(t, m.SetFacl(ctx, dir, aclAPI.TypeAccess, defRule.Dup()))
+		require.Zero(t, m.SetAttr(ctx, dir, SetAttrMode, 0, &Attr{Mode: 02770}))
+
+		require.Zero(t, m.Mknod(ctx, RootInode, "acl_chmod_plain", TypeFile, 0600, 0, 0, "", &plainFile, &Attr{}))
+		defer m.Unlink(ctx, RootInode, "acl_chmod_plain")
+
+		var sgidFile Ino
+		require.Zero(t, m.Mknod(ctx, RootInode, "acl_chmod_sgid", TypeFile, 02600, 0, 0, "", &sgidFile, &Attr{}))
+		defer m.Unlink(ctx, RootInode, "acl_chmod_sgid")
+
+		require.Zero(t, m.Mknod(ctx, RootInode, "acl_chmod_file", TypeFile, 0600, 0, 0, "", &aclFile, &Attr{}))
+		defer m.Unlink(ctx, RootInode, "acl_chmod_file")
+		fileRule := &aclAPI.Rule{
+			Owner:      6,
+			Group:      0,
+			Mask:       7,
+			Other:      0,
+			NamedUsers: aclAPI.Entries{{Id: 1001, Perm: 7}},
+		}
+		require.Zero(t, m.SetFacl(ctx, aclFile, aclAPI.TypeAccess, fileRule))
+
+		require.Zero(t, m.Mknod(ctx, dir, "inherit", TypeFile, 0640, 0, 0, "", &inheritFile, &Attr{}))
+		defer m.Unlink(ctx, dir, "inherit")
+
+		// Non-owners (including squashed root and ACL rwx grantees) cannot alter permissions on ACL or plain nodes.
+		for _, ino := range []Ino{aclFile, inheritFile, plainFile} {
+			var before Attr
+			require.Zero(t, m.GetAttr(ctx, ino, &before))
+			for _, caller := range []Context{squashed, grantee} {
+				for _, targetMode := range []uint16{0777, 04777, before.Mode ^ 0007, before.Mode | 04000, before.Mode | 02000} {
+					assert.Equal(t, syscall.EPERM, m.CheckSetAttr(caller, ino, SetAttrMode, Attr{Mode: targetMode}))
+					assert.Equal(t, syscall.EPERM, m.SetAttr(caller, ino, SetAttrMode, 0, &Attr{Mode: targetMode}))
+				}
+			}
+			var after Attr
+			require.Zero(t, m.GetAttr(ctx, ino, &after))
+			assert.Equal(t, before.Mode, after.Mode)
+			assert.Equal(t, before.AccessACL, after.AccessACL)
+		}
+
+		// Directories reject all non-owner SetAttrMode calls, including same-mode and SGID clearing.
+		var dirBefore Attr
+		require.Zero(t, m.GetAttr(ctx, dir, &dirBefore))
+		for _, caller := range []Context{squashed, grantee} {
+			for _, targetMode := range []uint16{0777, 04777, dirBefore.Mode, dirBefore.Mode & 01777} {
+				assert.Equal(t, syscall.EPERM, m.CheckSetAttr(caller, dir, SetAttrMode, Attr{Mode: targetMode}))
+				assert.Equal(t, syscall.EPERM, m.SetAttr(caller, dir, SetAttrMode, 0, &Attr{Mode: targetMode}))
+			}
+		}
+		var dirAfter Attr
+		require.Zero(t, m.GetAttr(ctx, dir, &dirAfter))
+		assert.Equal(t, dirBefore.Mode, dirAfter.Mode)
+
+		// Idempotent same-mode request on an SGID regular file does not strip SGID.
+		require.Zero(t, m.SetAttr(squashed, sgidFile, SetAttrMode, 0, &Attr{Mode: 02600}))
+		var sgidFileAttr Attr
+		require.Zero(t, m.GetAttr(ctx, sgidFile, &sgidFileAttr))
+		assert.Equal(t, uint16(02600), sgidFileAttr.Mode)
+
+		// Kernel write path clearing SUID/SGID on a regular file (with or without ACL) succeeds,
+		// preserves ACL entries, and remains idempotent across repeated clears from multiple clients.
+		require.Zero(t, m.Mknod(ctx, RootInode, "acl_chmod_suid", TypeFile, 0755, 0, 0, "", &suidFile, &Attr{}))
+		defer m.Unlink(ctx, RootInode, "acl_chmod_suid")
+		suidRule := &aclAPI.Rule{
+			Owner:      7,
+			Group:      5,
+			Mask:       7,
+			Other:      5,
+			NamedUsers: aclAPI.Entries{{Id: 1001, Perm: 7}},
+		}
+		require.Zero(t, m.SetFacl(ctx, suidFile, aclAPI.TypeAccess, suidRule))
+		require.Zero(t, m.SetAttr(ctx, suidFile, SetAttrMode, 0, &Attr{Mode: 06775}))
+		require.Zero(t, m.SetAttr(grantee, suidFile, SetAttrMode, 0, &Attr{Mode: 0775}))
+		var suidAttr Attr
+		require.Zero(t, m.GetAttr(ctx, suidFile, &suidAttr))
+		assert.Equal(t, uint16(0775), suidAttr.Mode)
+		var gotRule aclAPI.Rule
+		require.Zero(t, m.GetFacl(ctx, suidFile, aclAPI.TypeAccess, &gotRule))
+		assert.True(t, suidRule.IsEqual(&gotRule))
+
+		// Second client with stale cached 06775 sends another clear to 0775: must succeed.
+		require.Zero(t, m.CheckSetAttr(squashed, suidFile, SetAttrMode, Attr{Mode: 0775}))
+		require.Zero(t, m.SetAttr(squashed, suidFile, SetAttrMode, 0, &Attr{Mode: 0775}))
+		var suidAttr2 Attr
+		require.Zero(t, m.GetAttr(ctx, suidFile, &suidAttr2))
+		assert.Equal(t, uint16(0775), suidAttr2.Mode)
+		require.Zero(t, m.GetFacl(ctx, suidFile, aclAPI.TypeAccess, &gotRule))
+		assert.True(t, suidRule.IsEqual(&gotRule))
+
+		// Plain regular file repeated SUID/SGID clear is also idempotent.
+		require.Zero(t, m.SetAttr(ctx, plainFile, SetAttrMode, 0, &Attr{Mode: 06777}))
+		require.Zero(t, m.SetAttr(grantee, plainFile, SetAttrMode, 0, &Attr{Mode: 0777}))
+		require.Zero(t, m.SetAttr(squashed, plainFile, SetAttrMode, 0, &Attr{Mode: 0777}))
+		var plainAttr Attr
+		require.Zero(t, m.GetAttr(ctx, plainFile, &plainAttr))
+		assert.Equal(t, uint16(0777), plainAttr.Mode)
+
+		// Owner chmod updates ACL mask and strips SGID when not in file's group,
+		// and same-mode chmod by owner/root still updates ctime on ACL nodes.
+		require.Zero(t, m.SetAttr(ctx, aclFile, SetAttrUID, 0, &Attr{Uid: 1001}))
+		require.Zero(t, m.SetAttr(grantee, aclFile, SetAttrMode, 0, &Attr{Mode: 02750}))
+		var ownedAttr Attr
+		require.Zero(t, m.GetAttr(ctx, aclFile, &ownedAttr))
+		assert.Equal(t, uint16(0750), ownedAttr.Mode)
+		require.Zero(t, m.GetFacl(ctx, aclFile, aclAPI.TypeAccess, &gotRule))
+		assert.Equal(t, uint16(7), gotRule.Owner)
+		assert.Equal(t, uint16(5), gotRule.Mask)
+		assert.Equal(t, uint16(0), gotRule.Other)
+
+		time.Sleep(time.Millisecond)
+		require.Zero(t, m.SetAttr(grantee, aclFile, SetAttrMode, 0, &Attr{Mode: 0750}))
+		var ownedAttr2 Attr
+		require.Zero(t, m.GetAttr(ctx, aclFile, &ownedAttr2))
+		assert.True(t, ownedAttr2.Ctime > ownedAttr.Ctime ||
+			(ownedAttr2.Ctime == ownedAttr.Ctime && ownedAttr2.Ctimensec > ownedAttr.Ctimensec))
+	})
 
 	// test cache all
 	sz := m.getBase().aclCache.Size()
@@ -653,6 +1034,9 @@ func testMetaClient(t *testing.T, m Meta) {
 	base := m.getBase()
 	if base.sid != ses[0].Sid {
 		t.Fatalf("my sid %d != registered sid %d", base.sid, ses[0].Sid)
+	}
+	if ttl, expected := time.Until(ses[0].Expire), max(base.conf.SessionTimeout, base.conf.Heartbeat*5); ttl < expected-10*time.Second || ttl > expected {
+		t.Fatalf("session expires in %s, expected %s", ttl, expected)
 	}
 	if err = base.en.doCleanStaleSession(base.sid); err != nil {
 		t.Fatalf("clean session: %s", err)
@@ -906,6 +1290,11 @@ func testMetaClient(t *testing.T, m Meta) {
 	if st := m.Rename(ctx, 1, "d", 1, "f", 0, &inode, attr); st != syscall.ENOTDIR {
 		t.Fatalf("rename d -> f: %s", st)
 	}
+	for _, names := range [][2]string{{".", "f3"}, {"..", "f3"}, {"f", "."}, {"f", ".."}} {
+		if st := m.Rename(ctx, 1, names[0], 1, names[1], 0, &inode, attr); st != syscall.EBUSY {
+			t.Fatalf("rename %s -> %s: %s", names[0], names[1], st)
+		}
+	}
 	if st := m.GetAttr(ctx, 1, attr); st != 0 {
 		t.Fatalf("getattr f: %s", st)
 	}
@@ -1028,6 +1417,15 @@ func testMetaClient(t *testing.T, m Meta) {
 	if st := m.Fallocate(ctx, inode, fallocPunchHole|fallocKeepSize, 0, 0, nil); st != syscall.EINVAL {
 		t.Fatalf("fallocate: %s", st)
 	}
+	if st := m.Fallocate(ctx, inode, fallocPunchHole|fallocKeepSize, maxFileSize, 1, nil); st != syscall.EFBIG {
+		t.Fatalf("fallocate off >= maxFileSize: %s", st)
+	}
+	if st := m.Fallocate(ctx, inode, 0, maxFileSize-10, 10, nil); st != syscall.EFBIG {
+		t.Fatalf("fallocate off+size >= maxFileSize: %s", st)
+	}
+	if st := m.Fallocate(ctx, inode, fallocPunchHole|fallocKeepSize, 100, math.MaxUint64-50, nil); st != syscall.EFBIG {
+		t.Fatalf("fallocate off+size overflow: %s", st)
+	}
 	if st := m.Fallocate(ctx, parent, fallocPunchHole|fallocKeepSize, 100, 50, nil); st != syscall.EPERM {
 		t.Fatalf("fallocate dir: %s", st)
 	}
@@ -1107,7 +1505,7 @@ func testMetaClient(t *testing.T, m Meta) {
 	if st := m.Mkdir(ctx, 1, "subdir", 0755, 0, 0, &subIno, nil); st != 0 {
 		t.Fatalf("mkdir subdir: %s", st)
 	}
-	if st := m.Chroot(ctx, "subdir"); st != 0 {
+	if st := m.Chroot(ctx, "subdir", false); st != 0 {
 		t.Fatalf("chroot: %s", st)
 	}
 	if st := m.StatFS(ctx, RootInode, &totalspace, &availspace, &iused, &iavail); st != 0 {
@@ -1406,6 +1804,45 @@ func testListLocks(t *testing.T, m Meta) {
 	if plocks, flocks, err := m.ListLocks(ctx, inode); err != nil || len(plocks) != 0 || len(flocks) != 0 {
 		t.Fatalf("list locks: %v %v %v", plocks, flocks, err)
 	}
+
+	// locks on the mounted root of a subdir mount are taken on the subdir
+	var dir Ino
+	if st := m.Mkdir(ctx, RootInode, "lockdir", 0755, 022, 0, &dir, attr); st != 0 {
+		t.Fatalf("mkdir lockdir: %s", st)
+	}
+	defer m.Rmdir(ctx, RootInode, "lockdir")
+	m.chroot(dir)
+	if st := m.Flock(ctx, RootInode, o1, syscall.F_WRLCK, false); st != 0 {
+		t.Fatalf("flock mounted root: %s", st)
+	}
+	if st := m.Setlk(ctx, RootInode, o1, false, syscall.F_WRLCK, 0, 0xFFFF, 1); st != 0 {
+		t.Fatalf("plock mounted root: %s", st)
+	}
+	m.chroot(RootInode)
+	if plocks, flocks, err := m.ListLocks(ctx, dir); err != nil || len(plocks) != 1 || len(flocks) != 1 {
+		t.Fatalf("list locks of subdir: %v %v %v", plocks, flocks, err)
+	}
+	if plocks, flocks, err := m.ListLocks(ctx, RootInode); err != nil || len(plocks) != 0 || len(flocks) != 0 {
+		t.Fatalf("list locks of volume root: %v %v %v", plocks, flocks, err)
+	}
+	m.chroot(dir)
+	if plocks, flocks, err := m.ListLocks(ctx, RootInode); err != nil || len(plocks) != 1 || len(flocks) != 1 {
+		t.Fatalf("list locks of mounted root: %v %v %v", plocks, flocks, err)
+	}
+	ltype, start, end, pid := uint32(syscall.F_WRLCK), uint64(0), uint64(0xFFFF), uint32(2)
+	if st := m.Getlk(ctx, RootInode, 2, &ltype, &start, &end, &pid); st != 0 || ltype != syscall.F_WRLCK {
+		t.Fatalf("getlk mounted root: %s, ltype %d", st, ltype)
+	}
+	if st := m.Flock(ctx, RootInode, o1, syscall.F_UNLCK, false); st != 0 {
+		t.Fatalf("flock unlock mounted root: %s", st)
+	}
+	if st := m.Setlk(ctx, RootInode, o1, false, syscall.F_UNLCK, 0, 0xFFFF, 1); st != 0 {
+		t.Fatalf("plock unlock mounted root: %s", st)
+	}
+	m.chroot(RootInode)
+	if plocks, flocks, err := m.ListLocks(ctx, dir); err != nil || len(plocks) != 0 || len(flocks) != 0 {
+		t.Fatalf("list locks of subdir: %v %v %v", plocks, flocks, err)
+	}
 }
 
 func testLocks(t *testing.T, m Meta) {
@@ -1643,6 +2080,15 @@ func testRemove(t *testing.T, m Meta) {
 	if st := m.Create(ctx, parent, "f", 0644, 0, 0, &inode, attr); st != 0 {
 		t.Fatalf("create d/f: %s", st)
 	}
+	if st := m.Remove(ctx, parent, ".", false, RmrDefaultThreads, nil); st != syscall.EINVAL {
+		t.Fatalf("rmr d/.: %s", st)
+	}
+	if st := m.Remove(ctx, parent, "..", false, RmrDefaultThreads, nil); st != syscall.ENOTEMPTY {
+		t.Fatalf("rmr d/..: %s", st)
+	}
+	if st := m.Lookup(ctx, parent, "f", &inode, attr, false); st != 0 {
+		t.Fatalf("d/f should remain: %s", st)
+	}
 	if ps := m.GetPaths(ctx, parent); len(ps) == 0 || ps[0] != "/d" {
 		t.Fatalf("get path /d: %v", ps)
 	}
@@ -1662,6 +2108,39 @@ func testRemove(t *testing.T, m Meta) {
 	}
 	if st := m.Remove(ctx, 1, "d", false, RmrDefaultThreads, nil); st != 0 {
 		t.Fatalf("rmr d: %s", st)
+	}
+
+	// A failed rmr must not cancel the caller's context.
+	var rmfail, sub, locked Ino
+	if st := m.Mkdir(ctx, 1, "rmfail", 0755, 0, 0, &rmfail, attr); st != 0 {
+		t.Fatalf("mkdir rmfail: %s", st)
+	}
+	if st := m.Mkdir(ctx, rmfail, "a", 0755, 0, 0, &sub, attr); st != 0 {
+		t.Fatalf("mkdir rmfail/a: %s", st)
+	}
+	if st := m.Mkdir(ctx, sub, "locked", 0755, 0, 0, &locked, attr); st != 0 {
+		t.Fatalf("mkdir rmfail/a/locked: %s", st)
+	}
+	if st := m.Create(ctx, locked, "f", 0644, 0, 0, &inode, attr); st != 0 {
+		t.Fatalf("create rmfail/a/locked/f: %s", st)
+	}
+	attr.Flags = FlagImmutable
+	if st := m.SetAttr(ctx, locked, SetAttrFlag, 0, attr); st != 0 {
+		t.Fatalf("setattr rmfail/a/locked: %s", st)
+	}
+	// With one thread, "locked" is emptied synchronously inside the worker of "a".
+	if st := m.Remove(ctx, 1, "rmfail", true, 1, nil); st != syscall.EPERM {
+		t.Fatalf("rmr rmfail: %s", st)
+	}
+	if ctx.Canceled() {
+		t.Fatal("failed rmr canceled the caller's context")
+	}
+	attr.Flags = 0
+	if st := m.SetAttr(ctx, locked, SetAttrFlag, 0, attr); st != 0 {
+		t.Fatalf("setattr rmfail/a/locked: %s", st)
+	}
+	if st := m.Remove(ctx, 1, "rmfail", true, 1, nil); st != 0 {
+		t.Fatalf("rmr rmfail: %s", st)
 	}
 }
 
@@ -2078,6 +2557,46 @@ func testCompaction(t *testing.T, m Meta, trash bool) {
 	if len(slices) != 1 || slices[0].Len != 2338508 {
 		t.Fatalf("inode %d should be compacted, but have %d slices, size %d", inode, len(slices), slices[0].Len)
 	}
+
+	// compacting the mounted root of a subdir mount only scans the subdir
+	var inDir, outDir, inFile, outFile Ino
+	if st := m.Mkdir(ctx, RootInode, "compact-in", 0755, 022, 0, &inDir, attr); st != 0 {
+		t.Fatalf("mkdir compact-in: %s", st)
+	}
+	if st := m.Mkdir(ctx, RootInode, "compact-out", 0755, 022, 0, &outDir, attr); st != 0 {
+		t.Fatalf("mkdir compact-out: %s", st)
+	}
+	for _, f := range []struct {
+		parent Ino
+		inode  *Ino
+	}{{inDir, &inFile}, {outDir, &outFile}} {
+		if st := m.Create(ctx, f.parent, "f", 0644, 022, 0, f.inode, attr); st != 0 {
+			t.Fatalf("create file: %s", st)
+		}
+		if st := m.Truncate(ctx, *f.inode, 0, 1, attr, false); st != 0 {
+			t.Fatalf("truncate file: %s", st)
+		}
+	}
+	m.chroot(inDir)
+	var scanned int
+	st := m.Compact(ctx, RootInode, 1, func() { scanned++ }, func() {})
+	m.chroot(RootInode)
+	if st != 0 {
+		t.Fatalf("compact mounted root: %s", st)
+	}
+	if scanned != 1 {
+		t.Fatalf("compact mounted root should scan 1 chunk, but scanned %d", scanned)
+	}
+	for _, dir := range []Ino{inDir, outDir} {
+		if st := m.Unlink(ctx, dir, "f"); st != 0 {
+			t.Fatalf("unlink file: %s", st)
+		}
+	}
+	for _, name := range []string{"compact-in", "compact-out"} {
+		if st := m.Rmdir(ctx, RootInode, name); st != 0 {
+			t.Fatalf("rmdir %s: %s", name, st)
+		}
+	}
 }
 
 func testConcurrentWrite(t *testing.T, m Meta) {
@@ -2446,6 +2965,12 @@ func testTruncateAndDelete(t *testing.T, m Meta) {
 	if st := m.Truncate(ctx, inode, 0, (300<<20)+10, attr, false); st != 0 {
 		t.Fatalf("truncate file %s", st)
 	}
+	if st := m.Truncate(ctx, inode, 0, maxFileSize, attr, false); st != syscall.EFBIG {
+		t.Fatalf("truncate file >= maxFileSize: %s", st)
+	}
+	if st := m.Truncate(ctx, inode, 0, math.MaxUint64, attr, false); st != syscall.EFBIG {
+		t.Fatalf("truncate file overflow: %s", st)
+	}
 	var total int64
 	slices := make(map[Ino][]Slice)
 	m.ScanSlices(ctx, &ScanSlicesOption{Progress: func() { total++ }}, func(ino Ino, s Slice) error {
@@ -2561,6 +3086,9 @@ func testCloseSession(t *testing.T, m Meta) {
 	if st := m.Create(ctx, 1, "f", 0644, 022, 0, &inode, attr); st != 0 {
 		t.Fatalf("create f: %s", st)
 	}
+	if st := m.SetXattr(ctx, inode, "user.k", []byte("v"), XattrCreate); st != 0 {
+		t.Fatalf("setxattr f: %s", st)
+	}
 	if st := m.Flock(ctx, inode, 1, syscall.F_WRLCK, false); st != 0 {
 		t.Fatalf("flock wlock: %s", st)
 	}
@@ -2572,6 +3100,10 @@ func testCloseSession(t *testing.T, m Meta) {
 	}
 	if st := m.Unlink(ctx, 1, "f"); st != 0 {
 		t.Fatalf("unlink f: %s", st)
+	}
+	var value []byte
+	if st := m.GetXattr(ctx, inode, "user.k", &value); st != 0 || string(value) != "v" {
+		t.Fatalf("getxattr f after unlink: %q, %s; want %q", value, st, "v")
 	}
 	time.Sleep(10 * time.Millisecond)
 	sid := m.getBase().sid
@@ -2588,6 +3120,9 @@ func testCloseSession(t *testing.T, m Meta) {
 	}
 	if _, err = m.GetSession(sid, true); err == nil {
 		t.Fatalf("get a deleted session: %s", err)
+	}
+	if st := m.GetXattr(ctx, inode, "user.k", &value); st != ENOATTR {
+		t.Fatalf("getxattr f after close session: %s; want %s", st, ENOATTR)
 	}
 	switch m := m.(type) {
 	case *redisMeta:
@@ -2922,6 +3457,52 @@ func testTrash(t *testing.T, m Meta) {
 	if st := m.GetAttr(ctx2, TrashInode+1, attr); st != syscall.ENOENT {
 		t.Fatalf("getattr: %s", st)
 	}
+
+	// A subtrash that cannot be emptied is skipped instead of blocking the later ones.
+	base := m.getBase()
+	newSubTrash := func(name string) Ino {
+		var sub, f Ino
+		a := Attr{Typ: TypeDirectory, Nlink: 2, Length: 4 << 10, Parent: TrashInode, Full: true}
+		if st := base.en.doMknod(ctx, TrashInode, name, TypeDirectory, 0555, 0, "", &sub, &a); st != 0 {
+			t.Fatalf("create subtrash %s: %s", name, st)
+		}
+		base.en.updateStats(align4K(0), 1)
+		f, err := base.nextInode()
+		if err != nil {
+			t.Fatalf("next inode: %s", err)
+		}
+		a = Attr{Typ: TypeFile, Nlink: 1, Parent: sub, Full: true}
+		if st := base.en.doMknod(ctx, sub, "f", TypeFile, 0644, 0, "", &f, &a); st != 0 {
+			t.Fatalf("create %s/f: %s", name, st)
+		}
+		base.en.updateStats(align4K(0), 1)
+		return sub
+	}
+	stuck := newSubTrash("2000-01-01-00")
+	newSubTrash("2000-01-01-01")
+	attr.Flags = FlagImmutable
+	if st := m.SetAttr(ctx, stuck, SetAttrFlag, 0, attr); st != 0 {
+		t.Fatalf("setattr subtrash: %s", st)
+	}
+	cctx := WrapWithTimeout(ctx, 5*time.Second)
+	st := m.CleanupTrashBefore(cctx, time.Now(), nil, nil)
+	cctx.Cancel()
+	if st != syscall.EPERM {
+		t.Fatalf("cleanup trash with a stuck subtrash: %s", st)
+	}
+	if st := m.Lookup(ctx, TrashInode, "2000-01-01-01", &inode, attr, false); st != syscall.ENOENT {
+		t.Fatalf("subtrash after the stuck one should be cleaned: %s", st)
+	}
+	attr.Flags = 0
+	if st := m.SetAttr(ctx, stuck, SetAttrFlag, 0, attr); st != 0 {
+		t.Fatalf("setattr subtrash: %s", st)
+	}
+	if st := m.CleanupTrashBefore(ctx, time.Now(), nil, nil); st != 0 {
+		t.Fatalf("cleanup trash: %s", st)
+	}
+	if st := m.Lookup(ctx, TrashInode, "2000-01-01-00", &inode, attr, false); st != syscall.ENOENT {
+		t.Fatalf("stuck subtrash should be cleaned: %s", st)
+	}
 }
 
 func testRenameOverRelinkedHardlink(t *testing.T, m Meta) {
@@ -3049,16 +3630,195 @@ func testParents(t *testing.T, m Meta) {
 	}
 }
 
+func testChownPermission(t *testing.T, m Meta) {
+	root := Background()
+	var inode Ino
+	var attr Attr
+	if st := m.Create(root, RootInode, "chownf", 0644, 0, syscall.O_EXCL, &inode, &attr); st != 0 {
+		t.Fatalf("create chownf: %s", st)
+	}
+	defer m.Unlink(root, RootInode, "chownf")
+	setMode := func(mode uint16) {
+		attr = Attr{Uid: 1000, Gid: 3000, Mode: mode}
+		if st := m.SetAttr(root, inode, SetAttrUID|SetAttrGID|SetAttrMode, 0, &attr); st != 0 {
+			t.Fatalf("setattr chownf: %s", st)
+		}
+	}
+	checkMode := func(want uint16) {
+		if st := m.GetAttr(root, inode, &attr); st != 0 || attr.Mode&07777 != want {
+			t.Fatalf("mode %o, want %o (%s)", attr.Mode&07777, want, st)
+		}
+	}
+
+	// A non-owner can't clear set-ID bits with an unchanged UID.
+	setMode(06644)
+	other := NewContext(1, 2000, []uint32{2000})
+	if st := m.SetAttr(other, inode, SetAttrUID, 0, &Attr{Uid: 1000}); st != syscall.EPERM {
+		t.Fatalf("non-owner chown: %s", st)
+	}
+	checkMode(06644)
+
+	// A group member keeps SGID on a non-group-executable file on Linux.
+	owner := NewContext(1, 1000, []uint32{1000, 3000})
+	if st := m.SetAttr(owner, inode, SetAttrUID, 0, &Attr{Uid: 1000}); st != 0 {
+		t.Fatalf("owner chown: %s", st)
+	}
+	if runtime.GOOS == "linux" {
+		checkMode(02644)
+	} else {
+		checkMode(0644)
+	}
+
+	// SGID is cleared on a group-executable file.
+	setMode(02654)
+	if st := m.SetAttr(owner, inode, SetAttrUID, 0, &Attr{Uid: 1000}); st != 0 {
+		t.Fatalf("owner chown: %s", st)
+	}
+	checkMode(0654)
+}
+
+// testLinkOpenUnlinkedFile follows what O_TMPFILE and linkat do: the file
+// must keep its new name after the last close, and its length counts once,
+// in the directory it was linked into.
+func testLinkOpenUnlinkedFile(t *testing.T, m Meta) {
+	m.getBase().sid = 0
+	if err := m.NewSession(true); err != nil {
+		t.Fatalf("new session: %s", err)
+	}
+	defer m.CloseSession()
+	ctx := Background()
+	var tmpdir, dir, inode Ino
+	var attr = &Attr{}
+	if st := m.Mkdir(ctx, 1, "tmpdir", 0755, 022, 0, &tmpdir, attr); st != 0 {
+		t.Fatalf("mkdir tmpdir: %s", st)
+	}
+	if st := m.Mkdir(ctx, 1, "linkdir", 0755, 022, 0, &dir, attr); st != 0 {
+		t.Fatalf("mkdir linkdir: %s", st)
+	}
+	if st := m.Create(ctx, tmpdir, "tmpfile", 0644, 022, 0, &inode, attr); st != 0 {
+		t.Fatalf("create tmpfile: %s", st)
+	}
+	if st := m.Unlink(ctx, tmpdir, "tmpfile", true); st != 0 {
+		t.Fatalf("unlink tmpfile: %s", st)
+	}
+	var sliceId uint64
+	if st := m.NewSlice(ctx, &sliceId); st != 0 {
+		t.Fatalf("new slice: %s", st)
+	}
+	if st := m.Write(ctx, inode, 0, 0, Slice{Id: sliceId, Size: 8192, Len: 8192}, time.Now()); st != 0 {
+		t.Fatalf("write tmpfile: %s", st)
+	}
+	if st := m.SetXattr(ctx, inode, "user.tmp", []byte("v"), 0); st != 0 {
+		t.Fatalf("setxattr tmpfile: %s", st)
+	}
+	if st := m.Link(ctx, inode, dir, "linked", attr); st != 0 {
+		t.Fatalf("link linked -> tmpfile: %s", st)
+	}
+	if attr.Nlink != 1 || attr.Parent != dir {
+		t.Fatalf("expect nlink 1 and parent %d, but got nlink %d parent %d", dir, attr.Nlink, attr.Parent)
+	}
+	if s, err := m.GetSession(m.getBase().sid, true); err != nil || slices.Contains(s.Sustained, inode) {
+		t.Fatalf("expect inode %d not sustained after link, but got %+v: %v", inode, s, err)
+	}
+	if err := waitCheckResult(m, dirStat{0, 0, 0}, func() (*dirStat, syscall.Errno) {
+		return m.GetDirStat(ctx, tmpdir)
+	}); err != nil {
+		t.Fatalf("dir stat of tmpdir: %v", err)
+	}
+	if err := waitCheckResult(m, dirStat{8192, 8192, 1}, func() (*dirStat, syscall.Errno) {
+		return m.GetDirStat(ctx, dir)
+	}); err != nil {
+		t.Fatalf("dir stat of linkdir: %v", err)
+	}
+	if st := m.Close(ctx, inode); st != 0 {
+		t.Fatalf("close tmpfile: %s", st)
+	}
+	var ino Ino
+	if st := m.Lookup(ctx, dir, "linked", &ino, attr, true); st != 0 {
+		t.Fatalf("lookup linked: %s", st)
+	}
+	if ino != inode || attr.Nlink != 1 || attr.Length != 8192 {
+		t.Fatalf("expect inode %d with nlink 1 and length 8192, but got inode %d with nlink %d and length %d", inode, ino, attr.Nlink, attr.Length)
+	}
+	if ps := m.GetParents(ctx, inode); !reflect.DeepEqual(ps, map[Ino]int{dir: 1}) {
+		t.Fatalf("expect parents %v, but got %v", map[Ino]int{dir: 1}, ps)
+	}
+	var value []byte
+	if st := m.GetXattr(ctx, inode, "user.tmp", &value); st != 0 || string(value) != "v" {
+		t.Fatalf("getxattr linked: %q, %s; want %q", value, st, "v")
+	}
+
+	// Changelog replay keeps the hold under the source session, while the replayer has no session (sid 0).
+	base := m.getBase()
+	srcSid := base.sid
+	var inode2 Ino
+	if st := m.Create(ctx, tmpdir, "tmpfile2", 0644, 022, 0, &inode2, attr); st != 0 {
+		t.Fatalf("create tmpfile2: %s", st)
+	}
+	base.replay.Store(&replayState{Time: time.Now(), Sid: srcSid, Opened: map[Ino]bool{inode2: true}})
+	st := m.Unlink(ctx, tmpdir, "tmpfile2", true)
+	if st == 0 {
+		base.sid = 0
+		base.replay.Store(&replayState{Time: time.Now(), Sid: srcSid})
+		st = m.Link(ctx, inode2, dir, "linked2", attr)
+		base.sid = srcSid
+	}
+	base.replay.Store(nil)
+	if st != 0 {
+		t.Fatalf("replay unlink and link of tmpfile2: %s", st)
+	}
+	if s, err := m.GetSession(srcSid, true); err != nil || slices.Contains(s.Sustained, inode2) {
+		t.Fatalf("expect inode %d not sustained after replayed link, but got %+v: %v", inode2, s, err)
+	}
+	if st := m.Close(ctx, inode2); st != 0 {
+		t.Fatalf("close tmpfile2: %s", st)
+	}
+	if st := m.Unlink(ctx, dir, "linked2"); st != 0 {
+		t.Fatalf("unlink linked2: %s", st)
+	}
+
+	// juicefs gc still deletes a leaked inode that has links, through doDeleteSustainedInode with sid 0.
+	if r, ok := m.(*redisMeta); ok {
+		var leaked Ino
+		if st := m.Create(ctx, tmpdir, "leaked", 0644, 022, 0, &leaked, attr); st != 0 {
+			t.Fatalf("create leaked: %s", st)
+		}
+		_ = m.Close(ctx, leaked)
+		attr.Ctime = time.Now().Add(-2 * time.Hour).Unix()
+		bg := context.Background()
+		if err := r.rdb.Set(bg, r.inodeKey(leaked), r.marshal(attr), 0).Err(); err != nil {
+			t.Fatalf("age leaked: %s", err)
+		}
+		if err := r.rdb.HDel(bg, r.entryKey(tmpdir), "leaked").Err(); err != nil {
+			t.Fatalf("drop edge of leaked: %s", err)
+		}
+		r.cleanupLeakedInodes(true)
+		if n, err := r.rdb.Exists(bg, r.inodeKey(leaked)).Result(); err != nil || n != 0 {
+			t.Fatalf("expect leaked inode %d deleted, but exists %d: %v", leaked, n, err)
+		}
+	}
+
+	if st := m.Unlink(ctx, dir, "linked"); st != 0 {
+		t.Fatalf("unlink linked: %s", st)
+	}
+	if st := m.Rmdir(ctx, 1, "linkdir"); st != 0 {
+		t.Fatalf("rmdir linkdir: %s", st)
+	}
+	if st := m.Rmdir(ctx, 1, "tmpdir"); st != 0 {
+		t.Fatalf("rmdir tmpdir: %s", st)
+	}
+}
+
 func testOpenCache(t *testing.T, m Meta) {
 	ctx := Background()
 	var inode Ino
 	var attr = &Attr{}
-	if st := m.Create(ctx, 1, "f", 0644, 022, 0, &inode, attr); st != 0 {
-		t.Fatalf("create f: %s", st)
+	if st := m.Create(ctx, 1, "oc_f", 0644, 022, 0, &inode, attr); st != 0 {
+		t.Fatalf("create oc_f: %s", st)
 	}
-	defer m.Unlink(ctx, 1, "f")
+	defer m.Unlink(ctx, 1, "oc_f")
 	if st := m.Open(ctx, inode, syscall.O_RDWR, attr); st != 0 {
-		t.Fatalf("open f: %s", st)
+		t.Fatalf("open oc_f: %s", st)
 	}
 	defer m.Close(ctx, inode)
 
@@ -3078,6 +3838,114 @@ func testOpenCache(t *testing.T, m Meta) {
 	}
 	if attr.Uid != 1 {
 		t.Fatalf("attr uid should be 1: %+v", *attr)
+	}
+
+	base := m.getBase()
+	origOpenCache, origExpire := base.conf.OpenCache, base.of.expire
+	base.conf.OpenCache = time.Minute
+	base.of.expire = time.Minute
+	defer func() {
+		base.conf.OpenCache = origOpenCache
+		base.of.expire = origExpire
+	}()
+
+	owner := NewContext(1, 2000, []uint32{2000})
+	other := NewContext(2, 1000, []uint32{1000})
+
+	// Create populates the open cache; another user must still fail Access.
+	var privIno Ino
+	var privAttr Attr
+	if st := m.Create(owner, 1, "oc_private", 0600, 0, 0, &privIno, &privAttr); st != 0 {
+		t.Fatalf("create oc_private: %s", st)
+	}
+	defer m.Unlink(ctx, 1, "oc_private")
+	if st := m.Open(other, privIno, syscall.O_RDONLY, &Attr{}); st != syscall.EACCES {
+		t.Fatalf("open cached 0600 by other O_RDONLY: got %s, want EACCES", st)
+	}
+	if st := m.Open(other, privIno, syscall.O_WRONLY, &Attr{}); st != syscall.EACCES {
+		t.Fatalf("open cached 0600 by other O_WRONLY: got %s, want EACCES", st)
+	}
+	if st := m.Open(owner, privIno, syscall.O_RDONLY, &Attr{}); st != 0 {
+		t.Fatalf("open cached 0600 by owner: %s", st)
+	}
+	_ = m.Close(owner, privIno)
+	_ = m.Close(owner, privIno) // close handle opened by Create
+	if base.of.IsOpen(privIno) {
+		t.Fatalf("rejected cached opens leaked openfiles refs for inode %d", privIno)
+	}
+
+	// Create with write-only mode for owner (0200): owner O_RDONLY must still fail.
+	var woOwnerIno Ino
+	if st := m.Create(other, 1, "oc_wo_owner", 0200, 0, 0, &woOwnerIno, &Attr{}); st != 0 {
+		t.Fatalf("create oc_wo_owner: %s", st)
+	}
+	defer m.Unlink(ctx, 1, "oc_wo_owner")
+	if st := m.Open(other, woOwnerIno, syscall.O_RDONLY, &Attr{}); st != syscall.EACCES {
+		t.Fatalf("open cached 0200 by owner O_RDONLY: got %s, want EACCES", st)
+	}
+	if st := m.Open(other, woOwnerIno, syscall.O_WRONLY, &Attr{}); st != 0 {
+		t.Fatalf("open cached 0200 by owner O_WRONLY: %s", st)
+	}
+	_ = m.Close(other, woOwnerIno)
+	_ = m.Close(other, woOwnerIno)
+
+	// Open O_WRONLY on 0622 populates cache; subsequent O_RDONLY must still fail.
+	var woIno Ino
+	if st := m.Create(owner, 1, "oc_wo", 0622, 0, 0, &woIno, &Attr{}); st != 0 {
+		t.Fatalf("create oc_wo: %s", st)
+	}
+	defer m.Unlink(ctx, 1, "oc_wo")
+	_ = m.Close(owner, woIno)
+	if st := m.Open(other, woIno, syscall.O_WRONLY, &Attr{}); st != 0 {
+		t.Fatalf("open 0622 O_WRONLY: %s", st)
+	}
+	_ = m.Close(other, woIno)
+	if st := m.Open(other, woIno, syscall.O_RDONLY, &Attr{}); st != syscall.EACCES {
+		t.Fatalf("open cached 0622 O_RDONLY: got %s, want EACCES", st)
+	}
+	if base.of.IsOpen(woIno) {
+		t.Fatalf("rejected cached O_RDONLY leaked openfiles refs for inode %d", woIno)
+	}
+
+	// Immutable and append-only flags must still be enforced on open-cache hits.
+	var flagIno Ino
+	if st := m.Create(ctx, 1, "oc_flags", 0666, 0, 0, &flagIno, &Attr{}); st != 0 {
+		t.Fatalf("create oc_flags: %s", st)
+	}
+	defer func() {
+		_ = m.SetAttr(ctx, flagIno, SetAttrFlag, 0, &Attr{Flags: 0})
+		_ = m.Unlink(ctx, 1, "oc_flags")
+	}()
+	_ = m.Close(ctx, flagIno)
+	if st := m.SetAttr(ctx, flagIno, SetAttrFlag, 0, &Attr{Flags: FlagImmutable}); st != 0 {
+		t.Fatalf("set immutable: %s", st)
+	}
+	if st := m.Open(ctx, flagIno, syscall.O_RDONLY, &Attr{}); st != 0 {
+		t.Fatalf("open immutable O_RDONLY: %s", st)
+	}
+	_ = m.Close(ctx, flagIno)
+	if st := m.Open(ctx, flagIno, syscall.O_WRONLY, &Attr{}); st != syscall.EPERM {
+		t.Fatalf("open cached immutable O_WRONLY: got %s, want EPERM", st)
+	}
+	if base.of.IsOpen(flagIno) {
+		t.Fatalf("rejected cached immutable open leaked openfiles refs for inode %d", flagIno)
+	}
+	if st := m.SetAttr(ctx, flagIno, SetAttrFlag, 0, &Attr{Flags: FlagAppend}); st != 0 {
+		t.Fatalf("set append: %s", st)
+	}
+	if st := m.Open(ctx, flagIno, syscall.O_RDONLY, &Attr{}); st != 0 {
+		t.Fatalf("open append O_RDONLY: %s", st)
+	}
+	_ = m.Close(ctx, flagIno)
+	if st := m.Open(ctx, flagIno, syscall.O_WRONLY, &Attr{}); st != syscall.EPERM {
+		t.Fatalf("open cached append O_WRONLY: got %s, want EPERM", st)
+	}
+	if st := m.Open(ctx, flagIno, syscall.O_WRONLY|syscall.O_APPEND, &Attr{}); st != 0 {
+		t.Fatalf("open cached append O_WRONLY|O_APPEND: %s", st)
+	}
+	_ = m.Close(ctx, flagIno)
+	if base.of.IsOpen(flagIno) {
+		t.Fatalf("rejected cached append open leaked openfiles refs for inode %d", flagIno)
 	}
 }
 
@@ -3174,6 +4042,80 @@ func testConcurrentDir(t *testing.T, m Meta) {
 		}(i)
 	}
 	g.Wait()
+}
+
+func testAttrFlagGroups(t *testing.T, m Meta) {
+	root := Background()
+	owner := NewContext(10, 1, []uint32{2})
+	other := NewContext(11, 3, []uint32{4})
+	var inode Ino
+	if st := m.Create(root, 1, "flag-groups", 0644, 022, 0, &inode, nil); st != 0 {
+		t.Fatalf("create: %s", st)
+	}
+	defer m.Unlink(root, 1, "flag-groups")
+	if st := m.SetAttr(root, inode, SetAttrUID|SetAttrGID, 0, &Attr{Uid: 1, Gid: 2}); st != 0 {
+		t.Fatalf("chown: %s", st)
+	}
+	setFlags := func(ctx Context, set uint16, flags uint8) (uint8, syscall.Errno) {
+		attr := &Attr{Flags: flags}
+		st := m.SetAttr(ctx, inode, set, 0, attr)
+		return attr.Flags, st
+	}
+	expect := func(want uint8) {
+		t.Helper()
+		var attr Attr
+		if st := m.GetAttr(root, inode, &attr); st != 0 {
+			t.Fatalf("getattr: %s", st)
+		}
+		if attr.Flags != want {
+			t.Fatalf("flags = %x, want %x", attr.Flags, want)
+		}
+	}
+
+	// each group only replaces its own flags, and the merged result is returned
+	if flags, st := setFlags(root, SetAttrWindowsFlags, FlagWindowsHidden|FlagAppend); st != 0 || flags != FlagWindowsHidden {
+		t.Fatalf("set windows flags: %s, flags %x", st, flags)
+	}
+	if flags, st := setFlags(root, SetAttrLinuxFlags, FlagAppend|FlagWindowsSystem); st != 0 || flags != FlagWindowsHidden|FlagAppend {
+		t.Fatalf("set ioctl flags: %s, flags %x", st, flags)
+	}
+	if flags, st := setFlags(root, SetAttrWindowsFlags, FlagImmutable); st != 0 || flags != FlagImmutable|FlagAppend {
+		t.Fatalf("set windows flags: %s, flags %x", st, flags)
+	}
+	if _, st := setFlags(root, SetAttrLinuxFlags, 0); st != 0 {
+		t.Fatalf("clear ioctl flags: %s", st)
+	}
+	expect(0)
+
+	// the ioctl group is checked against the flags in this transaction
+	if _, st := setFlags(other, SetAttrLinuxFlags, 0); st != syscall.EPERM {
+		t.Fatalf("non-owner setting ioctl flags should be EPERM, got %s", st)
+	}
+	if _, st := setFlags(owner, SetAttrLinuxFlags, FlagSkipTrash); st != 0 {
+		t.Fatalf("owner setting skip-trash: %s", st)
+	}
+	for _, flag := range []uint8{FlagImmutable, FlagAppend} {
+		if _, st := setFlags(owner, SetAttrLinuxFlags, FlagSkipTrash|flag); st != syscall.EPERM {
+			t.Fatalf("owner setting %x should be EPERM, got %s", flag, st)
+		}
+		if _, st := setFlags(root, SetAttrLinuxFlags, FlagSkipTrash|flag); st != 0 {
+			t.Fatalf("root setting %x: %s", flag, st)
+		}
+		if _, st := setFlags(owner, SetAttrLinuxFlags, FlagSkipTrash); st != syscall.EPERM {
+			t.Fatalf("owner clearing %x should be EPERM, got %s", flag, st)
+		}
+		if _, st := setFlags(owner, SetAttrLinuxFlags, flag); st != 0 {
+			t.Fatalf("owner keeping %x while clearing skip-trash: %s", flag, st)
+		}
+		expect(flag)
+		if _, st := setFlags(root, SetAttrLinuxFlags, FlagSkipTrash); st != 0 {
+			t.Fatalf("root clearing %x: %s", flag, st)
+		}
+		expect(FlagSkipTrash)
+	}
+	if _, st := setFlags(root, SetAttrFlag, 0); st != 0 {
+		t.Fatalf("reset flags: %s", st)
+	}
 }
 
 func testAttrFlags(t *testing.T, m Meta) {
@@ -3629,6 +4571,21 @@ func testDirStat(t *testing.T, m Meta) {
 		t.Fatalf("test dir usage rename dst: %v", err)
 	}
 
+	for _, strict := range []bool{true, false} {
+		for _, tc := range []struct {
+			recursive bool
+			want      Summary
+		}{
+			{false, Summary{Dirs: 2, Files: 1, Length: 4097, Size: 4 * 4096}},
+			{true, Summary{Dirs: 2, Files: 2, Length: 2 * 4097, Size: 6 * 4096}},
+		} {
+			var got Summary
+			if st := m.GetSummary(Background(), testInode, &got, tc.recursive, strict); st != 0 || got != tc.want {
+				t.Fatalf("GetSummary(recursive=%t, strict=%t) returned %+v (%v), want %+v", tc.recursive, strict, got, st, tc.want)
+			}
+		}
+	}
+
 	// test unlink
 	if st := m.Unlink(Background(), testInode, "file"); st != 0 {
 		t.Fatalf("unlink: %s", st)
@@ -3655,6 +4612,30 @@ func testDirStat(t *testing.T, m Meta) {
 		return m.GetDirStat(Background(), testInode)
 	}); err != nil {
 		t.Fatalf("test dir usage rmdir: %v", err)
+	}
+
+	// test write to an open file after its last unlink
+	var openInode Ino
+	if st := m.Create(Background(), testInode, "open", 0640, 022, 0, &openInode, nil); st != 0 {
+		t.Fatalf("create open: %s", st)
+	}
+	if st := m.Unlink(Background(), testInode, "open"); st != 0 {
+		t.Fatalf("unlink open: %s", st)
+	}
+	var openSlice uint64
+	if st := m.NewSlice(Background(), &openSlice); st != 0 {
+		t.Fatalf("new slice: %s", st)
+	}
+	if st := m.Write(Background(), openInode, 0, 0, Slice{Id: openSlice, Size: 4097, Len: 4097}, time.Now()); st != 0 {
+		t.Fatalf("write unlinked open: %s", st)
+	}
+	if st := m.Close(Background(), openInode); st != 0 {
+		t.Fatalf("close open: %s", st)
+	}
+	if err := waitCheckResult(m, dirStat{0, 0, 0}, func() (*dirStat, syscall.Errno) {
+		return m.GetDirStat(Background(), testInode)
+	}); err != nil {
+		t.Fatalf("test dir usage write after unlink: %v", err)
 	}
 
 	// test BatchUnlink with duplicate hardlink names
@@ -3897,6 +4878,50 @@ func testRenameDirStat(t *testing.T, m Meta) {
 		}
 		assertInodes(t, m, "Test 6 cleanup dir1", dir1, 0)
 		t.Logf("Test 6 passed: same-dir exchange rename")
+	}
+
+	// Test 7: Renaming between hard links of the same file is a no-op
+	assertInodes(t, m, "Test 7 pre-condition dir1", dir1, 0)
+	assertInodes(t, m, "Test 7 pre-condition dir2", dir2, 0)
+	{
+		if st := m.Create(ctx, dir1, "link1", 0644, 022, 0, &file1Inode, &attr); st != 0 {
+			t.Fatalf("create link1: %s", st)
+		}
+		if st := m.Link(ctx, file1Inode, dir2, "link2", &attr); st != 0 {
+			t.Fatalf("link link2: %s", st)
+		}
+		assertInodes(t, m, "Test 7 after link dir1", dir1, 1)
+		assertInodes(t, m, "Test 7 after link dir2", dir2, 1)
+		for _, flags := range []uint32{0, RenameExchange} {
+			var inode Ino
+			var rattr Attr
+			if st := m.Rename(ctx, dir1, "link1", dir2, "link2", flags, &inode, &rattr); st != 0 {
+				t.Fatalf("rename link1 to link2 (flags %d): %s", flags, st)
+			}
+			if inode != file1Inode || rattr.Typ != TypeFile || rattr.Nlink != 2 {
+				t.Fatalf("rename link1 to link2 (flags %d): inode=%d type=%d nlink=%d, want inode=%d type=%d nlink=2",
+					flags, inode, rattr.Typ, rattr.Nlink, file1Inode, TypeFile)
+			}
+			for _, e := range []struct {
+				parent Ino
+				name   string
+			}{{dir1, "link1"}, {dir2, "link2"}} {
+				if st := m.Lookup(ctx, e.parent, e.name, &inode, &rattr, false); st != 0 || inode != file1Inode {
+					t.Fatalf("lookup %s after rename (flags %d): inode=%d st=%s, want %d", e.name, flags, inode, st, file1Inode)
+				}
+			}
+			assertInodes(t, m, fmt.Sprintf("Test 7 dir1 after rename (flags %d)", flags), dir1, 1)
+			assertInodes(t, m, fmt.Sprintf("Test 7 dir2 after rename (flags %d)", flags), dir2, 1)
+		}
+		if st := m.Unlink(ctx, dir1, "link1"); st != 0 {
+			t.Fatalf("cleanup dir1/link1: %s", st)
+		}
+		if st := m.Unlink(ctx, dir2, "link2"); st != 0 {
+			t.Fatalf("cleanup dir2/link2: %s", st)
+		}
+		assertInodes(t, m, "Test 7 cleanup dir1", dir1, 0)
+		assertInodes(t, m, "Test 7 cleanup dir2", dir2, 0)
+		t.Logf("Test 7 passed: rename between hard links")
 	}
 }
 
@@ -4297,10 +5322,91 @@ func testBatchClone(t *testing.T, m Meta) {
 		}
 	}
 
+	// --- test 8: directory clone quota accounting and cleanup ---
+	if err := m.NewSession(true); err != nil {
+		t.Fatalf("new session: %s", err)
+	}
+	defer m.CloseSession()
+	var subDir, subFile, quotaDst Ino
+	var attr Attr
+	if st := m.Mkdir(ctx, srcDir, "sub", 0755, 022, 0, &subDir, nil); st != 0 {
+		t.Fatalf("mkdir sub: %s", st)
+	}
+	if st := m.Create(ctx, subDir, "file3", 0644, 022, 0, &subFile, &attr); st != 0 {
+		t.Fatalf("create file3: %s", st)
+	}
+	if st := m.Truncate(ctx, subFile, 0, 1<<20, &attr, false); st != 0 {
+		t.Fatalf("truncate file3: %s", st)
+	}
+	if st := m.Mkdir(ctx, RootInode, "batchQuotaDst", 0755, 022, 0, &quotaDst, nil); st != 0 {
+		t.Fatalf("mkdir batchQuotaDst: %s", st)
+	}
+	p := "/batchQuotaDst"
+	if err := m.HandleQuota(ctx, QuotaSet, p, DirQuotaType, map[string]*Quota{p: {MaxSpace: 1 << 30, MaxInodes: 100}}, false, false, false); err != nil {
+		t.Fatalf("HandleQuota set %s: %s", p, err)
+	}
+	m.getBase().loadQuotas()
+	checkUsage := func(what string, space, inodes int64) {
+		t.Helper()
+		m.FlushSession()
+		qs := make(map[string]*Quota)
+		if err := m.HandleQuota(ctx, QuotaGet, p, DirQuotaType, qs, false, false, false); err != nil {
+			t.Fatalf("HandleQuota get %s: %s", p, err)
+		}
+		if q := qs[p]; q.UsedSpace != space || q.UsedInodes != inodes {
+			t.Fatalf("quota of %s %s: used %d bytes and %d inodes, expect %d and %d", p, what, q.UsedSpace, q.UsedInodes, space, inodes)
+		}
+	}
+
+	count = 0
+	var total uint64
+	if st := m.Clone(ctx, RootInode, srcDir, quotaDst, "c", 0, 022, CLONE_DEFAULT_CONCURRENCY, &count, &total); st != 0 {
+		t.Fatalf("clone: %s", st)
+	}
+	var cloned Ino
+	if st := m.Lookup(ctx, quotaDst, "c", &cloned, &attr, false); st != 0 {
+		t.Fatalf("lookup c: %s", st)
+	}
+	var sum Summary
+	if st := m.GetSummary(ctx, cloned, &sum, true, true); st != 0 {
+		t.Fatalf("summary of c: %s", st)
+	}
+	checkUsage("after the clone", int64(sum.Size), int64(sum.Dirs+sum.Files))
+	if st := m.Remove(ctx, quotaDst, "c", true, RmrDefaultThreads, nil); st != 0 {
+		t.Fatalf("remove c: %s", st)
+	}
+	checkUsage("after removing the clone", 0, 0)
+
+	// An interrupted clone leaves the copied tree detached from its parent.
+	count = 0
+	var detached Ino
+	if st := m.getBase().cloneEntry(ctx, srcDir, quotaDst, "d", &detached, 0, 022, &count, true, make(chan struct{}, 4)); st != 0 {
+		t.Fatalf("clone entry: %s", st)
+	}
+	m.CleanupDetachedNodesBefore(ctx, time.Now().Add(time.Minute), nil)
+	checkUsage("after removing the detached tree", 0, 0)
+	if st := m.Remove(ctx, RootInode, "batchQuotaDst", true, RmrDefaultThreads, nil); st != 0 {
+		t.Fatalf("remove batchQuotaDst: %s", st)
+	}
+
 	// cleanup
 	m.Remove(ctx, RootInode, "batchSrc", false, RmrDefaultThreads, nil)
 	m.Remove(ctx, RootInode, "batchDst", false, RmrDefaultThreads, nil)
 	m.Remove(ctx, RootInode, "batchDst2", false, RmrDefaultThreads, nil)
+}
+
+type failingAttachEngine struct {
+	engine
+	top, sub Ino
+}
+
+func (e *failingAttachEngine) doAttachDirNode(ctx Context, parent Ino, dstIno Ino, name string) syscall.Errno {
+	e.top = dstIno
+	var attr Attr
+	if st := e.engine.doLookup(ctx, dstIno, "sub", &e.sub, &attr); st != 0 {
+		return st
+	}
+	return syscall.EIO
 }
 
 func testClone(t *testing.T, m Meta) {
@@ -4387,6 +5493,151 @@ func testClone(t *testing.T, m Meta) {
 	if eno := m.Link(Background(), file2, dir2, "file2Hardlink", nil); eno != 0 {
 		t.Fatalf("hardlink: %s", eno)
 	}
+
+	t.Run("CloneParentDirStat", func(t *testing.T) {
+		m.FlushSession()
+		for _, tc := range []struct {
+			name   string
+			parent Ino
+			inode  Ino
+			length int64
+			space  int64
+		}{
+			{"directory", cloneDir, dir1, 0, align4K(0)},
+			{"file", dir1, file1, 67108864, align4K(67108864)},
+			{"symlink", dir1, file1Symlink, 0, align4K(0)},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				var count, total uint64
+				if st := m.Clone(Background(), tc.parent, tc.inode, dir, tc.name, 0, 022, 4, &count, &total); st != 0 {
+					t.Fatalf("clone: %s", st)
+				}
+				if err := waitCheckResult(m, dirStat{tc.length, tc.space, 1}, func() (*dirStat, syscall.Errno) {
+					return m.GetDirStat(Background(), dir)
+				}); err != nil {
+					t.Errorf("parent stat after clone: %s", err)
+				}
+				if st := m.Remove(Background(), dir, tc.name, true, RmrDefaultThreads, nil); st != 0 {
+					t.Fatalf("remove clone: %s", st)
+				}
+				if err := waitCheckResult(m, dirStat{}, func() (*dirStat, syscall.Errno) {
+					return m.GetDirStat(Background(), dir)
+				}); err != nil {
+					t.Errorf("parent stat after removing clone: %s", err)
+				}
+			})
+		}
+	})
+
+	t.Run("ClonedDirStat", func(t *testing.T) {
+		// $ tree cloneStatSrc
+		// .
+		// ├── empty
+		// ├── file
+		// ├── sub
+		// │   ├── empty
+		// │   └── file
+		// └── symlink -> file
+		ctx := Background()
+		base := m.getBase()
+		var src, dst, sub, ino Ino
+		if st := m.Mkdir(ctx, RootInode, "cloneStatSrc", 0777, 022, 0, &src, nil); st != 0 {
+			t.Fatalf("mkdir: %s", st)
+		}
+		if st := m.Mkdir(ctx, RootInode, "cloneStatDst", 0777, 022, 0, &dst, nil); st != 0 {
+			t.Fatalf("mkdir: %s", st)
+		}
+		if st := m.Mkdir(ctx, src, "empty", 0777, 022, 0, &ino, nil); st != 0 {
+			t.Fatalf("mkdir: %s", st)
+		}
+		if st := m.Mkdir(ctx, src, "sub", 0777, 022, 0, &sub, nil); st != 0 {
+			t.Fatalf("mkdir: %s", st)
+		}
+		if st := m.Mknod(ctx, sub, "empty", TypeFile, 0644, 022, 0, "", &ino, nil); st != 0 {
+			t.Fatalf("mknod: %s", st)
+		}
+		for _, f := range []struct {
+			parent Ino
+			size   uint64
+		}{{src, 5000}, {sub, 10000}} {
+			if st := m.Mknod(ctx, f.parent, "file", TypeFile, 0644, 022, 0, "", &ino, nil); st != 0 {
+				t.Fatalf("mknod: %s", st)
+			}
+			if st := m.Fallocate(ctx, ino, 0, 0, f.size, nil); st != 0 {
+				t.Fatalf("fallocate: %s", st)
+			}
+		}
+		if st := m.Symlink(ctx, src, "symlink", "file", &ino, nil); st != 0 {
+			t.Fatalf("symlink: %s", st)
+		}
+		base.doFlushDirStat()
+		// The persisted stats of the source may miss updates, e.g. those pending in another client.
+		if err := base.en.doUpdateDirStat(ctx, map[Ino]dirStat{src: {100, 4096, 1}, sub: {100, 4096, 1}}); err != nil {
+			t.Fatalf("update dir stat: %s", err)
+		}
+
+		checkStat := func(ino Ino, expect *dirStat) {
+			t.Helper()
+			stat, st := base.en.doGetDirStat(ctx, ino, false)
+			if st != 0 || (stat == nil) != (expect == nil) || stat != nil && *stat != *expect {
+				t.Fatalf("dir stat of %d: expect %+v, got %+v (%s)", ino, expect, stat, st)
+			}
+		}
+		var count, total uint64
+		if st := m.Clone(ctx, RootInode, src, dst, "clone", 0, 022, 4, &count, &total); st != 0 {
+			t.Fatalf("clone: %s", st)
+		}
+		base.doFlushDirStat()
+		var clone, cloneEmpty, cloneSub Ino
+		var attr Attr
+		for _, e := range []struct {
+			parent *Ino
+			name   string
+			ino    *Ino
+		}{{&dst, "clone", &clone}, {&clone, "empty", &cloneEmpty}, {&clone, "sub", &cloneSub}} {
+			if st := m.Lookup(ctx, *e.parent, e.name, e.ino, &attr, false); st != 0 {
+				t.Fatalf("lookup %s: %s", e.name, st)
+			}
+		}
+		checkStat(dst, &dirStat{0, align4K(0), 1})
+		checkStat(clone, &dirStat{5000, align4K(5000) + 3*align4K(0), 4})
+		checkStat(cloneEmpty, &dirStat{})
+		checkStat(cloneSub, &dirStat{10000, align4K(10000) + align4K(0), 2})
+		var fast, strict Summary
+		if st := m.GetSummary(ctx, clone, &fast, true, false); st != 0 {
+			t.Fatalf("summary: %s", st)
+		}
+		if st := m.GetSummary(ctx, clone, &strict, true, true); st != 0 {
+			t.Fatalf("strict summary: %s", st)
+		}
+		if fast != strict {
+			t.Fatalf("summary %+v != strict summary %+v", fast, strict)
+		}
+		if st := m.Remove(ctx, dst, "clone", true, RmrDefaultThreads, nil); st != 0 {
+			t.Fatalf("remove clone: %s", st)
+		}
+		base.doFlushDirStat()
+		checkStat(dst, &dirStat{})
+
+		// a failed clone leaves no stats behind
+		failing := &failingAttachEngine{engine: base.en}
+		base.en = failing
+		st := m.Clone(ctx, RootInode, src, dst, "failed", 0, 022, 4, &count, &total)
+		base.en = failing.engine
+		if st != syscall.EIO {
+			t.Fatalf("clone with failed attach: %s", st)
+		}
+		base.doFlushDirStat()
+		checkStat(dst, &dirStat{})
+		checkStat(failing.top, nil)
+		checkStat(failing.sub, nil)
+
+		for _, name := range []string{"cloneStatSrc", "cloneStatDst"} {
+			if st := m.Remove(ctx, RootInode, name, true, RmrDefaultThreads, nil); st != 0 {
+				t.Fatalf("remove %s: %s", name, st)
+			}
+		}
+	})
 
 	var attr Attr
 	attr.Mtime = 1
@@ -4583,6 +5834,66 @@ func testClone(t *testing.T, m Meta) {
 	if eno := m.Clone(Background(), TrashInode+1, 1000, cloneDir, "xxx", 0, 022, 4, &count, &total); !errors.Is(eno, syscall.EPERM) {
 		t.Fatalf("cloning files in the trash is not supported")
 	}
+
+	// cloning the mounted root of a subdir mount copies the subdir, not the volume root
+	var subdir Ino
+	if eno := m.Mkdir(Background(), RootInode, "cloneSubdir", 0700, 0, 0, &subdir, &attr); eno != 0 {
+		t.Fatalf("mkdir: %s", eno)
+	}
+	if eno := m.GetAttr(Background(), RootInode, &attr); eno != 0 || attr.Mode == 0700 {
+		t.Fatalf("volume root should not have mode 0700: %s %o", eno, attr.Mode)
+	}
+	m.chroot(subdir)
+	eno := m.Clone(Background(), RootInode, RootInode, RootInode, "copy", CLONE_MODE_PRESERVE_ATTR, 0, 4, &count, &total)
+	m.chroot(RootInode)
+	if eno != 0 {
+		t.Fatalf("clone mounted root: %s", eno)
+	}
+	var copyIno Ino
+	if eno := m.Lookup(Background(), subdir, "copy", &copyIno, &attr, false); eno != 0 || attr.Mode != 0700 {
+		t.Fatalf("clone of mounted root should have mode 0700: %s %o", eno, attr.Mode)
+	}
+	if eno := m.Rmdir(Background(), subdir, "copy"); eno != 0 {
+		t.Fatalf("rmdir copy: %s", eno)
+	}
+	if eno := m.Rmdir(Background(), RootInode, "cloneSubdir"); eno != 0 {
+		t.Fatalf("rmdir cloneSubdir: %s", eno)
+	}
+
+	t.Run("CloneRepeatedSlice", func(t *testing.T) {
+		ctx := Background()
+		var src Ino
+		require.Zero(t, m.Mknod(ctx, cloneDir, "src", TypeFile, 0644, 0, 0, "", &src, nil))
+		var id, copied uint64
+		require.Zero(t, m.NewSlice(ctx, &id))
+		const size = 100
+		require.Zero(t, m.Write(ctx, src, 0, 0, Slice{Id: id, Size: size, Len: size}, time.Now()))
+		require.Zero(t, m.CopyFileRange(ctx, src, 0, src, size, size, 0, &copied, nil))
+		require.EqualValues(t, size, copied)
+
+		var deleted atomic.Bool
+		m.OnMsg(DeleteSlice, func(args ...interface{}) error {
+			if args[0].(uint64) == id {
+				deleted.Store(true)
+			}
+			return nil
+		})
+		clones := []string{"clone1", "clone2"}
+		for _, name := range clones {
+			var count, total uint64
+			require.Zero(t, m.Clone(ctx, cloneDir, src, cloneDir, name, 0, 0, 1, &count, &total))
+		}
+		for _, name := range clones {
+			require.Zero(t, m.Unlink(ctx, cloneDir, name, true))
+		}
+		// Unlink releases the file's chunks asynchronously.
+		require.Eventually(t, func() bool { return len(m.getBase().maxDeleting) == 0 }, 3*time.Second, 10*time.Millisecond)
+		m.WaitDeleteSlices()
+		assert.False(t, deleted.Load(), "removing the clones deleted the source slice")
+
+		require.Zero(t, m.Unlink(ctx, cloneDir, "src", true))
+		require.Eventually(t, deleted.Load, 3*time.Second, 10*time.Millisecond, "removing the source should delete its slice")
+	})
 }
 
 func testCleanupDetachedNodes(t *testing.T, m Meta) {
@@ -4837,6 +6148,24 @@ func testQuota(t *testing.T, m Meta) {
 		t.Fatalf("Unlink quota/d2/f2 err: %s", st)
 	}
 
+	// the unlinked file no longer counts against /quota
+	p = "/quota"
+	if err := m.HandleQuota(ctx, QuotaSet, p, DirQuotaType, map[string]*Quota{p: {MaxSpace: 64 << 10, MaxInodes: 6}}, false, false, false); err != nil {
+		t.Fatalf("HandleQuota set %s: %s", p, err)
+	}
+	m.getBase().loadQuotas()
+	var sliceId uint64
+	if st := m.NewSlice(ctx, &sliceId); st != 0 {
+		t.Fatalf("NewSlice: %s", st)
+	}
+	if st := m.Write(ctx, nInode, 0, 0, Slice{Id: sliceId, Size: 1 << 20, Len: 1 << 20}, time.Now()); st != 0 {
+		t.Fatalf("Write unlinked quota/d2/f2: %s", st)
+	}
+	if err := m.HandleQuota(ctx, QuotaSet, p, DirQuotaType, map[string]*Quota{p: {MaxSpace: 2 << 30, MaxInodes: 6}}, false, false, false); err != nil {
+		t.Fatalf("HandleQuota set %s: %s", p, err)
+	}
+	m.getBase().loadQuotas()
+
 	if st := m.Close(ctx, nInode); st != 0 {
 		t.Fatalf("Close quota/d2/f2: %s", st)
 	}
@@ -4889,6 +6218,99 @@ func testQuota(t *testing.T, m Meta) {
 	if st := m.Create(ctx, parent, "f4", 0644, 0, 0, nil, &attr); st != syscall.EDQUOT {
 		t.Fatalf("Create quota/d22/f4: %s", st)
 	}
+
+	t.Run("SubdirQuota", func(t *testing.T) {
+		const path = "/quota-subdir"
+		var parent, inode Ino
+		if st := m.Mkdir(ctx, RootInode, "quota-subdir", 0755, 0, 0, &parent, nil); st != 0 {
+			t.Fatalf("Mkdir quota-subdir: %s", st)
+		}
+		if err := m.HandleQuota(ctx, QuotaSet, path, DirQuotaType, map[string]*Quota{path: {MaxInodes: 2}}, false, false, false); err != nil {
+			t.Fatalf("Set quota: %s", err)
+		}
+		defer m.HandleQuota(ctx, QuotaDel, path, DirQuotaType, nil, false, false, false)
+		base := m.getBase()
+		base.loadQuotas()
+		defer base.chroot(base.root)
+		if st := m.Chroot(ctx, path, false); st != 0 {
+			t.Fatalf("Chroot: %s", st)
+		}
+
+		if st := m.Mkdir(ctx, RootInode, "d", 0755, 0, 0, &inode, nil); st != 0 {
+			t.Fatalf("Mkdir d: %s", st)
+		}
+		if st := m.Create(ctx, inode, "f", 0644, 0, 0, nil, nil); st != 0 {
+			t.Fatalf("Create d/f: %s", st)
+		}
+		base.doFlushQuotas()
+		qs := make(map[string]*Quota)
+		if err := m.HandleQuota(ctx, QuotaGet, path, DirQuotaType, qs, false, false, false); err != nil {
+			t.Fatalf("Get quota: %s", err)
+		}
+		if q := qs[path]; q.UsedInodes != 2 || q.UsedSpace != 2*4<<10 {
+			t.Errorf("Subdir quota: got %+v, want 2 inodes and 8192 bytes", q)
+		}
+		if st := m.Create(ctx, inode, "overflow", 0644, 0, 0, nil, nil); st != syscall.EDQUOT {
+			t.Errorf("Create d/overflow: got %s, want %s", st, syscall.EDQUOT)
+		}
+	})
+
+	t.Run("FlushAfterRmdir", func(t *testing.T) {
+		var parent, inode Ino
+		var attr Attr
+
+		_ = m.Remove(ctx, RootInode, "qrmdir", true, 10, nil)
+		if st := m.Mkdir(ctx, RootInode, "qrmdir", 0755, 0, 0, &parent, &attr); st != 0 {
+			t.Fatalf("Mkdir qrmdir: %s", st)
+		}
+		if st := m.Mkdir(ctx, parent, "d", 0755, 0, 0, &inode, &attr); st != 0 {
+			t.Fatalf("Mkdir qrmdir/d: %s", st)
+		}
+		for _, p := range []string{"/qrmdir", "/qrmdir/d"} {
+			if err := m.HandleQuota(ctx, QuotaSet, p, DirQuotaType, map[string]*Quota{p: {MaxSpace: 1 << 30, MaxInodes: 100}}, true, false, false); err != nil {
+				t.Fatalf("HandleQuota set %s: %s", p, err)
+			}
+		}
+		m.getBase().loadQuotas()
+		for i := 0; i < 3; i++ {
+			if st := m.Create(ctx, inode, fmt.Sprintf("f%d", i), 0644, 0, 0, nil, &attr); st != 0 {
+				t.Fatalf("Create qrmdir/d/f%d: %s", i, st)
+			}
+		}
+		m.getBase().doFlushQuotas()
+
+		// The unlinks leave negative usage of d pending until the next flush.
+		var count uint64
+		if st := m.Remove(ctx, parent, "d", true, 10, &count); st != 0 {
+			t.Fatalf("Remove qrmdir/d: %s", st)
+		}
+		m.getBase().doFlushQuotas()
+
+		if q, err := m.getBase().en.doGetQuota(ctx, DirQuotaType, uint64(inode)); err != nil {
+			t.Fatalf("get quota of removed dir: %s", err)
+		} else if q != nil {
+			t.Fatalf("quota of removed dir is recreated by flush: %+v", q)
+		}
+		if r, ok := m.(*redisMeta); ok {
+			for _, key := range []string{r.dirQuotaKey(), r.dirQuotaUsedSpaceKey(), r.dirQuotaUsedInodesKey()} {
+				if found, err := r.rdb.HExists(ctx, key, inode.String()).Result(); err != nil || found {
+					t.Fatalf("field %s of removed dir in %s: found %t, err %v", inode, key, found, err)
+				}
+			}
+		}
+		qs := make(map[string]*Quota)
+		if err := m.HandleQuota(ctx, QuotaGet, "/qrmdir", DirQuotaType, qs, false, false, false); err != nil {
+			t.Fatalf("HandleQuota get /qrmdir: %s", err)
+		} else if q := qs["/qrmdir"]; q.UsedSpace != 0 || q.UsedInodes != 0 {
+			t.Fatalf("usage of /qrmdir after removing d: %+v", q)
+		}
+		if err := m.HandleQuota(ctx, QuotaDel, "/qrmdir", DirQuotaType, nil, false, false, false); err != nil {
+			t.Fatalf("HandleQuota del /qrmdir: %s", err)
+		}
+		if st := m.Rmdir(ctx, RootInode, "qrmdir"); st != 0 {
+			t.Fatalf("Rmdir qrmdir: %s", st)
+		}
+	})
 }
 
 func testAtime(t *testing.T, m Meta) {
@@ -5019,6 +6441,102 @@ func testAtime(t *testing.T, m Meta) {
 	}
 }
 
+// memkv seeds every client from settingPath and writes the setting back to it,
+// so a test must neither inherit one nor leave one behind.
+func newTestMemKV(t *testing.T, name string, format *Format) Meta {
+	t.Helper()
+	_ = os.Remove(settingPath)
+	t.Cleanup(func() { _ = os.Remove(settingPath) })
+	m, err := newKVMeta("memkv", name, testConfig())
+	if err != nil {
+		t.Fatalf("create meta: %s", err)
+	}
+	if err := m.Init(format, false); err != nil {
+		t.Fatalf("init: %s", err)
+	}
+	return m
+}
+
+// The Format published by setFormat is shared with every reader that calls
+// getFormat, so a change has to be published as a new value: mutating the live
+// one races with those readers. The atomic pointer guards the pointer, not the
+// struct it points at.
+func TestPublishedFormatIsNotMutated(t *testing.T) {
+	// Tiers is a map, so a copy sharing it would let a caller patching its own
+	// copy (the .config handler does) write into the format every reader shares
+	t.Run("tiers are copied", func(t *testing.T) {
+		m := newTestMemKV(t, "test-format-tiers", &Format{Name: "test", Tiers: object.NewTiers("standard")})
+		base := m.getBase()
+
+		f := m.GetFormat()
+		f.Tiers[0] = object.Tier{ID: 0, Sc: "patched"}
+		if got := base.getFormat().Tiers[0].Sc; got == "patched" {
+			t.Fatalf("GetFormat shares Tiers with the published format: Sc=%q", got)
+		}
+	})
+}
+
+// A reload callback that fails (e.g. the object storage cannot be rebuilt yet)
+// must be retried on later reloads even if the stored format does not change again.
+func TestReloadRetriesFailedCallbacks(t *testing.T) {
+	m := newTestMemKV(t, "test-reload-retry", &Format{Name: "test", Tiers: object.NewTiers("")})
+	kv := m.(*kvMeta)
+	base := m.getBase()
+	base.reloadFormat() // sync the published format with the stored one
+
+	store := func(capacity uint64) {
+		f := m.GetFormat()
+		f.Capacity = capacity
+		data, err := json.Marshal(&f)
+		require.NoError(t, err)
+		require.NoError(t, kv.txn(Background(), func(tx *kvTxn) error {
+			tx.set(kv.fmtKey("setting"), data)
+			return nil
+		}))
+	}
+	var okCalls, flakyCalls int
+	failing := true
+	m.OnReload(func(*Format) error {
+		okCalls++
+		return nil
+	})
+	m.OnReload(func(*Format) error {
+		flakyCalls++
+		if failing {
+			return errors.New("transient failure")
+		}
+		return nil
+	})
+	expect := func(ok, flaky int) {
+		t.Helper()
+		require.Equal(t, ok, okCalls, "calls of the succeeding callback")
+		require.Equal(t, flaky, flakyCalls, "calls of the failing callback")
+	}
+
+	base.reloadFormat()
+	expect(0, 0)
+
+	store(1 << 30)
+	base.reloadFormat()
+	expect(1, 1)
+	published := base.getFormat()
+	require.Equal(t, uint64(1<<30), published.Capacity, "a changed format is published even if a callback fails")
+
+	base.reloadFormat()
+	expect(1, 2)
+	require.Same(t, published, base.getFormat(), "an unchanged format is not republished")
+
+	store(2 << 30)
+	base.reloadFormat()
+	expect(2, 3)
+
+	failing = false
+	base.reloadFormat()
+	expect(2, 4)
+	base.reloadFormat()
+	expect(2, 4)
+}
+
 // TestQuotaEdgeCases
 func TestQuotaEdgeCases(t *testing.T) {
 	m := &baseMeta{}
@@ -5135,7 +6653,7 @@ func TestSymlinkCache(t *testing.T) {
 		go func() {
 			defer wg.Done()
 			for ino := range job {
-				cache.Store(ino, []byte(fmt.Sprintf("file%d", ino)))
+				cache.Store(ino, fmt.Appendf(nil, "file%d", ino))
 			}
 		}()
 	}
@@ -5723,6 +7241,46 @@ func testBasicQuotaOperations(t *testing.T, m Meta, ctx Context, uid, gid uint32
 	}
 
 	qs = make(map[string]*Quota)
+	if err := m.HandleQuota(ctx, QuotaCheck, "", UserQuotaType, qs, false, false, false); err != nil {
+		t.Fatalf("HandleQuota check: %s", err)
+	}
+	if q := qs[fmt.Sprintf("uid:%d", uid)]; q == nil || q.MaxInodes != 10 {
+		t.Fatalf("HandleQuota check user quota for uid %d: %+v", uid, q)
+	}
+	if q := qs[fmt.Sprintf("gid:%d", gid)]; q == nil || q.MaxInodes != 20 {
+		t.Fatalf("HandleQuota check group quota for gid %d: %+v", gid, q)
+	}
+
+	t.Run("CheckSingleID", func(t *testing.T) {
+		for _, tt := range []struct {
+			qtype uint32
+			id    uint32
+			key   string
+		}{
+			{UserQuotaType, uid, fmt.Sprintf("uid:%d", uid)},
+			{GroupQuotaType, gid, fmt.Sprintf("gid:%d", gid)},
+		} {
+			result := make(map[string]*Quota)
+			require.NoError(t, m.HandleQuota(ctx, QuotaCheck, fmt.Sprint(tt.id), tt.qtype, result, false, false, false))
+			require.Equal(t, map[string]*Quota{tt.key: qs[tt.key]}, result)
+		}
+
+		groupQuota := qs[fmt.Sprintf("gid:%d", gid)]
+		engine := m.getBase().en
+		t.Cleanup(func() {
+			_, err := engine.doSetQuota(ctx, GroupQuotaType, uint64(gid), groupQuota)
+			assert.NoError(t, err)
+		})
+		_, err := engine.doSetQuota(ctx, GroupQuotaType, uint64(gid), &Quota{
+			MaxSpace: -1, MaxInodes: -1, UsedSpace: -1, UsedInodes: groupQuota.UsedInodes + 1,
+		})
+		require.NoError(t, err)
+
+		require.NoError(t, m.HandleQuota(ctx, QuotaCheck, fmt.Sprint(uid), UserQuotaType, make(map[string]*Quota), false, false, false))
+		require.Error(t, m.HandleQuota(ctx, QuotaCheck, fmt.Sprint(gid), GroupQuotaType, make(map[string]*Quota), false, false, false))
+	})
+
+	qs = make(map[string]*Quota)
 	if err := m.HandleQuota(ctx, QuotaList, "", AllQuotaType, qs, false, false, false); err != nil {
 		t.Fatalf("HandleQuota list: %s", err)
 	} else {
@@ -5983,7 +7541,23 @@ func testUserGroupQuota(t *testing.T, m Meta) {
 	gid := uint32(2001)
 
 	t.Run("BasicQuotaOperations", func(t *testing.T) {
-		testBasicQuotaOperations(t, m, ctx, uid, gid)
+		const name = "same-quota-id"
+		var inode Ino
+		var attr Attr
+		if st := m.Mknod(ctx, parent, name, TypeFile, 0644, 0, 0, "", &inode, &attr); st != 0 {
+			t.Fatalf("Mknod %s: %s", name, st)
+		}
+		t.Cleanup(func() {
+			if st := m.Unlink(ctx, parent, name, true); st != 0 {
+				t.Errorf("Unlink %s: %s", name, st)
+			}
+			m.FlushSession()
+		})
+		if st := m.SetAttr(ctx, inode, SetAttrUID|SetAttrGID, 0, &Attr{Uid: uid, Gid: uid}); st != 0 {
+			t.Fatalf("SetAttr UID and GID for %s: %s", name, st)
+		}
+		m.FlushSession()
+		testBasicQuotaOperations(t, m, ctx, uid, uid)
 	})
 
 	t.Run("QuotaFileOperations", func(t *testing.T) {
@@ -6790,6 +8364,110 @@ func newFuseDefaultCtx(uid, primaryGid uint32) *fuseDefaultCtx {
 		Context: context.Background(),
 		uid:     uid,
 		gid:     primaryGid,
+	}
+}
+
+func TestRedisCleanupLeakedInodes(t *testing.T) {
+	m := newTestRedisMeta(t, 8)
+	if err := m.NewSession(true); err != nil {
+		t.Fatalf("new session: %s", err)
+	}
+	defer m.CloseSession()
+
+	ctx := Background()
+	if err := m.rdb.Set(ctx, m.counterKey("nextInode"), uint64(1)<<32, 0).Err(); err != nil {
+		t.Fatalf("set inode counter: %s", err)
+	}
+	var inode Ino
+	if st := m.Mknod(ctx, RootInode, "held", TypeFile, 0644, 022, 0, "", &inode, nil); st != 0 {
+		t.Fatalf("create file: %s", st)
+	}
+	if st := m.Open(ctx, inode, syscall.O_RDWR, &Attr{}); st != 0 {
+		t.Fatalf("open file: %s", st)
+	}
+
+	if st := m.Unlink(ctx, RootInode, "held", true); st != 0 {
+		t.Fatalf("unlink held: %s", st)
+	}
+	sessionKey := m.sustained(m.sid)
+	if held, err := m.rdb.SIsMember(ctx, sessionKey, inode.String()).Result(); err != nil || !held {
+		t.Fatalf("sustained inode: held=%t, err=%v", held, err)
+	}
+	if session, err := m.GetSession(m.sid, true); err != nil || !slices.Contains(session.Sustained, inode) {
+		t.Fatalf("session does not contain inode %d: %+v, err=%v", inode, session, err)
+	}
+
+	var leaked Ino
+	if st := m.Mknod(ctx, RootInode, "leaked", TypeFile, 0644, 022, 0, "", &leaked, nil); st != 0 {
+		t.Fatalf("create leaked file: %s", st)
+	}
+	if err := m.rdb.HDel(ctx, m.entryKey(RootInode), "leaked").Err(); err != nil {
+		t.Fatalf("remove leaked entry: %s", err)
+	}
+	for _, ino := range []Ino{inode, leaked} {
+		data, err := m.rdb.Get(ctx, m.inodeKey(ino)).Bytes()
+		if err != nil {
+			t.Fatalf("get inode %d: %s", ino, err)
+		}
+		var attr Attr
+		m.parseAttr(data, &attr)
+		attr.Ctime = time.Now().Add(-2 * time.Hour).Unix()
+		if err := m.rdb.Set(ctx, m.inodeKey(ino), m.marshal(&attr), 0).Err(); err != nil {
+			t.Fatalf("set inode %d: %s", ino, err)
+		}
+	}
+
+	staleSid := m.sid + 1
+	staleSsid := strconv.FormatUint(staleSid, 10)
+	staleKey := m.sustained(staleSid)
+	if err := m.rdb.HSet(ctx, m.sessionInfos(), staleSsid, "{}").Err(); err != nil {
+		t.Fatalf("add stale session info: %s", err)
+	}
+	if err := m.rdb.ZAdd(ctx, m.allSessions(), redis.Z{
+		Score:  float64(time.Now().Add(-time.Minute).Unix()),
+		Member: staleSsid,
+	}).Err(); err != nil {
+		t.Fatalf("add stale session: %s", err)
+	}
+	if err := m.rdb.SAdd(ctx, staleKey, "invalid").Err(); err != nil {
+		t.Fatalf("add invalid sustained member: %s", err)
+	}
+	m.cleanupLeakedInodes(true)
+	if exists, err := m.rdb.Exists(ctx, m.inodeKey(leaked)).Result(); err != nil || exists != 1 {
+		t.Fatalf("cleanup proceeded with an invalid sustained member: exists=%d, err=%v", exists, err)
+	}
+	if _, err := m.GetSession(staleSid, true); err == nil {
+		t.Fatal("expected an error reading the invalid sustained member")
+	}
+	var scanned int
+	if err := m.doScanSustainedInodes(ctx, func(uid, gid uint32, length uint64) error {
+		scanned++
+		return nil
+	}); err != nil || scanned != 1 {
+		t.Fatalf("scan sustained inodes: scanned=%d, err=%v", scanned, err)
+	}
+	if err := m.doCleanStaleSession(staleSid); err != nil {
+		t.Fatalf("clean stale session: %s", err)
+	}
+	if exists, err := m.rdb.Exists(ctx, staleKey).Result(); err != nil || exists != 0 {
+		t.Fatalf("stale sustained key still exists: exists=%d, err=%v", exists, err)
+	}
+	if _, err := m.GetSession(staleSid, false); err == nil {
+		t.Fatal("expected stale session to be removed")
+	}
+
+	m.cleanupLeakedInodes(true)
+	if exists, err := m.rdb.Exists(ctx, m.inodeKey(inode)).Result(); err != nil || exists != 1 {
+		t.Fatalf("sustained inode was deleted: exists=%d, err=%v", exists, err)
+	}
+	if exists, err := m.rdb.Exists(ctx, m.inodeKey(leaked)).Result(); err != nil || exists != 0 {
+		t.Fatalf("leaked inode was not deleted: exists=%d, err=%v", exists, err)
+	}
+	if st := m.Close(ctx, inode); st != 0 {
+		t.Fatalf("close file: %s", st)
+	}
+	if members, err := m.rdb.SMembers(ctx, sessionKey).Result(); err != nil || len(members) != 0 {
+		t.Fatalf("sustained members after close: %v, err=%v", members, err)
 	}
 }
 
@@ -7678,5 +9356,66 @@ func testRenameWithInheritedMetadataQuota(t *testing.T, m Meta) {
 		t.Fatalf("ordinary rename changed group quota: before old=%d/%d new=%d/%d, after old=%d/%d new=%d/%d",
 			oldBeforeInodes, oldBeforeSpace, newBeforeInodes, newBeforeSpace,
 			oldAfterInodes, oldAfterSpace, newAfterInodes, newAfterSpace)
+	}
+}
+
+func testIsUnderRoot(t *testing.T, m Meta) {
+	ctx := Background()
+	var a, b, c, f, g Ino
+	var attr Attr
+	if st := m.Mkdir(ctx, RootInode, "a", 0755, 022, 0, &a, &attr); st != 0 {
+		t.Fatalf("mkdir a: %s", st)
+	}
+	if st := m.Mkdir(ctx, a, "b", 0755, 022, 0, &b, &attr); st != 0 {
+		t.Fatalf("mkdir a/b: %s", st)
+	}
+	if st := m.Create(ctx, b, "f", 0644, 022, 0, &f, &attr); st != 0 {
+		t.Fatalf("create a/b/f: %s", st)
+	}
+	if st := m.Mkdir(ctx, RootInode, "c", 0755, 022, 0, &c, &attr); st != 0 {
+		t.Fatalf("mkdir c: %s", st)
+	}
+	if st := m.Create(ctx, c, "g", 0644, 022, 0, &g, &attr); st != 0 {
+		t.Fatalf("create c/g: %s", st)
+	}
+	check := func(expect map[Ino]bool) {
+		for inode, under := range expect {
+			if got := m.IsUnderRoot(ctx, inode); got != under {
+				t.Fatalf("IsUnderRoot(%d) = %v, expect %v", inode, got, under)
+			}
+		}
+	}
+
+	check(map[Ino]bool{0: true, RootInode: true, a: true, b: true, f: true, c: true, g: true})
+	if st := m.Chroot(ctx, "a", false); st != 0 {
+		t.Fatalf("chroot a: %s", st)
+	}
+	check(map[Ino]bool{0: false, RootInode: true, a: true, b: true, f: true, c: false, g: false, 1 << 40: false})
+	// a hardlink inside the mounted root makes the file reachable
+	if st := m.Link(ctx, g, RootInode, "g", &attr); st != 0 {
+		t.Fatalf("link a/g -> c/g: %s", st)
+	}
+	check(map[Ino]bool{c: false, g: true})
+	if st := m.Unlink(ctx, RootInode, "g"); st != 0 {
+		t.Fatalf("unlink a/g: %s", st)
+	}
+	check(map[Ino]bool{g: false})
+	m.chroot(RootInode)
+
+	// clean up
+	if st := m.Unlink(ctx, c, "g"); st != 0 {
+		t.Fatalf("unlink c/g: %s", st)
+	}
+	if st := m.Rmdir(ctx, RootInode, "c"); st != 0 {
+		t.Fatalf("rmdir c: %s", st)
+	}
+	if st := m.Unlink(ctx, b, "f"); st != 0 {
+		t.Fatalf("unlink a/b/f: %s", st)
+	}
+	if st := m.Rmdir(ctx, a, "b"); st != 0 {
+		t.Fatalf("rmdir a/b: %s", st)
+	}
+	if st := m.Rmdir(ctx, RootInode, "a"); st != 0 {
+		t.Fatalf("rmdir a: %s", st)
 	}
 }

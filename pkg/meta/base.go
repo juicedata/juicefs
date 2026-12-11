@@ -53,6 +53,7 @@ const (
 	nlocks         = 1024
 	maxSymCacheNum = int32(10000)
 	unknownUsage   = -1
+	maxFileSize    = ChunkSize << 31
 )
 
 var (
@@ -92,7 +93,7 @@ type engine interface {
 	doInit(format *Format, force bool) error
 
 	scanAllChunks(ctx Context, ch chan<- cchunk, bar *utils.Bar) error
-	doDeleteSustainedInode(sid uint64, inode Ino) error
+	doDeleteSustainedInode(ctx Context, sid uint64, inode Ino) error
 	doFindDeletedFiles(ts int64, limit int) (map[Ino]uint64, error) // limit < 0 means all
 	doDeleteFileData(inode Ino, length uint64)
 	doCleanupSlices(ctx Context, count *uint64) error
@@ -152,6 +153,7 @@ type engine interface {
 
 	doSetFacl(ctx Context, ino Ino, aclType uint8, rule *aclAPI.Rule) syscall.Errno
 	doGetFacl(ctx Context, ino Ino, aclType uint8, aclId uint32, rule *aclAPI.Rule) syscall.Errno
+	doInsertACL(ctx Context, rule *aclAPI.Rule) (uint32, error)
 	cacheACLs(ctx Context) error
 
 	// kerberos delegation token
@@ -162,6 +164,7 @@ type engine interface {
 	doListTokens(ctx Context) (tokens map[uint32][]byte, st syscall.Errno)
 
 	doCleanupChangelog(ctx Context, maxAge time.Duration, maxLines int64) error
+	changelogScanStart(version int64) uint64
 
 	newDirHandler(inode Ino, plus bool, entries []*Entry) DirHandler
 
@@ -286,13 +289,15 @@ type baseMeta struct {
 	sessionJSON  atomic.Value // []byte
 	nextTxnId    uint64
 	of           *openfiles
+	replay       atomic.Pointer[replayState]
 	removedFiles map[Ino]bool
 	compacting   map[uint64]bool
 	maxDeleting  chan struct{}
 	dslices      chan Slice // slices to delete
 	symlinks     *symlinkCache
 	msgCallbacks *msgCallbacks
-	reloadCb     []func(*Format)
+	reloadCb     []func(*Format) error
+	reloadFailed []func(*Format) error // only accessed by the refresh goroutine
 	umounting    bool
 	sesMu        sync.Mutex
 	aclCache     aclAPI.Cache
@@ -303,8 +308,9 @@ type baseMeta struct {
 	dSliceMu sync.Mutex
 	dSliceWG sync.WaitGroup
 
-	dirStatsLock sync.RWMutex
-	dirStats     map[Ino]dirStat
+	dirStatsLock      sync.RWMutex
+	dirStatsFlushLock sync.Mutex // prevent concurrent doFlushDirStat
+	dirStats          map[Ino]dirStat
 
 	fsStatsLock sync.Mutex
 	*fsStat
@@ -521,7 +527,7 @@ func newBaseMeta(addr string, conf *Config) *baseMeta {
 
 		bgjobDuration: prometheus.NewHistogramVec(
 			prometheus.HistogramOpts{
-				Name:    "juicefs_bgjob_duration_seconds",
+				Name:    "bgjob_duration_seconds",
 				Help:    "Background job duration in seconds.",
 				Buckets: prometheus.ExponentialBuckets(1, 2, 13),
 			},
@@ -529,7 +535,7 @@ func newBaseMeta(addr string, conf *Config) *baseMeta {
 		),
 		bgjobDels: prometheus.NewCounterVec(
 			prometheus.CounterOpts{
-				Name: "juicefs_bgjob_deletions_total",
+				Name: "bgjob_deletions_total",
 				Help: "Number of deletions (files or slices) by background jobs.",
 			},
 			[]string{"job"},
@@ -720,10 +726,22 @@ func (r *baseMeta) newMsg(mid uint32, args ...interface{}) error {
 	return fmt.Errorf("message %d is not supported", mid)
 }
 
+var ErrNotFormatted = errors.New("database is not formatted, please run `juicefs format ...` first")
+
 func (m *baseMeta) Load(checkVersion bool) (*Format, error) {
+	format, err := m.loadFormat(checkVersion)
+	if err != nil {
+		return nil, err
+	}
+	m.setFormat(format)
+	return format, nil
+}
+
+// loadFormat reads the stored format without publishing it.
+func (m *baseMeta) loadFormat(checkVersion bool) (*Format, error) {
 	body, err := m.en.doLoad()
 	if err == nil && len(body) == 0 {
-		err = fmt.Errorf("database is not formatted, please run `juicefs format ...` first")
+		err = ErrNotFormatted
 	}
 	if err != nil {
 		return nil, err
@@ -740,7 +758,6 @@ func (m *baseMeta) Load(checkVersion bool) (*Format, error) {
 	if format.Tiers == nil {
 		format.Tiers = object.NewTiers(format.StorageClass)
 	}
-	m.setFormat(format)
 	return format, nil
 }
 
@@ -885,19 +902,62 @@ func (m *baseMeta) stopDeleteSliceTasks() {
 
 func (m *baseMeta) expireTime() int64 {
 	if m.conf.Heartbeat > 0 {
-		return time.Now().Add(m.conf.Heartbeat * 5).Unix()
+		return time.Now().Add(max(m.conf.SessionTimeout, m.conf.Heartbeat*5)).Unix()
 	} else {
 		return time.Now().Add(time.Hour * 24 * 365).Unix()
 	}
 }
 
-func (m *baseMeta) OnReload(fn func(f *Format)) {
+func (m *baseMeta) OnReload(fn func(f *Format) error) {
 	m.msgCallbacks.Lock()
 	defer m.msgCallbacks.Unlock()
 	m.reloadCb = append(m.reloadCb, fn)
 }
 
 const UmountCode = 11
+
+// reloadFormat reloads the stored format and republishes it.
+func (m *baseMeta) reloadFormat() {
+	old := m.getFormat()
+	format, err := m.loadFormat(false)
+	if err != nil {
+		if errors.Is(err, ErrNotFormatted) {
+			logger.Errorf("reload setting: %s", err)
+			os.Exit(UmountCode)
+		}
+		logger.Warnf("reload setting: %s", err)
+		return
+	}
+	if format.MetaVersion > MaxVersion {
+		logger.Errorf("incompatible metadata version %d > max version %d", format.MetaVersion, MaxVersion)
+		os.Exit(UmountCode)
+	}
+	if format.UUID != old.UUID {
+		logger.Errorf("UUID changed from %s to %s", old.UUID, format.UUID)
+		os.Exit(UmountCode)
+	}
+	if !reflect.DeepEqual(format, old) {
+		m.msgCallbacks.Lock()
+		cbs := m.reloadCb
+		m.msgCallbacks.Unlock()
+		m.reloadFailed = runReloadCbs(cbs, format)
+		m.setFormat(format)
+	} else if len(m.reloadFailed) > 0 {
+		m.reloadFailed = runReloadCbs(m.reloadFailed, old)
+	}
+}
+
+// runReloadCbs runs cbs on a private copy of format and returns those that failed.
+func runReloadCbs(cbs []func(*Format) error, format *Format) (failed []func(*Format) error) {
+	patched := format.Clone() // callbacks may patch it with local overrides
+	for _, cb := range cbs {
+		if err := cb(patched); err != nil {
+			logger.Warnf("reload setting: %s, will retry", err)
+			failed = append(failed, cb)
+		}
+	}
+	return
+}
 
 func (m *baseMeta) refresh(ctx Context) {
 	for {
@@ -921,27 +981,7 @@ func (m *baseMeta) refresh(ctx Context) {
 		}
 		m.sesMu.Unlock()
 
-		old := m.getFormat()
-		if format, err := m.Load(false); err != nil {
-			if strings.HasPrefix(err.Error(), "database is not formatted") {
-				logger.Errorf("reload setting: %s", err)
-				os.Exit(UmountCode)
-			}
-			logger.Warnf("reload setting: %s", err)
-		} else if format.MetaVersion > MaxVersion {
-			logger.Errorf("incompatible metadata version %d > max version %d", format.MetaVersion, MaxVersion)
-			os.Exit(UmountCode)
-		} else if format.UUID != old.UUID {
-			logger.Errorf("UUID changed from %s to %s", old.UUID, format.UUID)
-			os.Exit(UmountCode)
-		} else if !reflect.DeepEqual(format, old) {
-			m.msgCallbacks.Lock()
-			cbs := m.reloadCb
-			m.msgCallbacks.Unlock()
-			for _, cb := range cbs {
-				cb(format)
-			}
-		}
+		m.reloadFormat()
 
 		if v, err := m.en.getCounter(usedSpace); err == nil {
 			atomic.StoreInt64(&m.usedSpace, v)
@@ -1380,7 +1420,9 @@ func clearSUGID(ctx Context, cur *Attr, set *Attr) {
 	case "linux":
 		// same as ext
 		if cur.Typ != TypeDirectory {
-			if ctx.Uid() != 0 || (cur.Mode>>3)&1 != 0 {
+			// Only permission-checking contexts provide the full supplementary groups.
+			keepSGID := ctx.Uid() == 0 || (ctx.CheckPermission() && containsGid(ctx, cur.Gid))
+			if !keepSGID || (cur.Mode>>3)&1 != 0 {
 				// clear SUID and SGID
 				cur.Mode &= 01777
 				set.Mode &= 01777
@@ -1418,7 +1460,7 @@ func (m *baseMeta) Access(ctx Context, inode Ino, mmask uint8, attr *Attr) sysca
 	if ctx.Uid() == 0 {
 		return 0
 	}
-	if !ctx.CheckPermission() {
+	if !m.checkPermission(ctx) {
 		return 0
 	}
 
@@ -1532,6 +1574,16 @@ func (m *baseMeta) SetAttr(ctx Context, inode Ino, set uint16, sugidclearmode ui
 }
 
 func (m *baseMeta) nextInode() (Ino, error) {
+	if state := m.replay.Load(); state != nil {
+		if state.Inode != 0 {
+			return state.Inode, nil
+		}
+		if len(state.Inodes) > 0 {
+			ino := state.Inodes[0]
+			state.Inodes = state.Inodes[1:]
+			return ino, nil
+		}
+	}
 	m.freeMu.Lock()
 	defer m.freeMu.Unlock()
 	if m.freeInodes.next >= m.freeInodes.maxid {
@@ -1585,12 +1637,23 @@ func (m *baseMeta) allocateInodes() (freeID, error) {
 	return freeID{next: uint64(v) - inodeBatch, maxid: uint64(v)}, nil
 }
 
-func (m *baseMeta) inheritGid(ctx Context, _type uint8, parentGid uint32, parentMode uint16) uint32 {
-	if ctx.Value(CtxKey("behavior")) == "Hadoop" || runtime.GOOS == "darwin" {
-		return parentGid
+// clientBehavior reports the platform semantics of the client that issued the
+// operation.
+func clientBehavior(ctx Context) string {
+	if b, ok := ctx.Value(CtxKey("behavior")).(string); ok && b != "" {
+		return b
 	}
-	if runtime.GOOS == "linux" && parentMode&02000 != 0 {
+	return runtime.GOOS
+}
+
+func (m *baseMeta) inheritGid(ctx Context, _type uint8, parentGid uint32, parentMode uint16) uint32 {
+	switch clientBehavior(ctx) {
+	case "Hadoop", "darwin":
 		return parentGid
+	case "linux":
+		if parentMode&02000 != 0 {
+			return parentGid
+		}
 	}
 	return ctx.Gid()
 }
@@ -1627,18 +1690,18 @@ func (m *baseMeta) inheritFileAttr(ctx Context, parentAttr, attr *Attr, mode uin
 }
 
 func (m *baseMeta) inheritMode(ctx Context, _type uint8, parentGid uint32, parentMode, childMode uint16) uint16 {
-	if ctx.Value(CtxKey("behavior")) == "Hadoop" || runtime.GOOS == "darwin" {
+	if s := m.replay.Load(); s != nil && s.Mode != nil {
+		return *s.Mode
+	}
+	if clientBehavior(ctx) != "linux" || parentMode&02000 == 0 {
 		return childMode
 	}
-	if runtime.GOOS == "linux" && parentMode&02000 != 0 {
-		if _type == TypeDirectory {
-			childMode |= 02000
-		} else if ctx.CheckPermission() && childMode&02010 == 02010 && ctx.Uid() != 0 {
-			if !containsGid(ctx, parentGid) {
-				childMode &= ^uint16(02000)
-			}
+	if _type == TypeDirectory {
+		childMode |= 02000
+	} else if m.checkPermission(ctx) && childMode&02010 == 02010 && ctx.Uid() != 0 {
+		if !containsGid(ctx, parentGid) {
+			childMode &= ^uint16(02000)
 		}
-		return childMode
 	}
 	return childMode
 }
@@ -1647,7 +1710,8 @@ func (m *baseMeta) Mknod(ctx Context, parent Ino, name string, _type uint8, mode
 	if _type < TypeFile || _type > TypeSocket {
 		return syscall.EINVAL
 	}
-	if parent.IsTrash() {
+	parent = m.checkRoot(parent)
+	if parent.IsTrash() && m.replay.Load() == nil {
 		return syscall.EPERM
 	}
 	if parent == RootInode && name == TrashName {
@@ -1664,11 +1728,12 @@ func (m *baseMeta) Mknod(ctx Context, parent Ino, name string, _type uint8, mode
 	}
 
 	defer m.timeit("Mknod", time.Now())
-	parent = m.checkRoot(parent)
 	var space, inodes int64 = align4K(0), 1
 	// check group quota in transaction
-	if err := m.checkQuota(ctx, space, inodes, ctx.Uid(), 0, parent); err != 0 {
-		return err
+	if !(parent == TrashInode && _type == TypeDirectory) {
+		if err := m.checkQuota(ctx, space, inodes, ctx.Uid(), 0, parent); err != 0 {
+			return err
+		}
 	}
 	ino, err := m.nextInode()
 	if err != nil {
@@ -1726,7 +1791,7 @@ func (m *baseMeta) Mkdir(ctx Context, parent Ino, name string, mode uint16, cuma
 	st := m.Mknod(ctx, parent, name, TypeDirectory, mode, cumask, 0, "", inode, attr)
 	if st == 0 {
 		m.parentMu.Lock()
-		m.dirParents[*inode] = parent
+		m.dirParents[*inode] = m.checkRoot(parent)
 		m.parentMu.Unlock()
 	}
 	return st
@@ -1746,6 +1811,7 @@ func (m *baseMeta) Symlink(ctx Context, parent Ino, name string, path string, in
 }
 
 func (m *baseMeta) Link(ctx Context, inode, parent Ino, name string, attr *Attr) syscall.Errno {
+	parent = m.checkRoot(parent)
 	if parent.IsTrash() {
 		return syscall.EPERM
 	}
@@ -1766,7 +1832,6 @@ func (m *baseMeta) Link(ctx Context, inode, parent Ino, name string, attr *Attr)
 	if attr == nil {
 		attr = &Attr{}
 	}
-	parent = m.checkRoot(parent)
 	if st := m.GetAttr(ctx, inode, attr); st != 0 {
 		return st
 	}
@@ -1838,6 +1903,7 @@ func (m *baseMeta) ReadLink(ctx Context, inode Ino, path *[]byte) syscall.Errno 
 }
 
 func (m *baseMeta) Unlink(ctx Context, parent Ino, name string, skipCheckTrash ...bool) syscall.Errno {
+	parent = m.checkRoot(parent)
 	if parent == RootInode && name == TrashName || parent.IsTrash() && ctx.Uid() != 0 {
 		return syscall.EPERM
 	}
@@ -1846,7 +1912,6 @@ func (m *baseMeta) Unlink(ctx Context, parent Ino, name string, skipCheckTrash .
 	}
 
 	defer m.timeit("Unlink", time.Now())
-	parent = m.checkRoot(parent)
 	var attr Attr
 	err := m.en.doUnlink(ctx, parent, name, &attr, skipCheckTrash...)
 	if err == 0 {
@@ -1869,7 +1934,8 @@ func (m *baseMeta) Rmdir(ctx Context, parent Ino, name string, skipCheckTrash ..
 	if name == ".." {
 		return syscall.ENOTEMPTY
 	}
-	if parent == RootInode && name == TrashName || parent == TrashInode || parent.IsTrash() && ctx.Uid() != 0 {
+	parent = m.checkRoot(parent)
+	if parent == RootInode && name == TrashName || parent == TrashInode && m.replay.Load() == nil || parent.IsTrash() && ctx.Uid() != 0 {
 		return syscall.EPERM
 	}
 	if m.conf.ReadOnly {
@@ -1877,11 +1943,10 @@ func (m *baseMeta) Rmdir(ctx Context, parent Ino, name string, skipCheckTrash ..
 	}
 
 	defer m.timeit("Rmdir", time.Now())
-	parent = m.checkRoot(parent)
 	var inode Ino
 	var oldAttr Attr
 	st := m.en.doRmdir(ctx, parent, name, &inode, &oldAttr, skipCheckTrash...)
-	if st == 0 {
+	if st == 0 && parent != TrashInode {
 		if !parent.IsTrash() {
 			m.parentMu.Lock()
 			delete(m.dirParents, inode)
@@ -1900,6 +1965,7 @@ func (m *baseMeta) BatchUnlink(ctx Context, parent Ino, entries []*Entry, count 
 	if len(entries) == 0 {
 		return 0
 	}
+	parent = m.checkRoot(parent)
 	var delta dirStat
 	st := m.en.doBatchUnlink(ctx, parent, entries, &delta, skipCheckTrash)
 	if st == 0 {
@@ -1922,6 +1988,7 @@ func (m *baseMeta) BatchClone(ctx Context, srcParent Ino, dstParent Ino, entries
 	st := m.en.doBatchClone(ctx, srcParent, dstParent, entries, cmode, cumask, &r)
 	if st == 0 {
 		m.en.updateStats(r.space, r.inodes)
+		m.updateDirStat(ctx, dstParent, r.length, r.space, r.inodes)
 		m.updateDirQuota(ctx, dstParent, r.space, r.inodes)
 		for _, q := range r.deltas {
 			m.updateUserGroupStat(ctx, q.Uid, q.Gid, q.Space, q.Inodes)
@@ -1956,11 +2023,16 @@ func (m *baseMeta) RenameWithInheritedMetadata(ctx Context, parentSrc Ino, nameS
 }
 
 func (m *baseMeta) rename(ctx Context, parentSrc Ino, nameSrc string, parentDst Ino, nameDst string, flags uint32, mode uint16, inheritMetadata bool, inode *Ino, attr *Attr) syscall.Errno {
+	parentSrc = m.checkRoot(parentSrc)
+	parentDst = m.checkRoot(parentDst)
 	if parentSrc == RootInode && nameSrc == TrashName || parentDst == RootInode && nameDst == TrashName {
 		return syscall.EPERM
 	}
 	if parentDst.IsTrash() || parentSrc.IsTrash() && ctx.Uid() != 0 {
 		return syscall.EPERM
+	}
+	if nameSrc == "." || nameSrc == ".." || nameDst == "." || nameDst == ".." {
+		return syscall.EBUSY
 	}
 	if m.conf.ReadOnly {
 		return syscall.EROFS
@@ -1984,8 +2056,6 @@ func (m *baseMeta) rename(ctx Context, parentSrc Ino, nameSrc string, parentDst 
 	if attr == nil {
 		attr = &Attr{}
 	}
-	parentSrc = m.checkRoot(parentSrc)
-	parentDst = m.checkRoot(parentDst)
 	var quotaSrc, quotaDst Ino
 	if !parentSrc.IsTrash() {
 		quotaSrc, _ = m.getQuotaParent(ctx, parentSrc)
@@ -2026,6 +2096,10 @@ func (m *baseMeta) rename(ctx Context, parentSrc Ino, nameSrc string, parentDst 
 	tinode := new(Ino)
 	tattr := new(Attr)
 	st := m.en.doRename(ctx, parentSrc, nameSrc, parentDst, nameDst, flags, inheritMetadata, mode, inode, tinode, attr, tattr)
+	if st == 0 && *tinode != 0 && *tinode == *inode {
+		// both names refer to the same file: POSIX requires no other action
+		return 0
+	}
 	if st == 0 {
 		if inheritMetadata {
 			// The staged inode may still have an open-file cache entry from the
@@ -2114,16 +2188,21 @@ func (m *baseMeta) Open(ctx Context, inode Ino, flags uint32, attr *Attr) (st sy
 	if m.conf.ReadOnly && flags&(syscall.O_WRONLY|syscall.O_RDWR|syscall.O_TRUNC|syscall.O_APPEND) != 0 {
 		return syscall.EROFS
 	}
+	if attr == nil {
+		attr = &Attr{}
+	}
+	var cached bool
 	defer func() {
 		if st == 0 {
 			m.touchAtime(ctx, inode, attr)
+		} else if cached {
+			_ = m.Close(ctx, inode)
 		}
 	}()
 	if m.conf.OpenCache > 0 && m.of.OpenCheck(inode, attr) {
-		return 0
-	}
-	// attr may be valid, see fs.Open()
-	if attr != nil && !attr.Full {
+		cached = true
+	} else if !attr.Full {
+		// attr may be valid, see fs.Open()
 		if st = m.GetAttr(ctx, inode, attr); st != 0 {
 			return
 		}
@@ -2158,7 +2237,9 @@ func (m *baseMeta) Open(ctx Context, inode Ino, flags uint32, attr *Attr) (st sy
 			return syscall.EPERM
 		}
 	}
-	m.of.Open(inode, attr)
+	if !cached {
+		m.of.Open(inode, attr)
+	}
 	return 0
 }
 
@@ -2241,7 +2322,7 @@ func (m *baseMeta) Close(ctx Context, inode Ino) syscall.Errno {
 		}
 		m.Unlock()
 		if removed {
-			_ = m.en.doDeleteSustainedInode(m.sid, inode)
+			_ = m.en.doDeleteSustainedInode(Background(), m.sid, inode)
 		}
 	}
 	return 0
@@ -2260,7 +2341,7 @@ func (m *baseMeta) Write(ctx Context, inode Ino, indx uint32, off uint32, slice 
 	var attr Attr
 	st := m.en.doWrite(ctx, inode, indx, off, slice, mtime, &numSlices, &delta, &attr)
 	if st == 0 {
-		m.updateParentStat(ctx, inode, attr.Parent, delta.length, delta.space)
+		m.updateParentStat(ctx, inode, attr.Parent, attr.Nlink, delta.length, delta.space)
 		m.updateUserGroupStat(ctx, attr.Uid, attr.Gid, delta.space, 0)
 		if numSlices%100 == 99 || numSlices > 350 {
 			if numSlices < maxSlices {
@@ -2274,6 +2355,9 @@ func (m *baseMeta) Write(ctx Context, inode Ino, indx uint32, off uint32, slice 
 }
 
 func (m *baseMeta) Truncate(ctx Context, inode Ino, flags uint8, length uint64, attr *Attr, skipPermCheck bool) syscall.Errno {
+	if length >= maxFileSize {
+		return syscall.EFBIG
+	}
 	defer m.timeit("Truncate", time.Now())
 	f := m.of.find(inode)
 	if f != nil {
@@ -2287,7 +2371,7 @@ func (m *baseMeta) Truncate(ctx Context, inode Ino, flags uint8, length uint64, 
 	var delta dirStat
 	st := m.en.doTruncate(ctx, inode, flags, length, &delta, attr, skipPermCheck)
 	if st == 0 {
-		m.updateParentStat(ctx, inode, attr.Parent, delta.length, delta.space)
+		m.updateParentStat(ctx, inode, attr.Parent, attr.Nlink, delta.length, delta.space)
 		m.updateUserGroupStat(ctx, attr.Uid, attr.Gid, delta.space, 0)
 	}
 	return st
@@ -2309,6 +2393,9 @@ func (m *baseMeta) Fallocate(ctx Context, inode Ino, mode uint8, off uint64, siz
 	if size == 0 {
 		return syscall.EINVAL
 	}
+	if off >= maxFileSize || size >= maxFileSize-off {
+		return syscall.EFBIG
+	}
 	defer m.timeit("Fallocate", time.Now())
 	f := m.of.find(inode)
 	if f != nil {
@@ -2323,7 +2410,7 @@ func (m *baseMeta) Fallocate(ctx Context, inode Ino, mode uint8, off uint64, siz
 		if flength != nil {
 			*flength = attr.Length
 		}
-		m.updateParentStat(ctx, inode, attr.Parent, delta.length, delta.space)
+		m.updateParentStat(ctx, inode, attr.Parent, attr.Nlink, delta.length, delta.space)
 		m.updateUserGroupStat(ctx, attr.Uid, attr.Gid, delta.space, 0)
 	}
 	return st
@@ -2413,6 +2500,27 @@ func (m *baseMeta) GetParents(ctx Context, inode Ino) map[Ino]int {
 	} else {
 		return m.en.doGetParents(ctx, inode)
 	}
+}
+
+func (m *baseMeta) IsUnderRoot(ctx Context, inode Ino) bool {
+	if m.root == RootInode || inode == RootInode || inode == m.root {
+		return true
+	}
+	if inode == 0 { // checkRoot maps 0 to the root of the volume
+		return false
+	}
+	for p := range m.GetParents(ctx, inode) {
+		for p > RootInode && p != m.root {
+			var st syscall.Errno
+			if p, st = m.getDirParent(ctx, p); st != 0 {
+				break
+			}
+		}
+		if p == m.root {
+			return true
+		}
+	}
+	return false
 }
 
 func (m *baseMeta) GetPaths(ctx Context, inode Ino) []string {
@@ -2546,7 +2654,8 @@ func (m *baseMeta) Check(ctx Context, fpath string, opt *CheckOpt) error {
 	var parent = RootInode
 	attr.Typ = TypeDirectory
 	if fpath == "/" {
-		if st := m.GetAttr(ctx, inode, &attr); st != 0 && st != syscall.ENOENT {
+		inode = m.checkRoot(inode)
+		if st := m.en.doGetAttr(ctx, inode, &attr); st != 0 && st != syscall.ENOENT {
 			logger.Errorf("GetAttr inode %d: %s", inode, st)
 			return st
 		}
@@ -2795,7 +2904,7 @@ func (m *baseMeta) Check(ctx Context, fpath string, opt *CheckOpt) error {
 	return nil
 }
 
-func (m *baseMeta) Chroot(ctx Context, subdir string) syscall.Errno {
+func (m *baseMeta) Chroot(ctx Context, subdir string, skipCreate bool) syscall.Errno {
 	for subdir != "" {
 		ps := strings.SplitN(subdir, "/", 2)
 		if ps[0] != "" {
@@ -2803,7 +2912,11 @@ func (m *baseMeta) Chroot(ctx Context, subdir string) syscall.Errno {
 			var inode Ino
 			r := m.Lookup(ctx, m.root, ps[0], &inode, &attr, true)
 			if r == syscall.ENOENT {
-				r = m.Mkdir(ctx, m.root, ps[0], 0777, 0, 0, &inode, &attr)
+				if m.conf.ReadOnly || skipCreate {
+					return r
+				}
+				logger.Warnf("Subdir %s not found, creating it", ps[0])
+				r = m.Mkdir(ctx, m.root, ps[0], 0777, uint16(utils.GetUmask()), 0, &inode, &attr)
 			}
 			if r != 0 {
 				return r
@@ -2860,7 +2973,7 @@ func (m *baseMeta) setFormat(format *Format) {
 }
 
 func (m *baseMeta) GetFormat() Format {
-	return *m.getFormat()
+	return *m.getFormat().Clone()
 }
 
 func (m *baseMeta) CompactAll(ctx Context, threads int, bar *utils.Bar) syscall.Errno {
@@ -2889,6 +3002,9 @@ func (m *baseMeta) CompactAll(ctx Context, threads int, bar *utils.Bar) syscall.
 }
 
 func (m *baseMeta) compactChunk(inode Ino, indx uint32, once, force bool, tierID int) {
+	if m.conf.NoCompact {
+		return
+	}
 	// avoid too many or duplicated compaction
 	k := uint64(inode) + (uint64(indx) << 40)
 	m.Lock()
@@ -3003,6 +3119,7 @@ func (m *baseMeta) Compact(ctx Context, inode Ino, concurrency int, preFunc, pos
 		logger.Errorf("get attr error [inode %v]: %v", inode, st)
 		return st
 	}
+	inode = m.checkRoot(inode)
 	var wg sync.WaitGroup
 	// compact
 	chunkChan := make(chan cchunk, 10000)
@@ -3058,6 +3175,7 @@ func (m *baseMeta) fileDeleted(opened, force bool, inode Ino, length uint64) {
 }
 
 func (m *baseMeta) tryDeleteFileData(inode Ino, length uint64, force bool) {
+	m.of.Delete(inode)
 	if force {
 		m.maxDeleting <- struct{}{}
 	} else {
@@ -3108,6 +3226,10 @@ func (m *baseMeta) toTrash(parent Ino) bool {
 }
 
 func (m *baseMeta) checkTrash(parent Ino, trash *Ino) syscall.Errno {
+	if state := m.replay.Load(); state != nil {
+		*trash = state.Trash
+		return 0
+	}
 	if !m.toTrash(parent) {
 		return 0
 	}
@@ -3282,6 +3404,7 @@ func (m *baseMeta) CleanupTrashBefore(ctx Context, edge time.Time, increProgress
 	}
 
 	concurrent := make(chan int, backgroundDeleteThreads)
+	var failed syscall.Errno
 	for len(entries) > 0 {
 		if ctx.Canceled() {
 			return errno(ctx.Err())
@@ -3296,18 +3419,23 @@ func (m *baseMeta) CleanupTrashBefore(ctx Context, edge time.Time, increProgress
 		if !ts.Before(edge) {
 			break
 		}
-		if st = m.emptyDir(ctx, e.Inode, true, &count, concurrent); st != 0 {
+		entries = entries[1:]
+		// emptyDir cancels ctx on failure; keep that within this subTrash.
+		sCtx := WrapWithCancel(ctx, ctx.Pid(), ctx.Uid(), ctx.Gids())
+		st = m.emptyDir(sCtx, e.Inode, true, &count, concurrent)
+		sCtx.Cancel()
+		if st != 0 {
 			if st != syscall.ETIMEDOUT && st != syscall.EINTR {
 				logger.Warnf("empty subTrash %d/%s: %s", e.Inode, e.Name, st)
 			}
-		} else {
-			entries = entries[1:]
-			if st = m.en.doRmdir(ctx, TrashInode, string(e.Name), nil, nil); st != 0 {
-				logger.Warnf("rmdir subTrash %s: %s", e.Name, st)
+			if failed == 0 {
+				failed = st
 			}
+		} else if st = m.en.doRmdir(ctx, TrashInode, string(e.Name), nil, nil); st != 0 {
+			logger.Warnf("rmdir subTrash %s: %s", e.Name, st)
 		}
 	}
-	return 0
+	return failed
 }
 
 func (m *baseMeta) scanTrashFiles(ctx Context, scan trashFileScan) error {
@@ -3442,6 +3570,9 @@ func (m *baseMeta) ScanDeletedObject(ctx Context, tss trashSliceScan, pss pendin
 
 func (m *baseMeta) Clone(ctx Context, srcParentIno, srcIno, parent Ino, name string, cmode uint8, cumask uint16, concurrency uint8, count, total *uint64) syscall.Errno {
 
+	parent = m.checkRoot(parent)
+	srcIno = m.checkRoot(srcIno)
+	srcParentIno = m.checkRoot(srcParentIno)
 	if srcIno.IsTrash() || srcParentIno.IsTrash() || parent.IsTrash() || (parent == RootInode && name == TrashName) {
 		return syscall.EPERM
 	}
@@ -3454,7 +3585,6 @@ func (m *baseMeta) Clone(ctx Context, srcParentIno, srcIno, parent Ino, name str
 	}
 
 	defer m.timeit("Clone", time.Now())
-	parent = m.checkRoot(parent)
 
 	var attr Attr
 	var eno syscall.Errno
@@ -3500,11 +3630,29 @@ func (m *baseMeta) Clone(ctx Context, srcParentIno, srcIno, parent Ino, name str
 	} else {
 		eno = m.cloneEntry(ctx, srcIno, parent, name, nil, cmode, cumask, count, true, concurrent)
 	}
-	if eno == 0 {
-		m.updateDirStat(ctx, parent, int64(attr.Length), align4K(attr.Length), 1)
-		m.updateDirQuota(ctx, parent, int64(sum.Size), int64(sum.Dirs)+int64(sum.Files))
+	if eno == 0 && attr.Typ == TypeDirectory {
+		// the entries inside were counted while they were cloned
+		m.updateDirStat(ctx, parent, 0, align4K(attr.Length), 1)
+		m.updateDirQuota(ctx, parent, align4K(attr.Length), 1)
 	}
 	return eno
+}
+
+// updateCloneStats counts a cloned entry; a top directory is counted in its parent after it's attached.
+func (m *baseMeta) updateCloneStats(ctx Context, parent Ino, attr *Attr, top bool) {
+	space := align4K(attr.Length)
+	m.en.updateStats(space, 1)
+	m.updateUserGroupStat(ctx, attr.Uid, attr.Gid, space, 1)
+	if top && attr.Typ == TypeDirectory {
+		return
+	}
+	var length int64
+	if attr.Typ == TypeFile {
+		length = int64(attr.Length)
+	}
+	// Count each entry as it's cloned, so that cleaning up a failed clone balances the usage.
+	m.updateDirStat(ctx, parent, length, space, 1)
+	m.updateDirQuota(ctx, parent, space, 1)
 }
 
 func (m *baseMeta) cloneEntry(ctx Context, srcIno Ino, parent Ino, name string, dstIno *Ino, cmode uint8, cumask uint16, count *uint64, top bool, concurrent chan struct{}) syscall.Errno {
@@ -3520,9 +3668,8 @@ func (m *baseMeta) cloneEntry(ctx Context, srcIno Ino, parent Ino, name string, 
 	if eno != 0 {
 		return eno
 	}
-	m.en.updateStats(align4K(attr.Length), 1)
+	m.updateCloneStats(ctx, parent, &attr, top)
 	atomic.AddUint64(count, 1)
-	m.updateUserGroupStat(ctx, attr.Uid, attr.Gid, align4K(attr.Length), 1)
 	if attr.Typ != TypeDirectory {
 		return 0
 	}
@@ -3649,22 +3796,29 @@ func (m *baseMeta) mergeAttr(ctx Context, inode Ino, set uint16, cur, attr *Attr
 			return nil, syscall.EPERM
 		}
 		if cur.Gid != attr.Gid {
-			if ctx.CheckPermission() && ctx.Uid() != 0 && !containsGid(ctx, attr.Gid) {
+			if m.checkPermission(ctx) && ctx.Uid() != 0 && !containsGid(ctx, attr.Gid) {
 				return nil, syscall.EPERM
 			}
 			dirtyAttr.Gid = attr.Gid
 			changed = true
 		}
 	}
-	if set&SetAttrUID != 0 && cur.Uid != attr.Uid {
-		if ctx.CheckPermission() && ctx.Uid() != 0 {
+	if set&SetAttrUID != 0 {
+		if m.checkPermission(ctx) && ctx.Uid() != 0 && (ctx.Uid() != cur.Uid || attr.Uid != cur.Uid) {
 			return nil, syscall.EPERM
 		}
-		dirtyAttr.Uid = attr.Uid
-		changed = true
+		if cur.Uid != attr.Uid {
+			dirtyAttr.Uid = attr.Uid
+			changed = true
+		}
 	}
 	if set&SetAttrMode != 0 {
-		if ctx.CheckPermission() && ctx.Uid() != 0 && (attr.Mode&02000) != 0 {
+		// Allow non-owner only when kernel write clears SUID/SGID on a regular file (including idempotent retries).
+		if ctx.Uid() != 0 && ctx.Uid() != cur.Uid &&
+			(cur.Typ != TypeFile || cur.Mode&01777 != attr.Mode&01777 || attr.Mode&^cur.Mode != 0) {
+			return nil, syscall.EPERM
+		}
+		if m.checkPermission(ctx) && ctx.Uid() == cur.Uid && ctx.Uid() != 0 && (attr.Mode&02000) != 0 {
 			if !containsGid(ctx, cur.Gid) {
 				attr.Mode &= 05777
 			}
@@ -3675,10 +3829,6 @@ func (m *baseMeta) mergeAttr(ctx Context, inode Ino, set uint16, cur, attr *Attr
 			dirtyAttr.Mode = attr.Mode&07000 | rule.GetMode()
 			changed = true
 		} else if attr.Mode != cur.Mode {
-			if ctx.Uid() != 0 && ctx.Uid() != cur.Uid &&
-				(cur.Mode&01777 != attr.Mode&01777 || attr.Mode&02000 > cur.Mode&02000 || attr.Mode&04000 > cur.Mode&04000) {
-				return nil, syscall.EPERM
-			}
 			dirtyAttr.Mode = attr.Mode
 			changed = true
 		}
@@ -3722,6 +3872,25 @@ func (m *baseMeta) mergeAttr(ctx Context, inode Ino, set uint16, cur, attr *Attr
 	if set&SetAttrFlag != 0 {
 		dirtyAttr.Flags = attr.Flags
 		changed = true
+	} else if set&SetAttrLinuxFlags != 0 {
+		const linuxFlags = FlagSkipTrash | FlagImmutable | FlagAppend
+		flags := cur.Flags&^linuxFlags | attr.Flags&linuxFlags
+		// The kernel may pass FS_IOC_SETFLAGS through unchecked (before 5.13, or
+		// for FS_IOC_SETFLAGS_32), so redo the checks of vfs_fileattr_set() here.
+		if ctx.Uid() != 0 {
+			if ctx.Uid() != cur.Uid { // inode_owner_or_capable()
+				return nil, syscall.EPERM
+			}
+			if (cur.Flags^flags)&(FlagImmutable|FlagAppend) != 0 { // CAP_LINUX_IMMUTABLE
+				return nil, syscall.EPERM
+			}
+		}
+		dirtyAttr.Flags = flags
+		changed = true
+	} else if set&SetAttrWindowsFlags != 0 {
+		const windowsFlags = FlagImmutable | FlagWindowsHidden | FlagWindowsSystem | FlagWindowsArchive
+		dirtyAttr.Flags = cur.Flags&^windowsFlags | attr.Flags&windowsFlags
+		changed = true
 	}
 	if set&SetAttrTier != 0 {
 		dirtyAttr.Tier = attr.Tier
@@ -3731,6 +3900,8 @@ func (m *baseMeta) mergeAttr(ctx Context, inode Ino, set uint16, cur, attr *Attr
 		*attr = *cur
 		return nil, 0
 	}
+	// Keep last: replay pins the mode recorded by the source.
+	dirtyAttr.Mode = m.finalMode(dirtyAttr.Mode)
 	return &dirtyAttr, 0
 }
 
@@ -3747,7 +3918,6 @@ func (m *baseMeta) CheckSetAttr(ctx Context, inode Ino, set uint16, attr Attr) s
 var errACLNotInCache = errors.New("acl not in cache")
 
 func (m *baseMeta) getFaclFromCache(ctx Context, ino Ino, aclType uint8, rule *aclAPI.Rule) error {
-	ino = m.checkRoot(ino)
 	cAttr := &Attr{}
 	if m.conf.OpenCache > 0 && m.of.Check(ino, cAttr) {
 		aclId := getAttrACLId(cAttr, aclType)
@@ -3806,6 +3976,34 @@ func (m *baseMeta) saveACL(rule *aclAPI.Rule, aclMaxId *uint32) uint32 {
 	return id
 }
 
+// mergeFacl sets rule on attr; the result is final and must be persisted as is.
+func (m *baseMeta) mergeFacl(ctx Context, attr *Attr, aclType uint8, rule *aclAPI.Rule, insertACL func(*aclAPI.Rule) (uint32, error)) error {
+	// https://github.com/torvalds/linux/blob/480e035fc4c714fb5536e64ab9db04fedc89e910/fs/fuse/acl.c#L143-L151
+	// TODO: check linux capabilities
+	if ctx.Uid() != 0 && !inGroup(ctx, attr.Gid) {
+		attr.Mode &= 05777 // clear sgid
+	}
+	if rule.IsEmpty() {
+		setAttrACLId(attr, aclType, aclAPI.None)
+	} else if rule.IsMinimal() && aclType == aclAPI.TypeAccess {
+		setAttrACLId(attr, aclType, aclAPI.None)
+		attr.Mode = attr.Mode&07000 | rule.GetMode()
+	} else {
+		rule.InheritPerms(attr.Mode)
+		id, err := insertACL(rule)
+		if err != nil {
+			return err
+		}
+		setAttrACLId(attr, aclType, id)
+		if aclType == aclAPI.TypeAccess {
+			attr.Mode = attr.Mode&07000 | rule.GetMode()
+		}
+	}
+	// Keep last: replay pins the mode recorded by the source.
+	attr.Mode = m.finalMode(attr.Mode)
+	return nil
+}
+
 func (m *baseMeta) SetFacl(ctx Context, ino Ino, aclType uint8, rule *aclAPI.Rule) syscall.Errno {
 	if aclType != aclAPI.TypeAccess && aclType != aclAPI.TypeDefault {
 		return syscall.EINVAL
@@ -3814,6 +4012,7 @@ func (m *baseMeta) SetFacl(ctx Context, ino Ino, aclType uint8, rule *aclAPI.Rul
 	if !ino.IsNormal() {
 		return syscall.EPERM
 	}
+	ino = m.checkRoot(ino)
 
 	now := time.Now()
 	defer func() {
@@ -3825,6 +4024,7 @@ func (m *baseMeta) SetFacl(ctx Context, ino Ino, aclType uint8, rule *aclAPI.Rul
 }
 
 func (m *baseMeta) GetFacl(ctx Context, ino Ino, aclType uint8, rule *aclAPI.Rule) syscall.Errno {
+	ino = m.checkRoot(ino)
 	var err error
 	if err = m.getFaclFromCache(ctx, ino, aclType, rule); err == nil {
 		return 0

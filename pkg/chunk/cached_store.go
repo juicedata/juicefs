@@ -147,7 +147,7 @@ func (s *rSlice) ReadAt(ctx context.Context, page *Page, off int) (n int, err er
 		}
 	}
 
-	block, err := s.store.group.Execute(key, func() (*Page, error) {
+	block, err := s.store.group.Execute(ctx, key, func() (*Page, error) {
 		tmp := page
 		if boff > 0 || len(p) < blockSize {
 			tmp = NewOffPage(blockSize)
@@ -157,7 +157,9 @@ func (s *rSlice) ReadAt(ctx context.Context, page *Page, off int) (n int, err er
 		err = s.store.load(ctx, key, tmp, s.store.shouldCache(blockSize), false)
 		return tmp, err
 	})
-	defer block.Release()
+	if block != nil {
+		defer block.Release()
+	}
 	if err != nil {
 		return 0, err
 	}
@@ -906,12 +908,14 @@ func NewCachedStore(storage object.ObjectStorage, config Config, reg prometheus.
 		}
 		p := NewOffPage(size)
 		defer p.Release()
-		block, err := store.group.Execute(key, func() (*Page, error) { // dedup requests with full read
+		block, err := store.group.Execute(context.TODO(), key, func() (*Page, error) { // dedup requests with full read
 			p.Acquire()
 			err := store.load(context.TODO(), key, p, false, false) // delay writing cache until singleflight ends to prevent blocking waiters
 			return p, err
 		})
-		defer block.Release()
+		if block != nil {
+			defer block.Release()
+		}
 		if err == nil && block == p {
 			store.bcache.cache(key, block, true, !store.conf.OSCache)
 		}
@@ -1226,6 +1230,14 @@ func (store *cachedStore) FillCache(id uint64, size uint32, parts []Range) error
 		if size == 0 || size > store.conf.BlockSize {
 			logger.Warnf("Invalid size: %s %d", k, size)
 			continue
+		}
+		if shared, e := store.group.TryPiggyback(k); shared != nil {
+			if e == nil {
+				store.bcache.cache(k, shared, true, !store.conf.OSCache)
+				shared.Release()
+				continue
+			}
+			shared.Release()
 		}
 		p := NewOffPage(size)
 		if e := store.load(context.TODO(), k, p, true, true); e != nil {

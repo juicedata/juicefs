@@ -229,6 +229,16 @@ juicefs mount -d redis://10.10.0.8:6379/1 /mnt/jfs
 juicefs sync --force-update s3://ABCDEFG:HIJKLMN@aaa.s3.us-west-1.amazonaws.com/movies/ /mnt/jfs/movies/
 ```
 
+### 对无序对象列表排序 {#external-sort}
+
+对于不按字典序列举对象的存储，例如 Ceph 或启用分层命名空间的 TOS，可以使用 `--external-sort-dir` 在本地对列表排序：
+
+```shell
+juicefs sync --external-sort-dir /data/juicefs-sync-sort SRC DST
+```
+
+该选项默认关闭。启用后会对源端和目标端的列表排序，列表超过内存排序缓冲区时，会在指定的本地目录中写入临时文件，请确保该目录有足够的可用空间。每次列表操作需要完成列举后才能处理排序结果，因此可能延迟开始复制的时间。
+
 ### 使用 checkpoint 断点续传 {#checkpoint}
 
 对于耗时较长的同步任务，可以通过 `--enable-checkpoint` 将同步进度保存到目标存储中，任务中断后可从最近一次 checkpoint 继续：
@@ -244,6 +254,8 @@ juicefs sync --enable-checkpoint --checkpoint-interval 30s SRC DST
 ```
 
 checkpoint 文件会以 `.juicefs-sync-checkpoint.<hash>.json` 这样的隐藏对象保存在目标存储中。同步任务成功结束后，JuiceFS 会自动删除该文件；如果进程中断、重启或存在同步失败的对象，checkpoint 会保留下来供下次运行继续使用。
+
+在[分布式同步](#distributed-sync)模式下，所有 worker 退出后，manager 会自行将失败的对象和未被确认完成的对象（例如失联 worker 手中的对象）重试一次。如果这些对象超过本次运行对象数的 20%，或者目标端是直接写入（使用了 `--inplace`，或者目标是直接写入的后端，如 GlusterFS、Ceph、WebDAV），则跳过重试，保留 checkpoint 供下次运行继续。后者是因为失联的 worker 可能仍在复制同样的对象，可能在重试成功后又留下不完整的对象。
 
 如果需要忽略已有 checkpoint，从头开始同步，可以使用 `--checkpoint-force-reset`：
 

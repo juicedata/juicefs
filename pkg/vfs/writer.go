@@ -32,6 +32,26 @@ const (
 	flushDuration = time.Second * 5
 )
 
+var (
+	flushStackMu       sync.Mutex
+	lastFlushStackDump time.Time
+)
+
+func dumpFlushTimeoutStacks() {
+	// Diagnostics must not queue more writers behind an in-flight dump.
+	if !flushStackMu.TryLock() {
+		return
+	}
+	defer flushStackMu.Unlock()
+	if time.Since(lastFlushStackDump) < time.Minute {
+		return
+	}
+	lastFlushStackDump = time.Now()
+	buf := make([]byte, 1<<20)
+	n := runtime.Stack(buf, true)
+	logger.Warnf("All goroutines (%d):\n%s", runtime.NumGoroutine(), buf[:n])
+}
+
 type FileWriter interface {
 	Write(ctx meta.Context, offset uint64, data []byte) syscall.Errno
 	Flush(ctx meta.Context) syscall.Errno
@@ -356,10 +376,7 @@ func (f *fileWriter) Write(ctx meta.Context, off uint64, data []byte) syscall.Er
 	indx := uint32(off / meta.ChunkSize)
 	pos := uint32(off % meta.ChunkSize)
 	for len(data) > 0 {
-		n := uint32(len(data))
-		if pos+n > meta.ChunkSize {
-			n = meta.ChunkSize - pos
-		}
+		n := uint32(min(len(data), int(meta.ChunkSize-pos)))
 		if st := f.writeChunk(ctx, indx, pos, data[:n]); st != 0 {
 			return st
 		}
@@ -416,9 +433,7 @@ func (f *fileWriter) flush(ctx meta.Context, writeback bool) syscall.Errno {
 					logger.Errorf("pending slice %d-%d: %+v", f.inode, c.indx, *s)
 				}
 			}
-			buf := make([]byte, 1<<20)
-			n := runtime.Stack(buf, true)
-			logger.Warnf("All goroutines (%d):\n%s", runtime.NumGoroutine(), buf[:n])
+			dumpFlushTimeoutStacks()
 			err = syscall.EIO
 			break
 		}

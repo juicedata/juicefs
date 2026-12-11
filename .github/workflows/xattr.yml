@@ -89,6 +89,12 @@ jobs:
         with: 
           target: ${{steps.vars.outputs.target}}
 
+      - name: Cache TiUP
+        if: matrix.meta == 'tikv' || matrix.meta == 'tidb'
+        uses: ./.github/actions/cache-tiup
+        with:
+          meta: ${{ matrix.meta }}
+
       - name: Prepare meta db
         run: | 
           chmod +x .github/scripts/start_meta_engine.sh
@@ -114,10 +120,11 @@ jobs:
 
       - name: Test
         run: |
-          git clone https://github.com/iustin/pyxattr.git
+          python3 -m pip install pytest
+          python3 -m pip install --upgrade pyxattr
+          pyxattr_version=$(python3 -c 'from importlib.metadata import version; print(version("pyxattr"))')
+          git clone --depth 1 --branch "v${pyxattr_version}" https://github.com/iustin/pyxattr.git
           cd pyxattr
-          pip3 install pytest
-          pip3 install pyxattr
           stat /tmp/jfs/
           if [[ "${{matrix.meta}}" == "tikv" || "${{matrix.meta}}" == "badger" ]]; then
             TEST_DIR=/tmp/jfs/ python3 -m pytest tests -k "not test_empty_value"

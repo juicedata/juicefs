@@ -251,6 +251,14 @@ func (o *openfiles) InvalidateChunk(ino Ino, indx uint32) {
 	}
 }
 
+func (o *openfiles) Delete(ino Ino) {
+	o.Lock()
+	defer o.Unlock()
+	if of, ok := o.files[ino]; ok && of.refs <= 0 {
+		delete(o.files, ino)
+	}
+}
+
 func (o *openfiles) find(ino Ino) *openFile {
 	o.Lock()
 	defer o.Unlock()

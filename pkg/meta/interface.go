@@ -91,7 +91,9 @@ const (
 	SetAttrMtimeNow
 	SetAttrCtimeNow
 	SetAttrTier
-	SetAttrFlag = 1 << 15
+	SetAttrLinuxFlags   = 1 << 13
+	SetAttrWindowsFlags = 1 << 14
+	SetAttrFlag         = 1 << 15
 )
 
 const (
@@ -553,10 +555,13 @@ type Meta interface {
 	Clone(ctx Context, srcParentIno, srcIno, dstParentIno Ino, dstName string, cmode uint8, cumask uint16, concurrency uint8, count, total *uint64) syscall.Errno
 	// GetPaths returns all paths of an inode
 	GetPaths(ctx Context, inode Ino) []string
+	// IsUnderRoot reports whether an inode is the mounted root or inside it
+	IsUnderRoot(ctx Context, inode Ino) bool
 	// Check integrity of an absolute path and repair it if asked
 	Check(ctx Context, fpath string, opt *CheckOpt) error
-	// Change root to a directory specified by subdir
-	Chroot(ctx Context, subdir string) syscall.Errno
+	// Change root to a directory specified by subdir; the directory is created
+	// if absent, unless the client is read-only or skipCreate is true
+	Chroot(ctx Context, subdir string, skipCreate bool) syscall.Errno
 	// chroot set the root directory by inode
 	chroot(inode Ino)
 	// Get a copy of the current format
@@ -565,7 +570,8 @@ type Meta interface {
 	// OnMsg add a callback for the given message type.
 	OnMsg(mtype uint32, cb MsgCallback)
 	// OnReload register a callback for any change founded after reloaded.
-	OnReload(func(new *Format))
+	// A callback returning an error is retried on later reloads until it succeeds.
+	OnReload(func(new *Format) error)
 
 	HandleQuota(ctx Context, cmd uint8, qkey string, qtype uint32, quotas map[string]*Quota, strict, repair bool, create bool) error
 	// Triggers a global user group quota scan
@@ -593,7 +599,7 @@ type Meta interface {
 	DeleteTokens(ctx Context, ids []uint32) syscall.Errno
 	ListTokens(ctx Context) (tokens map[uint32][]byte, st syscall.Errno)
 
-	ScanChangelog(ctx Context, last int64, handler func(ver int64, entry string) error) error
+	ScanChangelog(ctx Context, opt *ChangelogScanOption, handler func(ver int64, entry string) error) error
 }
 
 type ScanSlicesOption struct {

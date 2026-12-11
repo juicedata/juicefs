@@ -51,12 +51,8 @@ func ExportRsaPrivateKeyToPem(key *rsa.PrivateKey, passphrase string) string {
 		Bytes: buf,
 	}
 	if passphrase != "" {
-		var err error
 		// nolint:staticcheck
 		block, _ = x509.EncryptPEMBlock(rand.Reader, block.Type, buf, []byte(passphrase), x509.PEMCipherAES256)
-		if err != nil {
-			panic(err)
-		}
 	}
 	privPEM := pem.EncodeToMemory(block)
 	return string(privPEM)
@@ -360,21 +356,4 @@ func (e *encrypted) Put(ctx context.Context, key string, in io.Reader, getters .
 	return e.ObjectStorage.Put(ctx, key, bytes.NewReader(ciphertext), getters...)
 }
 
-func (e *encrypted) InitTiers(init Tiers) error {
-	if o, ok := e.ObjectStorage.(SupportTier); ok {
-		if err := o.InitTiers(init); err != nil {
-			return err
-		}
-	}
-	return nil
-}
-
-func (e *encrypted) GetTier(ctx context.Context) Tier {
-	if o, ok := e.ObjectStorage.(SupportTier); ok {
-		return o.GetTier(ctx)
-	}
-	return Tier{}
-}
-
 var _ ObjectStorage = (*encrypted)(nil)
-var _ SupportTier = (*encrypted)(nil)

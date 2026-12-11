@@ -49,10 +49,15 @@ type Sections struct {
 
 // Status retrieves the status of the filesystem
 func Status(ctx context.Context, m Meta, trash bool, sections *Sections) error {
-	format, err := m.Load(true)
-	if err != nil {
-		return fmt.Errorf("load setting: %v", err)
+	format := m.getBase().getFormat()
+	if format == nil {
+		var err error
+		format, err = m.Load(true)
+		if err != nil {
+			return fmt.Errorf("load setting: %v", err)
+		}
 	}
+	format = format.Clone()
 	format.RemoveSecret()
 
 	sessions, err := m.ListSessions()
@@ -75,7 +80,7 @@ func Status(ctx context.Context, m Meta, trash bool, sections *Sections) error {
 		trashSlicesSpinner := progress.AddDoubleSpinner("Trash Slices")
 		pendingDeletedSlicesSpinner := progress.AddDoubleSpinner("Pending Deleted Slices")
 		err = m.ScanDeletedObject(
-			WrapContext(ctx),
+			WrapWithoutCancel(ctx, 0, 0, []uint32{0}),
 			func(ss []Slice, _ int64) (bool, error) {
 				for _, s := range ss {
 					trashSlicesSpinner.IncrInt64(int64(s.Size))

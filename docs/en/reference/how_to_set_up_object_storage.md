@@ -164,6 +164,7 @@ If you wish to use a storage system that is not listed, feel free to submit a re
 | [Vultr Object Storage](#vultr-object-storage)               | `s3`       |
 | [Cloudflare R2](#r2)                                        | `s3`       |
 | [Bunny Storage](#bunny)                                     | `bunny`    |
+| [Neon Object Storage](#neon)                                | `s3`       |
 | [Alibaba Cloud OSS](#alibaba-cloud-oss)                     | `oss`      |
 | [Tencent Cloud COS](#tencent-cloud-cos)                     | `cos`      |
 | [Huawei Cloud OBS](#huawei-cloud-obs)                       | `obs`      |
@@ -579,6 +580,37 @@ juicefs format \
     myjfs
 ```
 
+### Neon Object Storage {#neon}
+
+[Neon Object Storage](https://neon.com/docs/storage/overview) is S3-compatible object storage that branches together with Neon Postgres, so usage is the same as Amazon S3. Every Neon branch has its own storage endpoint, and a new branch starts with a copy-on-write view of its parent's buckets. Check the [Get started with Object Storage](https://neon.com/docs/storage/get-started) guide to obtain the S3 credentials.
+
+Neon Object Storage only supports path-style requests, so the `--bucket` option format is `https://<branch-endpoint>/<bucket>`. `<branch-endpoint>` is the storage endpoint of the branch, which is the value of `AWS_ENDPOINT_URL_S3` shown in the Console (or written by `neon env pull`), for example `br-cool-darkness-a1b2c3d4.storage.c-1.us-east-2.aws.neon.tech`. The bucket is created automatically if it does not exist. For example:
+
+```shell
+juicefs format \
+    --storage s3 \
+    --bucket https://<branch-endpoint>/<bucket> \
+    --access-key <token-id> \
+    --secret-key <s3-secret-access-key> \
+    ... \
+    myjfs
+```
+
+Do not set `JFS_S3_VHOST_STYLE`, because Neon Object Storage does not accept virtual-hosted-style requests.
+
+For `juicefs sync`, use the URL format `s3://<access-key>:<secret-key>@<branch-endpoint>/<bucket>/<prefix>/`.
+
+:::caution
+If you also use Neon Postgres as the [metadata engine](how_to_set_up_metadata_engine.md#postgresql), creating a Neon branch forks both the metadata and the data of the volume. The metadata on the new branch still points to the parent branch's storage endpoint, so update it to the new branch's endpoint before writing to the volume on that branch:
+
+```shell
+juicefs config "postgres://<user>:<password>@<branch-db-host>/<database>?sslmode=require" \
+    --bucket https://<new-branch-endpoint>/<bucket>
+```
+
+Without this step, writes from the new branch go to the parent's bucket and can overwrite blocks written later by the parent volume, because both copies of the metadata allocate the same slice IDs.
+:::
+
 ### Alibaba Cloud OSS
 
 Please follow [this document](https://www.alibabacloud.com/help/doc-detail/125558.htm) to learn how to get access key and secret key. If you have already created [RAM role](https://www.alibabacloud.com/help/doc-detail/110376.htm) and assigned it to a VM instance, you could omit the options `--access-key` and `--secret-key`.
@@ -931,9 +963,13 @@ The format of `--bucket` option is `<host[,host...]>/<volume_name>`. Please note
 
 [OpenStack Swift](https://github.com/openstack/swift) is a distributed object storage system designed to scale from a single machine to thousands of servers. Swift is optimized for multi-tenancy and high concurrency. Swift is ideal for backups, web and mobile content, and any other unstructured data that can grow without bound.
 
-The `--bucket` option format is `http://<container>.<endpoint>`. A container defines a namespace for objects.
+The `--bucket` option format is `http://<container>.<endpoint>` or `http://<endpoint>/<container>`. A container defines a namespace for objects. Use the second form if the container name contains dots or `@`.
 
-**Currently, JuiceFS only supports [Swift V1 authentication](https://www.swiftstack.com/docs/cookbooks/swift_usage/auth.html).**
+JuiceFS uses [Swift V1 authentication](https://www.swiftstack.com/docs/cookbooks/swift_usage/auth.html) against `<endpoint>/auth/v1.0` by default. To use Keystone V2 or V3 authentication, add the Keystone settings to the `--bucket` query: `auth-url` (required), `auth-version`, `tenant`, `tenant-id`, `domain`, `domain-id`, `tenant-domain`, `tenant-domain-id` and `region`. They are stored with the volume, so every client uses them; OpenStack environment variables such as `OS_AUTH_URL` are not read.
+
+:::note
+The `http://<endpoint>/<container>` form and the Keystone settings require JuiceFS v1.5 or later. Older clients parse such a `--bucket` as `http://<container>.<endpoint>` and ignore the query, so they fail to authenticate. Upgrade every client that accesses the volume first.
+:::
 
 The value of `--access-key` option is username. The value of `--secret-key` option is password. For example:
 
@@ -946,6 +982,20 @@ juicefs format \
     ... \
     myjfs
 ```
+
+For example, [Blomp](https://www.blomp.com) gives each account one container named after its email address and uses Keystone V3:
+
+```bash
+juicefs format \
+    --storage swift \
+    --bucket "https://storage.blomp.com/<email>?auth-url=https://authenticate.blomp.com/v3&auth-version=3&tenant=storage&domain-id=default&tenant-domain-id=default" \
+    --access-key <email> \
+    --secret-key <password> \
+    ... \
+    myjfs
+```
+
+With `juicefs sync`, the container is taken from the host (`swift://<container>.<endpoint>/<prefix>`); add `path-style=true` to put it in the path instead, for example `swift://<access-key>:<secret-key>@<endpoint>/<container>/<prefix>?path-style=true`. The Keystone settings go in the same query. Write any `@` in the container name as `%40`.
 
 ### MinIO
 

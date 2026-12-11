@@ -21,6 +21,7 @@ import io.juicefs.utils.AclTransformation;
 import junit.framework.TestCase;
 import org.apache.commons.io.IOUtils;
 import org.apache.flink.runtime.fs.hdfs.HadoopRecoverableWriter;
+import org.apache.hadoop.HadoopIllegalArgumentException;
 import org.apache.hadoop.conf.Configuration;
 import org.apache.hadoop.fs.*;
 import org.apache.hadoop.fs.permission.*;
@@ -605,6 +606,22 @@ public class JuiceFileSystemTest extends TestCase {
     FSDataOutputStream sou2 = fs.create(src2);
     sou2.write("hello".getBytes());
     sou2.close();
+
+    Path[][] invalidSources = {
+            {trg},
+            {src1, fs.makeQualified(trg)},
+            {src1, fs.makeQualified(src1)}
+    };
+    for (Path[] sources : invalidSources) {
+      try {
+        fs.concat(trg, sources);
+        fail("concat should reject " + Arrays.toString(sources));
+      } catch (HadoopIllegalArgumentException expected) {
+        assertEquals(5, fs.getFileStatus(trg).getLen());
+        assertEquals(5, fs.getFileStatus(src1).getLen());
+      }
+    }
+
     fs.concat(trg, new Path[]{src1, src2});
     FSDataInputStream in = fs.open(trg);
     assertEquals("hellohellohello", IOUtils.toString(in));
@@ -623,6 +640,22 @@ public class JuiceFileSystemTest extends TestCase {
     in = fs.open(emptyFile);
     assertEquals("hello", IOUtils.toString(in));
     in.close();
+
+    Path bufferedTarget = new Path("/tmp/concat_buffered_target");
+    Path bufferedSource = new Path("/tmp/concat_buffered_source");
+    try (FSDataOutputStream targetOut = fs.create(bufferedTarget);
+         FSDataOutputStream sourceOut = fs.create(bufferedSource)) {
+      targetOut.writeBytes("dst");
+      sourceOut.writeBytes("src");
+      // Send both Java buffers to libjfs while its writers are still open.
+      targetOut.flush();
+      sourceOut.flush();
+      fs.concat(bufferedTarget, new Path[]{bufferedSource});
+    }
+    try (FSDataInputStream result = fs.open(bufferedTarget)) {
+      assertEquals("dstsrc", IOUtils.toString(result));
+    }
+    assertFalse(fs.exists(bufferedSource));
   }
 
   public void testList() throws Exception {

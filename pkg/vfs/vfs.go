@@ -122,7 +122,8 @@ type SecurityConfig struct {
 }
 
 type Config struct {
-	Meta                 *meta.Config
+	Meta *meta.Config
+	// Format is the startup snapshot; Meta.GetFormat returns the current one
 	Format               meta.Format
 	Chunk                *chunk.Config
 	Security             *SecurityConfig
@@ -140,6 +141,7 @@ type Config struct {
 	Subdir               string `json:",omitempty"`
 	PrefixInternal       bool
 	HideInternal         bool
+	NoInternal           bool
 	RootSquash           *AnonymousAccount `json:",omitempty"`
 	AllSquash            *AnonymousAccount `json:",omitempty"`
 	NonDefaultPermission bool              `json:",omitempty"`
@@ -174,11 +176,17 @@ var (
 )
 
 func (v *VFS) Lookup(ctx Context, parent Ino, name string) (entry *meta.Entry, err syscall.Errno) {
+	if v.Conf.NoInternal && IsSpecialNode(parent) {
+		return nil, syscall.ENOENT
+	}
 	var inode Ino
 	var attr = &Attr{}
 	if parent == rootID || name == internalNodes[0].name { // 0 is the control file
 		n := getInternalNodeByName(name)
 		if n != nil {
+			if v.Conf.NoInternal && n.inode != ConfigInode {
+				return nil, syscall.ENOENT
+			}
 			entry = &meta.Entry{Inode: n.inode, Attr: n.attr}
 			return
 		}
@@ -204,6 +212,9 @@ func (v *VFS) Lookup(ctx Context, parent Ino, name string) (entry *meta.Entry, e
 }
 
 func (v *VFS) GetAttr(ctx Context, ino Ino, opened uint8) (entry *meta.Entry, err syscall.Errno) {
+	if v.Conf.NoInternal && IsSpecialNode(ino) && ino != ConfigInode {
+		return nil, syscall.ENOENT
+	}
 	if IsSpecialNode(ino) && getInternalNode(ino) != nil {
 		n := getInternalNode(ino)
 		entry = &meta.Entry{Inode: n.inode, Attr: n.attr}
@@ -242,7 +253,7 @@ func (v *VFS) Mknod(ctx Context, parent Ino, name string, mode uint16, cumask ui
 	defer func() {
 		logit(ctx, "mknod", err, "(%d,%s,%s:0%04o,0x%08X):%s", parent, name, smode(mode), mode, rdev, (*Entry)(entry))
 	}()
-	if parent == rootID && IsSpecialName(name) {
+	if isReservedName(parent, name) {
 		err = syscall.EEXIST
 		return
 	}
@@ -291,7 +302,7 @@ func (v *VFS) Mkdir(ctx Context, parent Ino, name string, mode uint16, cumask ui
 	defer func() {
 		logit(ctx, "mkdir", err, "(%d,%s,%s:0%04o):%s", parent, name, smode(mode), mode, (*Entry)(entry))
 	}()
-	if parent == rootID && IsSpecialName(name) {
+	if isReservedName(parent, name) {
 		err = syscall.EEXIST
 		return
 	}
@@ -327,7 +338,7 @@ func (v *VFS) Symlink(ctx Context, path string, parent Ino, name string) (entry 
 	defer func() {
 		logit(ctx, "symlink", err, "(%d,%s,%s):%s", parent, name, path, (*Entry)(entry))
 	}()
-	if parent == rootID && IsSpecialName(name) {
+	if isReservedName(parent, name) {
 		err = syscall.EEXIST
 		return
 	}
@@ -360,7 +371,7 @@ func (v *VFS) Rename(ctx Context, parent Ino, name string, newparent Ino, newnam
 		err = syscall.EPERM
 		return
 	}
-	if newparent == rootID && IsSpecialName(newname) {
+	if isReservedName(newparent, newname) {
 		err = syscall.EPERM
 		return
 	}
@@ -388,7 +399,7 @@ func (v *VFS) Link(ctx Context, ino Ino, newparent Ino, newname string) (entry *
 		err = syscall.EPERM
 		return
 	}
-	if newparent == rootID && IsSpecialName(newname) {
+	if isReservedName(newparent, newname) {
 		err = syscall.EPERM
 		return
 	}
@@ -408,6 +419,9 @@ func (v *VFS) Link(ctx Context, ino Ino, newparent Ino, newname string) (entry *
 
 func (v *VFS) Opendir(ctx Context, ino Ino, flags uint32) (fh uint64, err syscall.Errno) {
 	defer func() { logit(ctx, "opendir", err, "(%d) [fh:%d]", ino, fh) }()
+	if v.Conf.NoInternal && IsSpecialNode(ino) {
+		return 0, syscall.ENOENT
+	}
 	if ctx.CheckPermission() {
 		var mmask uint8 = 0
 		switch flags & (syscall.O_RDONLY | syscall.O_WRONLY | syscall.O_RDWR) {
@@ -452,7 +466,7 @@ func (v *VFS) Readdir(ctx Context, ino Ino, size uint32, off int, fh uint64, plu
 			h.dirHandler = nil
 		}
 		var initEntries []*meta.Entry
-		if ino == rootID && !v.Conf.HideInternal {
+		if ino == rootID && !v.Conf.HideInternal && !v.Conf.NoInternal {
 			for _, node := range internalNodes[1:] {
 				initEntries = append(initEntries, &meta.Entry{
 					Inode: node.inode,
@@ -512,7 +526,7 @@ func (v *VFS) Create(ctx Context, parent Ino, name string, mode uint16, cumask u
 	if doUnlink {
 		name = fmt.Sprintf("tmpfile_%s", uuid.New().String())
 	}
-	if parent == rootID && IsSpecialName(name) {
+	if isReservedName(parent, name) {
 		err = syscall.EEXIST
 		return
 	}
@@ -547,6 +561,9 @@ func (v *VFS) Create(ctx Context, parent Ino, name string, mode uint16, cumask u
 }
 
 func (v *VFS) Open(ctx Context, ino Ino, flags uint32) (entry *meta.Entry, fh uint64, err syscall.Errno) {
+	if v.Conf.NoInternal && IsSpecialNode(ino) && ino != ConfigInode {
+		return nil, 0, syscall.ENOENT
+	}
 	defer func() {
 		if entry != nil {
 			logit(ctx, "open", err, "(%d,%#x) [fh:%d]", ino, flags, fh)
@@ -573,12 +590,7 @@ func (v *VFS) Open(ctx Context, ino Ino, flags uint32) (entry *meta.Entry, fh ui
 		case StatsInode:
 			h.data = CollectMetrics(v.registry)
 		case ConfigInode:
-			v.Conf.Format = v.Meta.GetFormat()
-			if v.UpdateFormat != nil {
-				v.UpdateFormat(&v.Conf.Format)
-			}
-			v.Conf.Format.RemoveSecret()
-			h.data, _ = json.MarshalIndent(v.Conf, "", " ")
+			h.data = v.marshalConf()
 			entry.Attr.Length = uint64(len(h.data))
 		}
 		return
@@ -591,6 +603,18 @@ func (v *VFS) Open(ctx Context, ino Ino, flags uint32) (entry *meta.Entry, fh ui
 		entry = &meta.Entry{Inode: ino, Attr: attr}
 	}
 	return
+}
+
+// marshalConf renders the config with the latest format on a private copy.
+func (v *VFS) marshalConf() []byte {
+	conf := *v.Conf
+	conf.Format = v.Meta.GetFormat()
+	if v.UpdateFormat != nil {
+		v.UpdateFormat(&conf.Format)
+	}
+	conf.Format.RemoveSecret()
+	data, _ := json.MarshalIndent(&conf, "", " ")
+	return data
 }
 
 func (v *VFS) Truncate(ctx Context, ino Ino, size int64, fh uint64, attr *Attr) (err syscall.Errno) {
@@ -614,7 +638,10 @@ func (v *VFS) Truncate(ctx Context, ino Ino, size int64, fh uint64, attr *Attr) 
 			err = syscall.EINTR
 			return
 		}
-		defer func(h *handle) { h.Wunlock() }(h)
+		defer func(h *handle) {
+			h.removeOp(ctx)
+			h.Wunlock()
+		}(h)
 	}
 	_ = v.writer.Flush(ctx, ino)
 	if fh == 0 {
@@ -706,12 +733,7 @@ func (v *VFS) Read(ctx Context, ino Ino, buf []byte, off uint64, fh uint64) (n i
 			case StatsInode:
 				h.data = CollectMetrics(v.registry)
 			case ConfigInode:
-				v.Conf.Format = v.Meta.GetFormat()
-				if v.UpdateFormat != nil {
-					v.UpdateFormat(&v.Conf.Format)
-				}
-				v.Conf.Format.RemoveSecret()
-				h.data, _ = json.MarshalIndent(v.Conf, "", " ")
+				h.data = v.marshalConf()
 			}
 		}
 

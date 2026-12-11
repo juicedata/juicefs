@@ -33,7 +33,6 @@ import (
 	"time"
 
 	"github.com/juicedata/juicefs/pkg/utils"
-	"github.com/redis/go-redis/v9"
 )
 
 const (
@@ -135,6 +134,15 @@ func (qm *queryMap) pop(key string) string {
 	return qm.Get(key)
 }
 
+type errorConverter func(error) (syscall.Errno, bool)
+
+var errorConverters []errorConverter
+
+// registerErrorConverter must only be called during init.
+func registerErrorConverter(convert errorConverter) {
+	errorConverters = append(errorConverters, convert)
+}
+
 func errno(err error) syscall.Errno {
 	if err == nil {
 		return 0
@@ -148,11 +156,10 @@ func errno(err error) syscall.Errno {
 	if eno, ok := err.(syscall.Errno); ok {
 		return eno
 	}
-	if err == redis.Nil {
-		return syscall.ENOENT
-	}
-	if strings.HasPrefix(err.Error(), "OOM") {
-		return syscall.ENOSPC
+	for _, convert := range errorConverters {
+		if eno, ok := convert(err); ok {
+			return eno
+		}
 	}
 	logger.Errorf("error: %s\n%s", err, debug.Stack())
 	return syscall.EIO
@@ -365,6 +372,12 @@ func (m *baseMeta) emptyEntry(ctx Context, parent Ino, name string, inode Ino, s
 }
 
 func (m *baseMeta) Remove(ctx Context, parent Ino, name string, skipTrash bool, numThreads int, count *uint64) syscall.Errno {
+	switch name {
+	case ".":
+		return syscall.EINVAL
+	case "..":
+		return syscall.ENOTEMPTY
+	}
 	parent = m.checkRoot(parent)
 	if st := m.Access(ctx, parent, MODE_MASK_W|MODE_MASK_X, nil); st != 0 {
 		return st
@@ -388,6 +401,9 @@ func (m *baseMeta) Remove(ctx Context, parent Ino, name string, skipTrash bool, 
 		numThreads = 255
 	}
 	logger.Debugf("Start emptyEntry with %d concurrent threads .", numThreads)
+	// emptyDir cancels ctx on failure; keep that within this removal.
+	ctx = WrapWithCancel(ctx, ctx.Pid(), ctx.Uid(), ctx.Gids())
+	defer ctx.Cancel()
 	concurrent := make(chan int, numThreads)
 	return m.emptyEntry(ctx, parent, name, inode, skipTrash, count, concurrent)
 }
@@ -412,7 +428,28 @@ func (m *baseMeta) GetSummary(ctx Context, inode Ino, summary *Summary, recursiv
 	return m.getDirSummary(ctx, inode, summary, recursive, strict, concurrent, nil)
 }
 
+// summaryScanError distinguishes a scan failure from a caller's cancellation cause.
+type summaryScanError struct{ syscall.Errno }
+
 func (m *baseMeta) getDirSummary(ctx Context, inode Ino, summary *Summary, recursive bool, strict bool, concurrent chan struct{}, updateProgress func(count uint64, bytes uint64)) syscall.Errno {
+	scanCtx, cancel := context.WithCancelCause(ctx)
+	defer cancel(nil)
+	ctx = &cancelCauseContext{Context: ctx, ctx: scanCtx, cancel: cancel}
+	st := m.doGetDirSummary(ctx, inode, summary, recursive, strict, concurrent, updateProgress, cancel)
+	if cause, ok := context.Cause(scanCtx).(summaryScanError); ok {
+		return cause.Errno
+	}
+	if ctx.Canceled() {
+		return errno(ctx.Err())
+	}
+	return st
+}
+
+func (m *baseMeta) doGetDirSummary(ctx Context, inode Ino, summary *Summary, recursive bool, strict bool, concurrent chan struct{},
+	updateProgress func(count uint64, bytes uint64), cancel context.CancelCauseFunc) syscall.Errno {
+	if ctx.Canceled() {
+		return syscall.EINTR
+	}
 	var entries []*Entry
 	var err syscall.Errno
 	format := m.getFormat()
@@ -429,10 +466,16 @@ func (m *baseMeta) getDirSummary(ctx Context, inode Ino, summary *Summary, recur
 		if updateProgress != nil {
 			updateProgress(uint64(st.inodes), uint64(st.space))
 		}
+		if ctx.Canceled() {
+			return syscall.EINTR
+		}
 		var attr Attr
 		err = m.en.doGetAttr(ctx, inode, &attr)
 		if err == 0 {
 			if attr.Nlink > 2 {
+				if ctx.Canceled() {
+					return syscall.EINTR
+				}
 				err = m.en.doReaddir(ctx, inode, 0, &entries, -1)
 			} else {
 				atomic.AddUint64(&summary.Files, uint64(st.inodes))
@@ -445,7 +488,13 @@ func (m *baseMeta) getDirSummary(ctx Context, inode Ino, summary *Summary, recur
 
 	var wg sync.WaitGroup
 	defer wg.Wait()
-	var errCh = make(chan syscall.Errno, 1)
+	scanChild := func(inode Ino) syscall.Errno {
+		if st := m.doGetDirSummary(ctx, inode, summary, recursive, strict, concurrent, updateProgress, cancel); st != 0 && st != syscall.ENOENT {
+			cancel(summaryScanError{st})
+			return st
+		}
+		return 0
+	}
 	for _, e := range entries {
 		if e.Attr.Typ == TypeDirectory {
 			atomic.AddUint64(&summary.Dirs, 1)
@@ -464,37 +513,24 @@ func (m *baseMeta) getDirSummary(ctx Context, inode Ino, summary *Summary, recur
 		if e.Attr.Typ != TypeDirectory || !recursive {
 			continue
 		}
-		select {
-		case <-ctx.Done():
+		if ctx.Canceled() {
 			return syscall.EINTR
-		case err := <-errCh:
-			// TODO: cancel others
-			return err
+		}
+		select {
 		case concurrent <- struct{}{}:
 			wg.Add(1)
 			go func(e *Entry) {
 				defer wg.Done()
-				err := m.getDirSummary(ctx, e.Inode, summary, recursive, strict, concurrent, updateProgress)
-				<-concurrent
-				if err != 0 && err != syscall.ENOENT {
-					select {
-					case errCh <- err:
-					default:
-					}
-				}
+				defer func() { <-concurrent }()
+				_ = scanChild(e.Inode)
 			}(e)
 		default:
-			if err := m.getDirSummary(ctx, e.Inode, summary, recursive, strict, concurrent, updateProgress); err != 0 && err != syscall.ENOENT {
-				return err
+			if st := scanChild(e.Inode); st != 0 {
+				return st
 			}
 		}
 	}
-	wg.Wait()
-	select {
-	case err = <-errCh:
-	default:
-	}
-	return err
+	return 0
 }
 
 func (m *baseMeta) GetTreeSummary(ctx Context, root *TreeSummary, depth, topN uint8, strict bool, sortBy TreeSort,
@@ -503,6 +539,7 @@ func (m *baseMeta) GetTreeSummary(ctx Context, root *TreeSummary, depth, topN ui
 	if st := m.GetAttr(ctx, root.Inode, &attr); st != 0 {
 		return st
 	}
+	root.Type = attr.Typ
 	if updateProgress != nil {
 		updateProgress(1, uint64(align4K(0)))
 	}
@@ -620,6 +657,9 @@ func (m *baseMeta) getTreeSummary(ctx Context, tree *TreeSummary, depth, topN ui
 }
 
 func (m *baseMeta) atimeNeedsUpdate(attr *Attr, now time.Time) bool {
+	if m.replay.Load() != nil {
+		return true
+	}
 	return m.conf.AtimeMode != NoAtime && relatimeNeedUpdate(attr, now) ||
 		// update atime only for > 1 second accesses
 		m.conf.AtimeMode == StrictAtime && now.Sub(time.Unix(attr.Atime, int64(attr.Atimensec))) > time.Second

@@ -17,6 +17,7 @@
 package cmd
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"io"
@@ -24,12 +25,16 @@ import (
 	_ "net/http/pprof"
 	"net/url"
 	"os"
+	"os/signal"
 	"path/filepath"
 	"regexp"
 	"runtime"
 	"strconv"
 	"strings"
+	"syscall"
+	"time"
 
+	"github.com/juicedata/juicefs/pkg/fs"
 	"github.com/juicedata/juicefs/pkg/metric"
 	"github.com/juicedata/juicefs/pkg/object"
 	"github.com/juicedata/juicefs/pkg/sync"
@@ -272,6 +277,10 @@ func syncStorageFlags() []cli.Flag {
 			Value: 1,
 			Usage: "list the top N level of directories in parallel",
 		},
+		&cli.StringFlag{
+			Name:  "external-sort-dir",
+			Usage: "directory for external sorting of unordered object listings",
+		},
 		&cli.BoolFlag{
 			Name:  "no-https",
 			Usage: "donot use HTTPS",
@@ -355,6 +364,17 @@ func isFilePath(uri string) bool {
 	return !strings.Contains(uri, ":")
 }
 
+// hasTrailingSlash reports whether the path of a sync URL ends with "/",
+// ignoring any query such as swift's path-style=true or Keystone settings.
+func hasTrailingSlash(uri string) bool {
+	if strings.Contains(uri, "://") {
+		if u, err := url.Parse(uri); err == nil && u.RawQuery != "" {
+			return strings.HasSuffix(u.Path, "/")
+		}
+	}
+	return strings.HasSuffix(uri, "/")
+}
+
 func extractToken(uri string) (string, string) {
 	if submatch := regexp.MustCompile(`^.*:.*:.*(:.*)@.*$`).FindStringSubmatch(uri); len(submatch) == 2 {
 		return strings.ReplaceAll(uri, submatch[1], ""), strings.TrimLeft(submatch[1], ":")
@@ -435,6 +455,24 @@ func createSyncStorage(uri string, conf *sync.Config) (object.ObjectStorage, err
 		// bucket name is part of path
 		endpoint += u.Path
 	}
+	// swift://<container>.<host>/prefix, or swift://<host>/<container>/prefix?path-style=true
+	// for a container whose name contains dots or "@". Keystone settings
+	// (auth-url, ...) are passed through in the query.
+	if name == "swift" {
+		q := u.Query()
+		if pathStyle, _ := strconv.ParseBool(q.Get("path-style")); pathStyle {
+			container, prefix, _ := strings.Cut(strings.TrimPrefix(u.Path, "/"), "/")
+			if container == "" {
+				return nil, fmt.Errorf("path-style swift URL %s has no container", utils.RemovePassword(uri))
+			}
+			endpoint += "/" + url.PathEscape(container)
+			u.Path = "/" + prefix
+		}
+		q.Del("path-style")
+		if len(q) > 0 {
+			endpoint += "?" + q.Encode()
+		}
+	}
 
 	store, err := object.CreateStorage(name, endpoint, accessKey, secretKey, token)
 	if name == "nfs" && err != nil {
@@ -452,14 +490,14 @@ func createSyncStorage(uri string, conf *sync.Config) (object.ObjectStorage, err
 	}
 
 	if conf.Links {
-		if _, ok := store.(object.SupportSymlink); !ok {
+		if _, ok := object.As[object.SupportSymlink](store); !ok {
 			logger.Warnf("storage %q does not support symlink, ignore it", utils.RemovePassword(uri))
 			conf.Links = false
 		}
 	}
 
 	if conf.Perms {
-		if _, ok := store.(object.FileSystem); !ok {
+		if !object.IsFileSystem(store) {
 			logger.Warnf("%q is not a file system, can not preserve permissions", store)
 			conf.Perms = false
 		}
@@ -482,13 +520,14 @@ func createSyncStorage(uri string, conf *sync.Config) (object.ObjectStorage, err
 			store = object.WithPrefix(store, u.Path[1:])
 		}
 	}
-	initStorageTiers(store, object.NewTiers(""))
+	object.InitStorageTiers(store, object.NewTiers(""))
 	return store, nil
 }
 
 func isS3PathType(endpoint string) bool {
 	//localhost[:8080] 127.0.0.1[:8080]  s3.ap-southeast-1.amazonaws.com[:8080] s3-ap-southeast-1.amazonaws.com[:8080]
-	pattern := `^((localhost)|(s3[.-].*\.amazonaws\.com)|((1\d{2}|2[0-4]\d|25[0-5]|[1-9]\d|[1-9])\.((1\d{2}|2[0-4]\d|25[0-5]|[1-9]\d|\d)\.){2}(1\d{2}|2[0-4]\d|25[0-5]|[1-9]\d|\d)))?(:\d*)?$`
+	//br-xxx.storage.c-1.us-east-2.aws.neon.tech (Neon Object Storage only supports path-style)
+	pattern := `^((localhost)|(s3[.-].*\.amazonaws\.com)|([^.]+\.storage\.[^.]+\.[^.]+\.aws\.neon\.tech)|((1\d{2}|2[0-4]\d|25[0-5]|[1-9]\d|[1-9])\.((1\d{2}|2[0-4]\d|25[0-5]|[1-9]\d|\d)\.){2}(1\d{2}|2[0-4]\d|25[0-5]|[1-9]\d|\d)))?(:\d*)?$`
 	return regexp.MustCompile(pattern).MatchString(endpoint)
 }
 
@@ -542,7 +581,9 @@ func doSync(c *cli.Context) error {
 		logger.Warnf("The include option needs to be used with the exclude option, otherwise the result of the current sync may not match your expectations")
 	}
 	config := sync.NewConfigFromCli(c)
-	cliCtx = c
+	object.Register("jfs", func(endpoint, accessKey, secretKey, token string) (object.ObjectStorage, error) {
+		return fs.NewJFS(endpoint, c.String("mountpoint"))
+	})
 	if config.Manager != "" {
 		logger.Debugf("worker process start")
 	}
@@ -562,7 +603,7 @@ func doSync(c *cli.Context) error {
 			dstURL = strings.ReplaceAll(dstURL, "\\", "/")
 		}
 	}
-	if strings.HasSuffix(srcURL, "/") != strings.HasSuffix(dstURL, "/") {
+	if hasTrailingSlash(srcURL) != hasTrailingSlash(dstURL) {
 		logger.Fatalf("SRC and DST should both end with path separator or not!")
 	}
 	src, err := createSyncStorage(srcURL, config)
@@ -578,7 +619,7 @@ func doSync(c *cli.Context) error {
 		object.Shutdown(dst)
 	}()
 	if config.StorageClass != "" {
-		initStorageTiers(dst, object.NewTiers(config.StorageClass))
+		object.InitStorageTiers(dst, object.NewTiers(config.StorageClass))
 	}
 	src, err = wrapSyncEncryptedStore(src, c.String("decrypt-rsa-key"), "JFS_DECRYPT_RSA_PASSPHRASE", "decrypt", c.String("decrypt-algo"))
 	if err != nil {
@@ -613,5 +654,44 @@ func doSync(c *cli.Context) error {
 			metric.RegisterToConsul(c.String("consul"), metricsAddr, metadata)
 		}
 	}
-	return sync.Sync(src, dst, config)
+	signal.Ignore(syscall.SIGPIPE)
+	if config.Manager != "" {
+		return sync.Sync(c.Context, src, dst, config)
+	}
+	ctx, cancel := context.WithCancel(c.Context)
+	defer cancel()
+
+	sigCh := make(chan os.Signal, 2)
+	signal.Notify(sigCh, syscall.SIGINT, syscall.SIGTERM)
+	done := make(chan struct{})
+	defer func() {
+		signal.Stop(sigCh)
+		close(done)
+	}()
+	go func() {
+		var firstSig os.Signal
+		select {
+		case firstSig = <-sigCh:
+			logger.Infof("Received signal %s, cancelling sync...", firstSig)
+			cancel()
+		case <-done:
+			return
+		}
+		first := time.Now()
+		for {
+			select {
+			case sig := <-sigCh:
+				// the same signal may be delivered twice, e.g. by timeout(1) to the process group and relayed by sudo
+				if sig == firstSig && time.Since(first) < time.Second {
+					continue
+				}
+				logger.Warnf("Received signal %s again, exiting immediately", sig)
+				os.Exit(1)
+			case <-done:
+				return
+			}
+		}
+	}()
+
+	return sync.Sync(ctx, src, dst, config)
 }

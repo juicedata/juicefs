@@ -25,6 +25,7 @@ import (
 	"io"
 	"net/http"
 	"os"
+	"slices"
 	"strings"
 	"syscall"
 
@@ -95,30 +96,51 @@ func (hfs *webdavFS) Mkdir(ctx context.Context, name string, perm os.FileMode) e
 	return econv(hfs.fs.Mkdir(hfs.ctx, name, uint16(perm), hfs.umask))
 }
 
+type propfindKey struct{}
+
 func (hfs *webdavFS) OpenFile(ctx context.Context, name string, flag int, perm os.FileMode) (webdav.File, error) {
 	var mode int
-	if flag&(os.O_RDONLY|os.O_RDWR) != 0 {
-		mode |= vfs.MODE_MASK_R
+	switch flag & (os.O_RDONLY | os.O_WRONLY | os.O_RDWR) {
+	case os.O_RDONLY:
+		// PROPFIND opens every listed entry read-only only to get its
+		// properties, which needs no read permission, like stat(2).
+		// Read permission of directories is left to Readdir.
+		if ctx.Value(propfindKey{}) == nil {
+			mode = vfs.MODE_MASK_R
+		}
+	case os.O_WRONLY:
+		mode = vfs.MODE_MASK_W
+	default: // O_RDWR, and the invalid mode 3 so that it is still checked
+		mode = vfs.MODE_MASK_R | vfs.MODE_MASK_W
 	}
-	if flag&(os.O_APPEND|os.O_RDWR|os.O_WRONLY) != 0 {
+	if flag&os.O_APPEND != 0 {
 		mode |= vfs.MODE_MASK_W
 	}
 	if flag&(os.O_EXCL) != 0 {
 		mode |= vfs.MODE_MASK_X
 	}
-	name = strings.TrimRight(name, "/")
+	if trimmed := strings.TrimRight(name, "/"); trimmed != "" {
+		name = trimmed
+	}
 	f, err := hfs.fs.Open(hfs.ctx, name, uint32(mode))
 	if err != 0 {
 		if err == syscall.ENOENT && flag&os.O_CREATE != 0 {
 			f, err = hfs.fs.Create(hfs.ctx, name, uint16(perm), hfs.umask)
 		}
-	} else if flag&os.O_TRUNC != 0 {
-		if errno := hfs.fs.Truncate(hfs.ctx, name, 0); errno != 0 {
-			return nil, errno
+	} else {
+		if f.info.IsDir() && mode&vfs.MODE_MASK_W != 0 {
+			if errno := hfs.fs.m.Access(hfs.ctx, f.inode, uint8(mode), f.info.attr); errno != 0 {
+				return nil, econv(errno)
+			}
 		}
-	} else if flag&os.O_APPEND != 0 {
-		if _, err := f.Seek(hfs.ctx, 0, 2); err != nil {
-			return nil, err
+		if flag&os.O_TRUNC != 0 {
+			if errno := hfs.fs.Truncate(hfs.ctx, name, 0); errno != 0 {
+				return nil, errno
+			}
+		} else if flag&os.O_APPEND != 0 {
+			if _, err := f.Seek(hfs.ctx, 0, 2); err != nil {
+				return nil, err
+			}
 		}
 	}
 	return &davFile{f, hfs.ctx, hfs.fs, hfs.config}, econv(err)
@@ -219,22 +241,22 @@ func (f *davFile) Patch(patches []webdav.Proppatch) ([]webdav.Propstat, error) {
 }
 
 func (f *davFile) Seek(offset int64, whence int) (int64, error) {
-	n, err := f.File.Seek(meta.Background(), offset, whence)
+	n, err := f.File.Seek(f.mctx, offset, whence)
 	return n, econv(err)
 }
 
 func (f *davFile) Read(b []byte) (n int, err error) {
-	n, err = f.File.Read(meta.Background(), b)
+	n, err = f.File.Read(f.mctx, b)
 	return n, econv(err)
 }
 
 func (f *davFile) Write(buf []byte) (n int, err error) {
-	n, err = f.File.Write(meta.Background(), buf)
+	n, err = f.File.Write(f.mctx, buf)
 	return n, econv(err)
 }
 
 func (f *davFile) Readdir(count int) (fi []os.FileInfo, err error) {
-	fi, err = f.File.Readdir(meta.Background(), count)
+	fi, err = f.File.Readdir(f.mctx, count)
 	// skip the first two (. and ..)
 	for len(fi) > 0 && (fi[0].Name() == "." || fi[0].Name() == "..") {
 		fi = fi[1:]
@@ -243,7 +265,7 @@ func (f *davFile) Readdir(count int) (fi []os.FileInfo, err error) {
 }
 
 func (f *davFile) Close() error {
-	return econv(f.File.Close(meta.Background()))
+	return econv(f.File.Close(f.mctx))
 }
 
 type WebdavConfig struct {
@@ -335,11 +357,22 @@ func (h *indexHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	if r.Method == "PROPFIND" {
+		r = r.WithContext(context.WithValue(r.Context(), propfindKey{}, true))
+	}
 	h.Handler.ServeHTTP(w, r)
 }
 
 func newWebdavHandler(fs *FileSystem, config WebdavConfig) http.Handler {
-	ctx := meta.NewContext(uint32(os.Getpid()), uint32(utils.GetCurrentUID()), []uint32{uint32(utils.GetCurrentGID())})
+	gids := []uint32{uint32(utils.GetCurrentGID())}
+	if groups, err := os.Getgroups(); err == nil {
+		for _, g := range groups {
+			if gid := uint32(g); !slices.Contains(gids, gid) {
+				gids = append(gids, gid)
+			}
+		}
+	}
+	ctx := meta.NewContext(uint32(os.Getpid()), uint32(utils.GetCurrentUID()), gids)
 	hfs := &webdavFS{ctx, fs, uint16(utils.GetUmask()), config}
 	srv := &webdav.Handler{
 		FileSystem: hfs,

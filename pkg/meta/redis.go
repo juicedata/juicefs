@@ -34,7 +34,6 @@ import (
 	"net"
 	"net/url"
 	"os"
-	"runtime"
 	"runtime/debug"
 	"sort"
 	"strconv"
@@ -49,6 +48,8 @@ import (
 	aclAPI "github.com/juicedata/juicefs/pkg/acl"
 	"github.com/juicedata/juicefs/pkg/utils"
 	"github.com/pkg/errors"
+	"github.com/prometheus/client_golang/prometheus"
+	"github.com/redis/go-redis/extra/redisprometheus/v9"
 	"github.com/redis/go-redis/v9"
 	"github.com/redis/go-redis/v9/maintnotifications"
 	"golang.org/x/sync/errgroup"
@@ -104,6 +105,17 @@ func init() {
 	Register("redis", newRedisMeta)
 	Register("rediss", newRedisMeta)
 	Register("unix", newRedisMeta)
+	registerErrorConverter(redisErrno)
+}
+
+func redisErrno(err error) (syscall.Errno, bool) {
+	if err == redis.Nil {
+		return syscall.ENOENT, true
+	}
+	if redis.HasErrorPrefix(err, "OOM ") {
+		return syscall.ENOSPC, true
+	}
+	return 0, false
 }
 
 // newRedisMeta return a meta store using Redis.
@@ -295,6 +307,15 @@ func newRedisMeta(driver, addr string, conf *Config) (Meta, error) {
 	return m, nil
 }
 
+func (m *redisMeta) InitMetrics(reg prometheus.Registerer) {
+	m.baseMeta.InitMetrics(reg)
+	if client, ok := m.rdb.(*redis.Client); ok && reg != nil {
+		if err := reg.Register(redisprometheus.NewCollector("", "redis", client)); err != nil {
+			logger.Warnf("Register Redis connection pool metrics: %s", err)
+		}
+	}
+}
+
 func (m *redisMeta) Shutdown() error {
 	m.of.close()
 	if m.cache != nil {
@@ -348,7 +369,9 @@ func (m *redisMeta) doInit(format *Format, force bool) error {
 			// remove dir stats as they are outdated
 			_, err := m.rdb.TxPipelined(ctx, func(pipe redis.Pipeliner) error {
 				pipe.Del(ctx, m.dirUsedInodesKey(), m.dirUsedSpaceKey())
-				m.genLog(ctx, pipe, time.Now(), "INIT_ENABLE_DIRSTATS()")
+				if format.ChangeLog {
+					m.doGenLog(ctx, pipe, time.Now(), "INIT_ENABLE_DIRSTATS()")
+				}
 				return nil
 			})
 			if err != nil {
@@ -360,7 +383,9 @@ func (m *redisMeta) doInit(format *Format, force bool) error {
 			_, err := m.rdb.TxPipelined(ctx, func(pipe redis.Pipeliner) error {
 				pipe.Del(ctx, m.userQuotaKey(), m.userQuotaUsedSpaceKey(), m.userQuotaUsedInodesKey(),
 					m.groupQuotaKey(), m.groupQuotaUsedSpaceKey(), m.groupQuotaUsedInodesKey())
-				m.genLog(ctx, pipe, time.Now(), "INIT_ENABLE_USERGROUPQUOTA()")
+				if format.ChangeLog {
+					m.doGenLog(ctx, pipe, time.Now(), "INIT_ENABLE_USERGROUPQUOTA()")
+				}
 				return nil
 			})
 			if err != nil {
@@ -489,13 +514,15 @@ func (m *redisMeta) incrCounter(name string, value int64) (int64, error) {
 	if !m.getFormat().ChangeLog {
 		v, err = m.rdb.IncrBy(Background(), key, value).Result()
 	} else {
+		var cmd *redis.IntCmd
 		_, err = m.rdb.TxPipelined(Background(), func(pipe redis.Pipeliner) error {
-			v, err = m.rdb.IncrBy(Background(), key, value).Result()
-			if err == nil {
-				m.genLog(Background(), pipe, time.Now(), "INCR_COUNTER(%s,%d)", logEncode2(name), value)
-			}
-			return err
+			cmd = pipe.IncrBy(Background(), key, value)
+			m.genLog(Background(), pipe, time.Now(), "INCR_COUNTER(%s,%d)", logEncode2(name), value)
+			return nil
 		})
+		if err == nil {
+			v = cmd.Val()
+		}
 	}
 
 	if name == "nextInode" || name == "nextChunk" {
@@ -547,14 +574,18 @@ func (m *redisMeta) getSession(sid string, detail bool) (*Session, error) {
 	}
 	s.Sid, _ = strconv.ParseUint(sid, 10, 64)
 	if detail {
-		inodes, err := m.rdb.SMembers(ctx, m.sustained(s.Sid)).Result()
+		key := m.sustained(s.Sid)
+		inodes, err := m.rdb.SMembers(ctx, key).Result()
 		if err != nil {
 			return nil, fmt.Errorf("SMembers %s: %s", sid, err)
 		}
 		s.Sustained = make([]Ino, 0, len(inodes))
 		for _, sinode := range inodes {
-			inode, _ := strconv.ParseUint(sinode, 10, 64)
-			s.Sustained = append(s.Sustained, Ino(inode))
+			inode, err := parseSustainedInode(key, sinode)
+			if err != nil {
+				return nil, err
+			}
+			s.Sustained = append(s.Sustained, inode)
 		}
 
 		locks, err := m.rdb.SMembers(ctx, m.lockedKey(s.Sid)).Result()
@@ -648,6 +679,14 @@ func (m *redisMeta) ListSessions() ([]*Session, error) {
 
 func (m *redisMeta) sustained(sid uint64) string {
 	return m.prefix + "session" + strconv.FormatUint(sid, 10)
+}
+
+func parseSustainedInode(key, member string) (Ino, error) {
+	inode, err := strconv.ParseUint(member, 10, 64)
+	if err != nil || inode == 0 {
+		return 0, fmt.Errorf("invalid sustained inode %q in %s", member, key)
+	}
+	return Ino(inode), nil
 }
 
 func (m *redisMeta) lockedKey(sid uint64) string {
@@ -865,12 +904,12 @@ func (m *redisMeta) doScanSustainedInodes(ctx Context, fn func(uid, gid uint32, 
 				continue
 			}
 			for _, sinode := range inodes {
-				ino, err := strconv.ParseInt(sinode, 10, 64)
+				ino, err := parseSustainedInode(key, sinode)
 				if err != nil {
-					logger.Warnf("invalid sustained: %s->%s", key, sinode)
+					logger.Warnf("%s", err)
 					continue
 				}
-				inoKeys = append(inoKeys, m.inodeKey(Ino(ino)))
+				inoKeys = append(inoKeys, m.inodeKey(ino))
 			}
 		}
 		return nil
@@ -977,11 +1016,16 @@ func (m *redisMeta) doLookup(ctx Context, parent Ino, name string, inode *Ino, a
 		entryTerm = m.cache.entryTerm(parent)
 		if entry, ok := m.cache.entryCache.Get(cacheKey); ok {
 			if entry.term >= entryTerm && !entry.isMark() {
-				*inode = entry.ino
-				if attr != nil {
-					*attr = entry.Attr
+				if attr == nil {
+					*inode = entry.ino
+					return 0
 				}
-				return 0
+				// served from the inode cache if possible
+				if buf, err := m.rdb.Get(ctx, m.inodeKey(entry.ino)).Bytes(); err == nil {
+					*inode = entry.ino
+					m.parseAttr(buf, attr)
+					return 0
+				}
 			}
 		}
 		m.cache.entryCache.AddIf(cacheKey, &cachedEntry{term: entryTerm}, func(oldEntry *cachedEntry, exists bool) bool {
@@ -1017,7 +1061,6 @@ func (m *redisMeta) doLookup(ctx Context, parent Ino, name string, inode *Ino, a
 		m.of.Update(foundIno, attr)
 		if m.cache != nil {
 			ce := &cachedEntry{ino: foundIno, term: entryTerm}
-			m.parseAttr(encodedAttr, &ce.Attr)
 			_, _ = m.cache.entryCache.AddIf(cacheKey, ce, func(oldEntry *cachedEntry, exists bool) bool {
 				return exists && oldEntry.isMark() && oldEntry.term == entryTerm && m.cache.entryTerm(parent) == entryTerm
 			})
@@ -1216,7 +1259,7 @@ func (m *redisMeta) doTruncate(ctx Context, inode Ino, flags uint8, length uint6
 		}
 		delta.length = int64(length) - int64(t.Length)
 		delta.space = align4K(length) - align4K(t.Length)
-		if err := m.checkQuota(ctx, delta.space, 0, t.Uid, t.Gid, m.getParents(ctx, tx, inode, t.Parent)...); err != 0 {
+		if err := m.checkQuota(ctx, delta.space, 0, t.Uid, t.Gid, m.getParents(ctx, tx, inode, t.Parent, t.Nlink)...); err != 0 {
 			return err
 		}
 		var zeroChunks []uint32
@@ -1254,7 +1297,7 @@ func (m *redisMeta) doTruncate(ctx Context, inode Ino, flags uint8, length uint6
 		}
 		oldLength := t.Length
 		t.Length = length
-		now := time.Now()
+		now := m.now()
 		t.Mtime = now.Unix()
 		t.Mtimensec = uint32(now.Nanosecond())
 		t.Ctime = now.Unix()
@@ -1316,11 +1359,11 @@ func (m *redisMeta) doFallocate(ctx Context, inode Ino, mode uint8, off uint64, 
 		old := t.Length
 		delta.length = int64(length) - int64(old)
 		delta.space = align4K(length) - align4K(old)
-		if err := m.checkQuota(ctx, delta.space, 0, t.Uid, t.Gid, m.getParents(ctx, tx, inode, t.Parent)...); err != 0 {
+		if err := m.checkQuota(ctx, delta.space, 0, t.Uid, t.Gid, m.getParents(ctx, tx, inode, t.Parent, t.Nlink)...); err != 0 {
 			return err
 		}
 		t.Length = length
-		now := time.Now()
+		now := m.now()
 		t.Mtime = now.Unix()
 		t.Mtimensec = uint32(now.Nanosecond())
 		t.Ctime = now.Unix()
@@ -1329,19 +1372,22 @@ func (m *redisMeta) doFallocate(ctx Context, inode Ino, mode uint8, off uint64, 
 			pipe.Set(ctx, m.inodeKey(inode), m.marshal(&t), 0)
 			if mode&(fallocZeroRange|fallocPunchHole) != 0 && off < old {
 				off, size := off, size
-				if off+size > old {
+				if size > old-off {
 					size = old - off
 				}
 				for size > 0 {
 					indx := uint32(off / ChunkSize)
-					coff := off % ChunkSize
-					l := size
-					if coff+size > ChunkSize {
+					coff := uint32(off % ChunkSize)
+					l := uint32(ChunkSize)
+					if size < ChunkSize {
+						l = uint32(size)
+					}
+					if l > ChunkSize-coff {
 						l = ChunkSize - coff
 					}
-					pipe.RPush(ctx, m.chunkKey(inode, indx), marshalSlice(uint32(coff), 0, 0, 0, uint32(l)))
-					off += l
-					size -= l
+					pipe.RPush(ctx, m.chunkKey(inode, indx), marshalSlice(coff, 0, 0, 0, l))
+					off += uint64(l)
+					size -= uint64(l)
 				}
 			}
 			pipe.IncrBy(ctx, m.usedSpaceKey(), align4K(length)-align4K(old))
@@ -1369,7 +1415,7 @@ func (m *redisMeta) doSetAttr(ctx Context, inode Ino, set uint16, sugidclearmode
 		if cur.Parent > TrashInode {
 			return syscall.EPERM
 		}
-		now := time.Now()
+		now := m.now()
 
 		rule, err := m.getACL(ctx, tx, cur.AccessACL)
 		if err != nil {
@@ -1448,6 +1494,24 @@ func (m *redisMeta) doReadlink(ctx Context, inode Ino, noatime bool) (atime int6
 	return
 }
 
+// A nonzero return value must be written to nextTrash in the creation pipeline.
+func (m *redisMeta) nextTrashInode(ctx Context, tx *redis.Tx, inode *Ino) (int64, error) {
+	if m.replay.Load() != nil {
+		current, err := tx.Get(ctx, m.nextTrashKey()).Int64()
+		if err != nil && err != redis.Nil {
+			return 0, err
+		}
+		if next := int64(*inode - TrashInode); current < next {
+			return next, nil
+		}
+	} else if next, err := tx.Incr(ctx, m.nextTrashKey()).Result(); err != nil { // Some inode will be wasted if conflict happens
+		return 0, err
+	} else {
+		*inode = TrashInode + Ino(next)
+	}
+	return 0, nil
+}
+
 func (m *redisMeta) doMknod(ctx Context, parent Ino, name string, _type uint8, mode, cumask uint16, path string, inode *Ino, attr *Attr) syscall.Errno {
 	return errno(m.txn(ctx, func(tx *redis.Tx) error {
 		var pattr Attr
@@ -1502,11 +1566,11 @@ func (m *redisMeta) doMknod(ctx Context, parent Ino, name string, _type uint8, m
 				*inode = foundIno
 			}
 			return syscall.EEXIST
-		} else if parent == TrashInode {
-			if next, err := tx.Incr(ctx, m.nextTrashKey()).Result(); err != nil { // Some inode will be wasted if conflict happens
+		}
+		var nextTrash int64
+		if parent == TrashInode {
+			if nextTrash, err = m.nextTrashInode(ctx, tx, inode); err != nil {
 				return err
-			} else {
-				*inode = TrashInode + Ino(next)
 			}
 		}
 		mode &= 07777
@@ -1543,13 +1607,13 @@ func (m *redisMeta) doMknod(ctx Context, parent Ino, name string, _type uint8, m
 		attr.Tier = pattr.Tier
 
 		var updateParent bool
-		now := time.Now()
+		now := m.now()
 		if parent != TrashInode {
 			if _type == TypeDirectory {
 				pattr.Nlink++
 				updateParent = true
 			}
-			if updateParent || now.Sub(time.Unix(pattr.Mtime, int64(pattr.Mtimensec))) >= m.conf.SkipDirMtime {
+			if updateParent = m.shouldUpdateParent(parent, updateParent || now.Sub(time.Unix(pattr.Mtime, int64(pattr.Mtimensec))) >= m.conf.SkipDirMtime); updateParent {
 				pattr.Mtime = now.Unix()
 				pattr.Mtimensec = uint32(now.Nanosecond())
 				pattr.Ctime = now.Unix()
@@ -1567,6 +1631,9 @@ func (m *redisMeta) doMknod(ctx Context, parent Ino, name string, _type uint8, m
 		attr.Mode = m.inheritMode(ctx, _type, pattr.Gid, pattr.Mode, attr.Mode)
 
 		_, err = tx.TxPipelined(ctx, func(pipe redis.Pipeliner) error {
+			if nextTrash > 0 {
+				pipe.Set(ctx, m.nextTrashKey(), nextTrash, 0)
+			}
 			pipe.Set(ctx, m.inodeKey(*inode), m.marshal(attr), 0)
 			if updateParent {
 				pipe.Set(ctx, m.inodeKey(parent), m.marshal(&pattr), 0)
@@ -1583,11 +1650,7 @@ func (m *redisMeta) doMknod(ctx Context, parent Ino, name string, _type uint8, m
 			}
 			pipe.IncrBy(ctx, m.usedSpaceKey(), align4K(0))
 			pipe.Incr(ctx, m.totalInodesKey())
-			behavior := ctx.Value(CtxKey("behavior"))
-			if behavior == nil {
-				behavior = runtime.GOOS
-			}
-			m.genLog(ctx, pipe, now, "CREATE(%d,%s,%d,%d,%d,%d,%d,%s,%s,%t,%d,%d):%d", parent, logEncode2(name), ctx.Uid(), ctx.Gid(), _type, mode, cumask, logEncode2(path), behavior, updateParent, attr.Rdev, attr.Mode, *inode)
+			m.genLog(ctx, pipe, now, "CREATE(%d,%s,%d,%d,%d,%d,%d,%s,%s,%t,%d,%d):%d", parent, logEncode2(name), ctx.Uid(), ctx.Gid(), _type, mode, cumask, logEncode2(path), clientBehavior(ctx), updateParent, attr.Rdev, attr.Mode, *inode)
 			return nil
 		})
 		return err
@@ -1606,6 +1669,10 @@ func (m *redisMeta) genLog(ctx Context, pipe redis.Pipeliner, ts time.Time, op s
 	if !m.getFormat().ChangeLog {
 		return
 	}
+	m.doGenLog(ctx, pipe, ts, op, args...)
+}
+
+func (m *redisMeta) doGenLog(ctx Context, pipe redis.Pipeliner, ts time.Time, op string, args ...any) {
 	op = fmt.Sprintf(op, args...)
 	ns := ts.UnixNano()
 	log := fmt.Sprintf("%d.%09d|%s|(%d,%d)", ns/1e9, ns%1e9, op, m.sid, m.getTxnId())
@@ -1613,9 +1680,14 @@ func (m *redisMeta) genLog(ctx Context, pipe redis.Pipeliner, ts time.Time, op s
 	pipe.Incr(ctx, m.txnLastLog())
 }
 
-func (m *redisMeta) ScanChangelog(ctx Context, last int64, handler func(ver int64, entry string) error) error {
+func (m *redisMeta) changelogScanStart(version int64) uint64 {
+	return uint64(version) + 1
+}
+
+func (m *redisMeta) ScanChangelog(ctx Context, opt *ChangelogScanOption, handler func(ver int64, entry string) error) error {
 	var firstV int64
 	var cursor int64
+	last := opt.From
 	if last == 0 {
 		err := m.rdb.Get(ctx, m.txnLastLog()).Scan(&last)
 		if err != nil && err != redis.Nil {
@@ -1681,6 +1753,9 @@ func (m *redisMeta) ScanChangelog(ctx Context, last int64, handler func(ver int6
 		}
 		cursor += int64(len(logs))
 		if len(logs) == 0 {
+			if !opt.Follow {
+				return nil
+			}
 			time.Sleep(time.Millisecond * 100)
 		}
 	}
@@ -1804,8 +1879,8 @@ func (m *redisMeta) doUnlink(ctx Context, parent Ino, name string, attr *Attr, s
 			return syscall.EPERM
 		}
 		var updateParent bool
-		now := time.Now()
-		if !parent.IsTrash() && now.Sub(time.Unix(pattr.Mtime, int64(pattr.Mtimensec))) >= m.conf.SkipDirMtime {
+		now := m.now()
+		if updateParent = m.shouldUpdateParent(parent, !parent.IsTrash() && now.Sub(time.Unix(pattr.Mtime, int64(pattr.Mtimensec))) >= m.conf.SkipDirMtime); updateParent {
 			pattr.Mtime = now.Unix()
 			pattr.Mtimensec = uint32(now.Nanosecond())
 			pattr.Ctime = now.Unix()
@@ -1832,8 +1907,8 @@ func (m *redisMeta) doUnlink(ctx Context, parent Ino, name string, attr *Attr, s
 			attr.Ctimensec = uint32(now.Nanosecond())
 			if trash == 0 {
 				attr.Nlink--
-				if _type == TypeFile && attr.Nlink == 0 && m.sid > 0 {
-					opened = m.of.IsOpen(inode)
+				if _type == TypeFile && attr.Nlink == 0 && m.sessionID() > 0 {
+					opened = m.isOpen(inode)
 				}
 			} else if attr.Parent > 0 {
 				attr.Parent = trash
@@ -1868,7 +1943,7 @@ func (m *redisMeta) doUnlink(ctx Context, parent Ino, name string, attr *Attr, s
 				case TypeFile:
 					if opened {
 						pipe.Set(ctx, m.inodeKey(inode), m.marshal(attr), 0)
-						pipe.SAdd(ctx, m.sustained(m.sid), strconv.Itoa(int(inode)))
+						pipe.SAdd(ctx, m.sustained(m.sessionID()), inode.String())
 					} else {
 						pipe.ZAdd(ctx, m.delfiles(), redis.Z{Score: float64(now.Unix()), Member: m.toDelete(inode, attr.Length)})
 						pipe.Del(ctx, m.inodeKey(inode))
@@ -1885,7 +1960,9 @@ func (m *redisMeta) doUnlink(ctx Context, parent Ino, name string, attr *Attr, s
 					pipe.IncrBy(ctx, m.usedSpaceKey(), newSpace)
 					pipe.Decr(ctx, m.totalInodesKey())
 				}
-				pipe.Del(ctx, m.xattrKey(inode))
+				if !opened { // an open file keeps its xattrs until doDeleteSustainedInode
+					pipe.Del(ctx, m.xattrKey(inode))
+				}
 				if attr.Parent == 0 {
 					pipe.Del(ctx, m.parentKey(inode))
 				}
@@ -1982,7 +2059,7 @@ func (m *redisMeta) doBatchUnlink(ctx Context, parent Ino, entries []*Entry, del
 
 			entryKey := m.entryKey(parent)
 			entryInfos = make([]*entryInfo, 0, len(batch))
-			now := time.Now()
+			now := m.now()
 			enames := make([]string, 0, len(batch))
 			for _, entry := range batch {
 				enames = append(enames, string(entry.Name))
@@ -2099,15 +2176,15 @@ func (m *redisMeta) doBatchUnlink(ctx Context, parent Ino, entries []*Entry, del
 			for _, info := range entryInfos {
 				if info.attr != nil && info.trash == 0 && info.attr.Nlink == 0 && info.typ == TypeFile {
 					opened := false
-					if m.sid > 0 {
-						opened = m.of.IsOpen(info.inode)
+					if m.sessionID() > 0 {
+						opened = m.isOpen(info.inode)
 					}
 					delNodes[info.inode] = &dNode{opened, info.attr.Length}
 				}
 			}
 
 			var updateParent bool
-			if !parent.IsTrash() && now.Sub(time.Unix(pattr.Mtime, int64(pattr.Mtimensec))) >= m.conf.SkipDirMtime {
+			if updateParent = m.shouldUpdateParent(parent, !parent.IsTrash() && now.Sub(time.Unix(pattr.Mtime, int64(pattr.Mtimensec))) >= m.conf.SkipDirMtime); updateParent {
 				pattr.Mtime = now.Unix()
 				pattr.Mtimensec = uint32(now.Nanosecond())
 				pattr.Ctime = now.Unix()
@@ -2154,14 +2231,16 @@ func (m *redisMeta) doBatchUnlink(ctx Context, parent Ino, entries []*Entry, del
 						}
 						inodes[info.inode] = info.attr
 					} else {
+						dnode := delNodes[info.inode]
+						opened := dnode != nil && dnode.opened
 						switch info.typ {
 						case TypeFile:
-							if dnode, ok := delNodes[info.inode]; ok && dnode.opened {
+							if opened {
 								if inodes == nil {
 									inodes = make(map[Ino]*Attr)
 								}
 								inodes[info.inode] = info.attr
-								sustained = append(sustained, strconv.Itoa(int(info.inode)))
+								sustained = append(sustained, info.inode.String())
 							} else {
 								delfiles = append(delfiles, redis.Z{
 									Score:  float64(nowUnix),
@@ -2195,7 +2274,9 @@ func (m *redisMeta) doBatchUnlink(ctx Context, parent Ino, entries []*Entry, del
 								Inodes: -1,
 							})
 						}
-						keys = append(keys, m.xattrKey(info.inode))
+						if !opened {
+							keys = append(keys, m.xattrKey(info.inode))
+						}
 						if info.attr.Parent == 0 {
 							keys = append(keys, m.parentKey(info.inode))
 						}
@@ -2246,7 +2327,7 @@ func (m *redisMeta) doBatchUnlink(ctx Context, parent Ino, entries []*Entry, del
 					pipe.Set(ctx, m.inodeKey(inode), m.marshal(attr), 0)
 				}
 				if len(sustained) > 0 {
-					pipe.SAdd(ctx, m.sustained(m.sid), sustained...)
+					pipe.SAdd(ctx, m.sustained(m.sessionID()), sustained...)
 				}
 				if len(delfiles) > 0 {
 					pipe.ZAdd(ctx, m.delfiles(), delfiles...)
@@ -2354,7 +2435,7 @@ func (m *redisMeta) doRmdir(ctx Context, parent Ino, name string, pinode *Ino, o
 		if !ignoreAttrFlags(ctx) && ((pattr.Flags&FlagAppend) != 0 || (pattr.Flags&FlagImmutable) != 0) {
 			return syscall.EPERM
 		}
-		now := time.Now()
+		now := m.now()
 		pattr.Nlink--
 		pattr.Mtime = now.Unix()
 		pattr.Mtimensec = uint32(now.Nanosecond())
@@ -2451,6 +2532,7 @@ func (m *redisMeta) doRename(ctx Context, parentSrc Ino, nameSrc string, parentD
 		opened = false
 		dino, dtyp = 0, 0
 		tattr = Attr{}
+		*tInode, *tAttr = 0, Attr{}
 		newSpace, newInode = 0, 0
 		buf, err := tx.HGet(ctx, m.entryKey(parentSrc), nameSrc).Bytes()
 		if err == redis.Nil && m.conf.CaseInsensi {
@@ -2503,9 +2585,6 @@ func (m *redisMeta) doRename(ctx Context, parentSrc Ino, nameSrc string, parentD
 		if err := tx.Watch(ctx, keys...).Err(); err != nil {
 			return err
 		}
-		if dino > 0 && ino == dino {
-			return errno(nil)
-		}
 
 		keys = []string{m.inodeKey(parentSrc), m.inodeKey(parentDst), m.inodeKey(ino)}
 		if dino > 0 {
@@ -2548,6 +2627,16 @@ func (m *redisMeta) doRename(ctx Context, parentSrc Ino, nameSrc string, parentD
 			ctx.Uid() != iattr.Uid && (ctx.Uid() != sattr.Uid || iattr.Typ == TypeDirectory) {
 			return syscall.EACCES
 		}
+		if dino > 0 && ino == dino {
+			if inode != nil {
+				*inode = ino
+			}
+			if attr != nil {
+				*attr = iattr
+			}
+			*tInode = dino
+			return errno(nil)
+		}
 		if dino > 0 && !exchange {
 			if ctx.Uid() != 0 && sattr.Mode&01000 != 0 && ctx.Uid() != sattr.Uid && ctx.Uid() != iattr.Uid {
 				return syscall.EACCES
@@ -2559,7 +2648,7 @@ func (m *redisMeta) doRename(ctx Context, parentSrc Ino, nameSrc string, parentD
 		}
 
 		var supdate, dupdate bool
-		now := time.Now()
+		now := m.now()
 		if dino > 0 {
 			if rs[3] == nil {
 				logger.Warnf("no attribute for inode %d (%d, %s)", dino, parentDst, nameDst)
@@ -2606,8 +2695,8 @@ func (m *redisMeta) doRename(ctx Context, parentSrc Ino, nameSrc string, parentD
 				} else {
 					if trash == 0 {
 						tattr.Nlink--
-						if dtyp == TypeFile && tattr.Nlink == 0 && m.sid > 0 {
-							opened = m.of.IsOpen(dino)
+						if dtyp == TypeFile && tattr.Nlink == 0 && m.sessionID() > 0 {
+							opened = m.isOpen(dino)
 						}
 					} else if tattr.Parent > 0 {
 						tattr.Parent = trash
@@ -2650,14 +2739,14 @@ func (m *redisMeta) doRename(ctx Context, parentSrc Ino, nameSrc string, parentD
 				iattr.Parent = parentDst
 			}
 		}
-		if supdate || now.Sub(time.Unix(sattr.Mtime, int64(sattr.Mtimensec))) >= m.conf.SkipDirMtime {
+		if supdate = m.shouldUpdateParent(parentSrc, supdate || now.Sub(time.Unix(sattr.Mtime, int64(sattr.Mtimensec))) >= m.conf.SkipDirMtime); supdate {
 			sattr.Mtime = now.Unix()
 			sattr.Mtimensec = uint32(now.Nanosecond())
 			sattr.Ctime = now.Unix()
 			sattr.Ctimensec = uint32(now.Nanosecond())
 			supdate = true
 		}
-		if dupdate || now.Sub(time.Unix(dattr.Mtime, int64(dattr.Mtimensec))) >= m.conf.SkipDirMtime {
+		if dupdate = m.shouldUpdateParent(parentDst, dupdate || now.Sub(time.Unix(dattr.Mtime, int64(dattr.Mtimensec))) >= m.conf.SkipDirMtime); dupdate {
 			dattr.Mtime = now.Unix()
 			dattr.Mtimensec = uint32(now.Nanosecond())
 			dattr.Ctime = now.Unix()
@@ -2677,6 +2766,7 @@ func (m *redisMeta) doRename(ctx Context, parentSrc Ino, nameSrc string, parentD
 			*tAttr = tattr
 		}
 
+		supdate = parentSrc != parentDst && !parentSrc.IsTrash() && supdate
 		_, err = tx.TxPipelined(ctx, func(pipe redis.Pipeliner) error {
 			if exchange { // dbuf, tattr are valid
 				pipe.Set(ctx, m.inodeKey(dino), m.marshal(&tattr), 0)
@@ -2708,7 +2798,7 @@ func (m *redisMeta) doRename(ctx Context, parentSrc Ino, nameSrc string, parentD
 						if dtyp == TypeFile {
 							if opened {
 								pipe.Set(ctx, m.inodeKey(dino), m.marshal(&tattr), 0)
-								pipe.SAdd(ctx, m.sustained(m.sid), strconv.Itoa(int(dino)))
+								pipe.SAdd(ctx, m.sustained(m.sessionID()), dino.String())
 							} else {
 								pipe.ZAdd(ctx, m.delfiles(), redis.Z{Score: float64(now.Unix()), Member: m.toDelete(dino, tattr.Length)})
 								pipe.Del(ctx, m.inodeKey(dino))
@@ -2725,7 +2815,9 @@ func (m *redisMeta) doRename(ctx Context, parentSrc Ino, nameSrc string, parentD
 							pipe.IncrBy(ctx, m.usedSpaceKey(), newSpace)
 							pipe.Decr(ctx, m.totalInodesKey())
 						}
-						pipe.Del(ctx, m.xattrKey(dino))
+						if !opened {
+							pipe.Del(ctx, m.xattrKey(dino))
+						}
 						if tattr.Parent == 0 {
 							pipe.Del(ctx, m.parentKey(dino))
 						}
@@ -2739,7 +2831,7 @@ func (m *redisMeta) doRename(ctx Context, parentSrc Ino, nameSrc string, parentD
 				}
 			}
 			if parentDst != parentSrc {
-				if !parentSrc.IsTrash() && supdate {
+				if supdate {
 					pipe.Set(ctx, m.inodeKey(parentSrc), m.marshal(&sattr), 0)
 				}
 				if iattr.Parent == 0 {
@@ -2752,7 +2844,7 @@ func (m *redisMeta) doRename(ctx Context, parentSrc Ino, nameSrc string, parentD
 			if dupdate {
 				pipe.Set(ctx, m.inodeKey(parentDst), m.marshal(&dattr), 0)
 			}
-			m.genLog(ctx, pipe, now, "MOVE(%d,%s,%d,%s,%d,%d,%d,%t):%d", parentSrc, logEncode2(nameSrc), parentDst, logEncode2(nameDst), flags, dino, trash, opened, ino)
+			m.genLog(ctx, pipe, now, "MOVE(%d,%s,%d,%s,%d,%d,%d,%t,%t,%t):%d", parentSrc, logEncode2(nameSrc), parentDst, logEncode2(nameDst), flags, dino, trash, opened, supdate, dupdate, ino)
 			return nil
 		})
 		return err
@@ -2804,8 +2896,8 @@ func (m *redisMeta) doLink(ctx Context, inode, parent Ino, name string, attr *At
 			return syscall.EPERM
 		}
 		var updateParent bool
-		now := time.Now()
-		if now.Sub(time.Unix(pattr.Mtime, int64(pattr.Mtimensec))) >= m.conf.SkipDirMtime {
+		now := m.now()
+		if updateParent = m.shouldUpdateParent(parent, now.Sub(time.Unix(pattr.Mtime, int64(pattr.Mtimensec))) >= m.conf.SkipDirMtime); updateParent {
 			pattr.Mtime = now.Unix()
 			pattr.Mtimensec = uint32(now.Nanosecond())
 			pattr.Ctime = now.Unix()
@@ -2820,7 +2912,13 @@ func (m *redisMeta) doLink(ctx Context, inode, parent Ino, name string, attr *At
 			return syscall.EPERM
 		}
 		oldParent := iattr.Parent
-		iattr.Parent = 0
+		// an open inode with no links left (O_TMPFILE) becomes a plain single-parent file
+		unlinked := iattr.Nlink == 0
+		if unlinked {
+			iattr.Parent = parent
+		} else {
+			iattr.Parent = 0
+		}
 		iattr.Ctime = now.Unix()
 		iattr.Ctimensec = uint32(now.Nanosecond())
 		iattr.Nlink++
@@ -2840,10 +2938,14 @@ func (m *redisMeta) doLink(ctx Context, inode, parent Ino, name string, attr *At
 				pipe.Set(ctx, m.inodeKey(parent), m.marshal(&pattr), 0)
 			}
 			pipe.Set(ctx, m.inodeKey(inode), m.marshal(&iattr), 0)
-			if oldParent > 0 {
-				pipe.HIncrBy(ctx, m.parentKey(inode), oldParent.String(), 1)
+			if unlinked {
+				pipe.SRem(ctx, m.sustained(m.sessionID()), inode.String())
+			} else {
+				if oldParent > 0 {
+					pipe.HIncrBy(ctx, m.parentKey(inode), oldParent.String(), 1)
+				}
+				pipe.HIncrBy(ctx, m.parentKey(inode), parent.String(), 1)
 			}
-			pipe.HIncrBy(ctx, m.parentKey(inode), parent.String(), 1)
 			m.genLog(ctx, pipe, now, "LINK(%d,%d,%s,%t):%d", inode, parent, logEncode2(name), updateParent, iattr.Nlink)
 			return nil
 		})
@@ -2854,7 +2956,7 @@ func (m *redisMeta) doLink(ctx Context, inode, parent Ino, name string, attr *At
 	}, m.inodeKey(parent), m.entryKey(parent), m.inodeKey(inode)))
 }
 
-func (m *redisMeta) fillAttr(ctx Context, es []*Entry) error {
+func (m *redisMeta) fillAttr(ctx context.Context, es []*Entry) error {
 	if len(es) == 0 {
 		return nil
 	}
@@ -2913,30 +3015,23 @@ func (m *redisMeta) doReaddir(ctx Context, inode Ino, plus uint8, entries *[]*En
 		if nEntries <= batchSize {
 			err = m.fillAttr(ctx, *entries)
 		} else {
-			indexCh := make(chan []*Entry, 10)
-			var wg sync.WaitGroup
-			for i := 0; i < 2; i++ {
-				wg.Add(1)
-				go func() {
-					defer wg.Done()
-					for es := range indexCh {
-						e := m.fillAttr(ctx, es)
-						if e != nil {
-							err = e
-							break
-						}
-					}
-				}()
-			}
+			group, batchCtx := errgroup.WithContext(ctx)
+			group.SetLimit(2)
 			for i := 0; i < nEntries; i += batchSize {
-				if i+batchSize > nEntries {
-					indexCh <- (*entries)[i:]
-				} else {
-					indexCh <- (*entries)[i : i+batchSize]
+				if err = batchCtx.Err(); err != nil {
+					break
 				}
+				batch := (*entries)[i:min(i+batchSize, nEntries)]
+				group.Go(func() error {
+					if err := batchCtx.Err(); err != nil {
+						return err
+					}
+					return m.fillAttr(batchCtx, batch)
+				})
 			}
-			close(indexCh)
-			wg.Wait()
+			if batchErr := group.Wait(); batchErr != nil {
+				err = batchErr
+			}
 		}
 		if err != nil {
 			return errno(err)
@@ -2987,8 +3082,16 @@ func (m *redisMeta) doCleanStaleSession(sid uint64) error {
 	key = m.sustained(sid)
 	if inodes, err := m.rdb.SMembers(ctx, key).Result(); err == nil {
 		for _, sinode := range inodes {
-			inode, _ := strconv.ParseUint(sinode, 10, 64)
-			if err = m.doDeleteSustainedInode(sid, Ino(inode)); err != nil {
+			inode, err := parseSustainedInode(key, sinode)
+			if err != nil {
+				logger.Warnf("%s", err)
+				if err := m.rdb.SRem(ctx, key, sinode).Err(); err != nil {
+					logger.Warnf("SRem %s %q: %s", key, sinode, err)
+					fail = true
+				}
+				continue
+			}
+			if err := m.doDeleteSustainedInode(ctx, sid, inode); err != nil {
 				logger.Warnf("Delete sustained inode %d of sid %d: %s", inode, sid, err)
 				fail = true
 			}
@@ -3071,10 +3174,10 @@ func (m *redisMeta) doRefreshSession() error {
 	return err
 }
 
-func (m *redisMeta) doDeleteSustainedInode(sid uint64, inode Ino) error {
+func (m *redisMeta) doDeleteSustainedInode(ctx Context, sid uint64, inode Ino) error {
 	var attr Attr
-	var ctx = Background()
 	var newSpace int64
+	member := inode.String()
 	err := m.txn(ctx, func(tx *redis.Tx) error {
 		newSpace = 0
 		a, err := tx.Get(ctx, m.inodeKey(inode)).Bytes()
@@ -3085,14 +3188,29 @@ func (m *redisMeta) doDeleteSustainedInode(sid uint64, inode Ino) error {
 			return err
 		}
 		m.parseAttr(a, &attr)
+		// linked again since the unlink (O_TMPFILE and linkat): keep the node, drop the hold.
+		// sid 0 holds nothing; it comes from cleanupLeakedInodes, which deletes an unreachable inode anyway.
+		if attr.Nlink > 0 && sid > 0 {
+			held, err := tx.SIsMember(ctx, m.sustained(sid), member).Result()
+			if err != nil || !held {
+				return err
+			}
+			_, err = tx.TxPipelined(ctx, func(pipe redis.Pipeliner) error {
+				pipe.SRem(ctx, m.sustained(sid), member)
+				m.genLog(ctx, pipe, m.now(), "DELSUSTAINED(%d,%d)", sid, inode)
+				return nil
+			})
+			return err
+		}
 		newSpace = -align4K(attr.Length)
 		_, err = tx.TxPipelined(ctx, func(pipe redis.Pipeliner) error {
-			pipe.ZAdd(ctx, m.delfiles(), redis.Z{Score: float64(time.Now().Unix()), Member: m.toDelete(inode, attr.Length)})
+			pipe.ZAdd(ctx, m.delfiles(), redis.Z{Score: float64(m.now().Unix()), Member: m.toDelete(inode, attr.Length)})
 			pipe.Del(ctx, m.inodeKey(inode))
+			pipe.Del(ctx, m.xattrKey(inode))
 			pipe.IncrBy(ctx, m.usedSpaceKey(), newSpace)
 			pipe.Decr(ctx, m.totalInodesKey())
-			pipe.SRem(ctx, m.sustained(sid), strconv.Itoa(int(inode)))
-			m.genLog(ctx, pipe, time.Now(), "DELSUSTAINED(%d,%d)", sid, inode)
+			pipe.SRem(ctx, m.sustained(sid), member)
+			m.genLog(ctx, pipe, m.now(), "DELSUSTAINED(%d,%d)", sid, inode)
 			return nil
 		})
 		return err
@@ -3166,10 +3284,10 @@ func (m *redisMeta) doWrite(ctx Context, inode Ino, indx uint32, off uint32, sli
 			delta.space = align4K(newleng) - align4K(attr.Length)
 			attr.Length = newleng
 		}
-		if err := m.checkQuota(ctx, delta.space, 0, attr.Uid, attr.Gid, m.getParents(ctx, tx, inode, attr.Parent)...); err != 0 {
+		if err := m.checkQuota(ctx, delta.space, 0, attr.Uid, attr.Gid, m.getParents(ctx, tx, inode, attr.Parent, attr.Nlink)...); err != 0 {
 			return err
 		}
-		now := time.Now()
+		now := m.now()
 		attr.Mtime = mtime.Unix()
 		attr.Mtimensec = uint32(mtime.Nanosecond())
 		attr.Ctime = now.Unix()
@@ -3243,10 +3361,10 @@ func (m *redisMeta) CopyFileRange(ctx Context, fin Ino, offIn uint64, fout Ino, 
 			newSpace = align4K(newleng) - align4K(attr.Length)
 			attr.Length = newleng
 		}
-		if err := m.checkQuota(ctx, newSpace, 0, attr.Uid, attr.Gid, m.getParents(ctx, tx, fout, attr.Parent)...); err != 0 {
+		if err := m.checkQuota(ctx, newSpace, 0, attr.Uid, attr.Gid, m.getParents(ctx, tx, fout, attr.Parent, attr.Nlink)...); err != 0 {
 			return err
 		}
-		now := time.Now()
+		now := m.now()
 		attr.Mtime = now.Unix()
 		attr.Mtimensec = uint32(now.Nanosecond())
 		attr.Ctime = now.Unix()
@@ -3328,13 +3446,16 @@ func (m *redisMeta) CopyFileRange(ctx Context, fin Ino, offIn uint64, fout Ino, 
 		return err
 	}, m.inodeKey(fout), m.inodeKey(fin))
 	if err == nil {
-		m.updateParentStat(ctx, fout, attr.Parent, newLength, newSpace)
+		m.updateParentStat(ctx, fout, attr.Parent, attr.Nlink, newLength, newSpace)
 		m.updateUserGroupStat(ctx, attr.Uid, attr.Gid, newSpace, 0)
 	}
 	return errno(err)
 }
 
-func (m *redisMeta) getParents(ctx Context, tx *redis.Tx, inode, parent Ino) []Ino {
+func (m *redisMeta) getParents(ctx Context, tx *redis.Tx, inode, parent Ino, nlink uint32) []Ino {
+	if nlink == 0 { // an open file without links belongs to no directory
+		return nil
+	}
 	if parent > 0 {
 		return []Ino{parent}
 	}
@@ -3912,9 +4033,12 @@ func (m *redisMeta) cleanupLeakedInodes(delete bool) {
 	cutoff := time.Now().Add(time.Hour * -1)
 	prefix := len(m.prefix)
 
-	_ = m.scan(ctx, "d[0-9]*", func(keys []string) error {
+	if err := m.scan(ctx, "d[0-9]*", func(keys []string) error {
 		for _, key := range keys {
-			ino, _ := strconv.Atoi(key[prefix+1:])
+			ino, err := strconv.ParseUint(key[prefix+1:], 10, 64)
+			if err != nil {
+				return fmt.Errorf("invalid directory key %q: %w", key, err)
+			}
 			var entries []*Entry
 			eno := m.doReaddir(ctx, Ino(ino), 0, &entries, 0)
 			if eno != syscall.ENOENT && eno != 0 {
@@ -3926,8 +4050,31 @@ func (m *redisMeta) cleanupLeakedInodes(delete bool) {
 			}
 		}
 		return nil
-	})
-	_ = m.scan(ctx, "i*", func(keys []string) error {
+	}); err != nil {
+		logger.Warnf("Skip cleaning up leaked inodes: scan directories: %s", err)
+		return
+	}
+	if err := m.scan(ctx, "session[0-9]*", func(keys []string) error {
+		for _, key := range keys {
+			inodes, err := m.rdb.SMembers(ctx, key).Result()
+			if err != nil {
+				logger.Errorf("SMembers %s: %s", key, err)
+				return err
+			}
+			for _, s := range inodes {
+				ino, err := parseSustainedInode(key, s)
+				if err != nil {
+					return err
+				}
+				foundInodes[ino] = struct{}{}
+			}
+		}
+		return nil
+	}); err != nil {
+		logger.Warnf("Skip cleaning up leaked inodes: scan sustained inodes: %s", err)
+		return
+	}
+	_ = m.scan(ctx, "i[0-9]*", func(keys []string) error {
 		values, err := m.rdb.MGet(ctx, keys...).Result()
 		if err != nil {
 			logger.Warnf("mget inodes: %s", err)
@@ -3937,13 +4084,17 @@ func (m *redisMeta) cleanupLeakedInodes(delete bool) {
 			if v == nil {
 				continue
 			}
+			ino, err := strconv.ParseUint(keys[i][prefix+1:], 10, 64)
+			if err != nil {
+				logger.Warnf("invalid inode key %q: %s", keys[i], err)
+				continue
+			}
 			var attr Attr
 			m.parseAttr([]byte(v.(string)), &attr)
-			ino, _ := strconv.Atoi(keys[i][prefix+1:])
 			if _, ok := foundInodes[Ino(ino)]; !ok && time.Unix(attr.Ctime, 0).Before(cutoff) {
 				logger.Infof("found dangling inode: %s %+v", keys[i], attr)
 				if delete {
-					err = m.doDeleteSustainedInode(0, Ino(ino))
+					err = m.doDeleteSustainedInode(ctx, 0, Ino(ino))
 					if err != nil {
 						logger.Errorf("delete leaked inode %d : %s", ino, err)
 					}
@@ -4386,8 +4537,7 @@ func (m *redisMeta) doSetXattr(ctx Context, inode Ino, name string, value []byte
 func (m *redisMeta) doRemoveXattr(ctx Context, inode Ino, name string) syscall.Errno {
 	inodeKey := m.inodeKey(inode)
 	xattrKey := m.xattrKey(inode)
-	var n int64
-	err := m.txn(ctx, func(tx *redis.Tx) error {
+	return errno(m.txn(ctx, func(tx *redis.Tx) error {
 		exists, err := tx.Exists(ctx, inodeKey).Result()
 		if err != nil {
 			return err
@@ -4395,25 +4545,20 @@ func (m *redisMeta) doRemoveXattr(ctx Context, inode Ino, name string) syscall.E
 		if exists == 0 {
 			return syscall.ENOENT
 		}
-		cmd, err := tx.TxPipelined(ctx, func(pipe redis.Pipeliner) error {
+		ok, err := tx.HExists(ctx, xattrKey, name).Result()
+		if err != nil {
+			return err
+		}
+		if !ok {
+			return ENOATTR
+		}
+		_, err = tx.TxPipelined(ctx, func(pipe redis.Pipeliner) error {
 			pipe.HDel(ctx, xattrKey, name)
 			m.genLog(ctx, pipe, time.Now(), "REMOVEXATTR(%d,%s)", inode, logEncode2(name))
 			return nil
 		})
-		if err == nil && len(cmd) > 0 {
-			if delCmd, ok := cmd[0].(*redis.IntCmd); ok {
-				n, _ = delCmd.Result()
-			}
-		}
 		return err
-	}, inodeKey, xattrKey)
-	if err != nil {
-		return errno(err)
-	} else if n == 0 {
-		return ENOATTR
-	} else {
-		return 0
-	}
+	}, inodeKey, xattrKey))
 }
 
 type quotaKeys struct {
@@ -4535,6 +4680,9 @@ func (m *redisMeta) doDelQuota(ctx Context, qtype uint32, key uint64) error {
 	if err != nil {
 		return err
 	}
+	if m.conf.ReadOnly {
+		return syscall.EROFS
+	}
 
 	field := strconv.FormatUint(key, 10)
 	_, err = m.rdb.TxPipelined(ctx, func(pipe redis.Pipeliner) error {
@@ -4634,21 +4782,51 @@ func (m *redisMeta) doLoadQuotas(ctx Context) (map[uint64]*Quota, map[uint64]*Qu
 }
 
 func (m *redisMeta) doFlushQuotas(ctx Context, quotas []*iQuota) error {
-	_, err := m.rdb.TxPipelined(ctx, func(pipe redis.Pipeliner) error {
-		for _, q := range quotas {
-			config, err := m.getQuotaKeys(q.qtype)
-			if err != nil {
-				return err
-			}
-
-			key := strconv.FormatUint(q.qkey, 10)
-			pipe.HSetNX(ctx, config.quotaKey, key, m.packQuota(-1, -1))
-			pipe.HIncrBy(ctx, config.usedSpaceKey, key, q.quota.newSpace)
-			pipe.HIncrBy(ctx, config.usedInodesKey, key, q.quota.newInodes)
+	var dirFields []string
+	for _, q := range quotas {
+		if q.qtype == DirQuotaType {
+			dirFields = append(dirFields, strconv.FormatUint(q.qkey, 10))
 		}
-		return nil
-	})
-	return err
+	}
+	flush := func(rdb redis.Cmdable, exists map[string]bool) error {
+		_, err := rdb.TxPipelined(ctx, func(pipe redis.Pipeliner) error {
+			for _, q := range quotas {
+				config, err := m.getQuotaKeys(q.qtype)
+				if err != nil {
+					return err
+				}
+
+				key := strconv.FormatUint(q.qkey, 10)
+				if q.qtype == DirQuotaType {
+					// the directory or its quota was removed, drop the pending usage like SQL and TKV do
+					if !exists[key] {
+						continue
+					}
+				} else {
+					pipe.HSetNX(ctx, config.quotaKey, key, m.packQuota(-1, -1))
+				}
+				pipe.HIncrBy(ctx, config.usedSpaceKey, key, q.quota.newSpace)
+				pipe.HIncrBy(ctx, config.usedInodesKey, key, q.quota.newInodes)
+			}
+			return nil
+		})
+		return err
+	}
+	if len(dirFields) == 0 {
+		return flush(m.rdb, nil)
+	}
+	// watch the dir quota hash so that a concurrent rmdir/rename/quota delete restarts the flush
+	return m.txn(ctx, func(tx *redis.Tx) error {
+		vals, err := tx.HMGet(ctx, m.dirQuotaKey(), dirFields...).Result()
+		if err != nil {
+			return err
+		}
+		exists := make(map[string]bool, len(dirFields))
+		for i, v := range vals {
+			exists[dirFields[i]] = v != nil
+		}
+		return flush(tx, exists)
+	}, m.dirQuotaKey())
 }
 
 func (m *redisMeta) cleanUgUsage(ctx Context, qtype uint32) error {
@@ -4658,6 +4836,9 @@ func (m *redisMeta) cleanUgUsage(ctx Context, qtype uint32) error {
 	config, err := m.getQuotaKeys(qtype)
 	if err != nil {
 		return err
+	}
+	if m.conf.ReadOnly {
+		return syscall.EROFS
 	}
 	return m.hscan(ctx, config.quotaKey, func(keys []string) error {
 		_, err := m.rdb.TxPipelined(ctx, func(pipe redis.Pipeliner) error {
@@ -5034,16 +5215,19 @@ func (m *redisMeta) DumpMeta(w io.Writer, root Ino, threads int, keepSecret, fas
 	sessions := make([]*DumpedSustained, 0, len(keys))
 	for _, k := range keys {
 		sid, _ := strconv.ParseUint(k, 10, 64)
-		var ss []string
-		ss, err = m.rdb.SMembers(ctx, m.sustained(sid)).Result()
+		key := m.sustained(sid)
+		ss, err := m.rdb.SMembers(ctx, key).Result()
 		if err != nil {
 			return err
 		}
 		if len(ss) > 0 {
 			inodes := make([]Ino, 0, len(ss))
 			for _, s := range ss {
-				inode, _ := strconv.ParseUint(s, 10, 64)
-				inodes = append(inodes, Ino(inode))
+				inode, err := parseSustainedInode(key, s)
+				if err != nil {
+					return err
+				}
+				inodes = append(inodes, inode)
 			}
 			sessions = append(sessions, &DumpedSustained{sid, inodes})
 		}
@@ -5057,7 +5241,7 @@ func (m *redisMeta) DumpMeta(w io.Writer, root Ino, threads int, keepSecret, fas
 	groupQuotas := m.loadQuotasForDump(ctx, m.groupQuotaKey())
 
 	dm := &DumpedMeta{
-		Setting: *m.getFormat(),
+		Setting: m.GetFormat(),
 		Counters: &DumpedCounters{
 			UsedSpace:     cs[0],
 			UsedInodes:    cs[1],
@@ -5074,10 +5258,7 @@ func (m *redisMeta) DumpMeta(w io.Writer, root Ino, threads int, keepSecret, fas
 		GroupQuotas: groupQuotas,
 	}
 	root = m.checkRoot(root)
-	if root != RootInode {
-		dm.UserQuotas = nil
-		dm.GroupQuotas = nil
-	}
+	scopeSubdirDump(dm, root, m.dumpParent(ctx))
 	if !keepSecret && dm.Setting.SecretKey != "" {
 		dm.Setting.SecretKey = "removed"
 		logger.Warnf("Secret key is removed for the sake of safety")
@@ -5374,7 +5555,7 @@ func (m *redisMeta) doCloneEntry(ctx Context, srcIno Ino, parent Ino, name strin
 			return eno
 		}
 		attr.Parent = parent
-		now := time.Now()
+		now := m.now()
 		if cmode&CLONE_MODE_PRESERVE_ATTR == 0 {
 			attr.Uid = ctx.Uid()
 			attr.Gid = ctx.Gid()
@@ -5426,7 +5607,7 @@ func (m *redisMeta) doCloneEntry(ctx Context, srcIno Ino, parent Ino, name strin
 				p.HMSet(ctx, m.xattrKey(ino), srcXattr)
 			}
 			if top && attr.Typ == TypeDirectory {
-				p.ZAdd(ctx, m.detachedNodes(), redis.Z{Member: ino.String(), Score: float64(time.Now().Unix())})
+				p.ZAdd(ctx, m.detachedNodes(), redis.Z{Member: ino.String(), Score: float64(now.Unix())})
 			} else {
 				p.HSet(ctx, m.entryKey(parent), name, m.packEntry(attr.Typ, ino))
 				if top {
@@ -5440,13 +5621,11 @@ func (m *redisMeta) doCloneEntry(ctx Context, srcIno Ino, parent Ino, name strin
 
 			switch attr.Typ {
 			case TypeDirectory:
-				sfield := srcIno.String()
+				// the cloned entries are counted as they are cloned
 				field := ino.String()
-				if v, err := tx.HGet(ctx, m.dirUsedInodesKey(), sfield).Result(); err == nil {
-					p.HSet(ctx, m.dirUsedInodesKey(), field, v)
-					p.HSet(ctx, m.dirDataLengthKey(), field, tx.HGet(ctx, m.dirDataLengthKey(), sfield).Val())
-					p.HSet(ctx, m.dirUsedSpaceKey(), field, tx.HGet(ctx, m.dirUsedSpaceKey(), sfield).Val())
-				}
+				p.HSet(ctx, m.dirUsedInodesKey(), field, "0")
+				p.HSet(ctx, m.dirDataLengthKey(), field, "0")
+				p.HSet(ctx, m.dirUsedSpaceKey(), field, "0")
 			case TypeFile:
 				// copy chunks
 				if attr.Length != 0 {
@@ -5562,7 +5741,7 @@ func (m *redisMeta) doBatchClone(ctx Context, srcParent Ino, dstParent Ino, entr
 
 		var batchResult batchCloneResult
 		err := m.txn(ctx, func(tx *redis.Tx) error {
-			now := time.Now()
+			now := m.now()
 			var pattr Attr
 			pval, err := tx.Get(ctx, m.inodeKey(dstParent)).Bytes()
 			if err == redis.Nil {
@@ -5826,7 +6005,9 @@ func (m *redisMeta) doCleanupDetachedNode(ctx Context, ino Ino) syscall.Errno {
 		return errno(err)
 	}
 	rmConcurrent := make(chan int, backgroundDeleteThreads)
-	if eno := m.emptyDir(withIgnoredAttrFlags(ctx), ino, true, nil, rmConcurrent); eno != 0 {
+	rmCtx := WrapWithCancel(ctx, ctx.Pid(), ctx.Uid(), ctx.Gids()) // emptyDir cancels it on failure
+	defer rmCtx.Cancel()
+	if eno := m.emptyDir(withIgnoredAttrFlags(rmCtx), ino, true, nil, rmConcurrent); eno != 0 {
 		return eno
 	}
 	m.updateStats(-align4K(0), -1)
@@ -5886,7 +6067,7 @@ func (m *redisMeta) doAttachDirNode(ctx Context, parent Ino, dstIno Ino, name st
 		_, err = tx.TxPipelined(ctx, func(p redis.Pipeliner) error {
 			p.HSet(ctx, m.entryKey(parent), name, m.packEntry(TypeDirectory, dstIno))
 			pattr.Nlink++
-			now := time.Now()
+			now := m.now()
 			pattr.Mtime = now.Unix()
 			pattr.Mtimensec = uint32(now.Nanosecond())
 			pattr.Ctime = now.Unix()
@@ -5943,41 +6124,13 @@ func (m *redisMeta) doSetFacl(ctx Context, ino Ino, aclType uint8, rule *aclAPI.
 		}
 
 		oriACL, oriMode := getAttrACLId(attr, aclType), attr.Mode
-
-		// https://github.com/torvalds/linux/blob/480e035fc4c714fb5536e64ab9db04fedc89e910/fs/fuse/acl.c#L143-L151
-		// TODO: check linux capabilities
-		if ctx.Uid() != 0 && !inGroup(ctx, attr.Gid) {
-			// clear sgid
-			attr.Mode &= 05777
+		if err := m.mergeFacl(ctx, attr, aclType, rule, func(r *aclAPI.Rule) (uint32, error) {
+			return m.insertACL(ctx, tx, r)
+		}); err != nil {
+			return err
 		}
-
-		if rule.IsEmpty() {
-			// remove acl
-			setAttrACLId(attr, aclType, aclAPI.None)
-		} else if rule.IsMinimal() && aclType == aclAPI.TypeAccess {
-			// remove acl
-			setAttrACLId(attr, aclType, aclAPI.None)
-			// set mode
-			attr.Mode &= 07000
-			attr.Mode |= ((rule.Owner & 7) << 6) | ((rule.Group & 7) << 3) | (rule.Other & 7)
-		} else {
-			rule.InheritPerms(attr.Mode)
-			aclId, err := m.insertACL(ctx, tx, rule)
-			if err != nil {
-				return err
-			}
-			setAttrACLId(attr, aclType, aclId)
-
-			// set mode
-			if aclType == aclAPI.TypeAccess {
-				attr.Mode &= 07000
-				attr.Mode |= ((rule.Owner & 7) << 6) | ((rule.Mask & 7) << 3) | (rule.Other & 7)
-			}
-		}
-
-		// update attr
 		if oriACL != getAttrACLId(attr, aclType) || oriMode != attr.Mode {
-			now := time.Now()
+			now := m.now()
 			attr.Ctime = now.Unix()
 			attr.Ctimensec = uint32(now.Nanosecond())
 			_, err = tx.TxPipelined(ctx, func(pipe redis.Pipeliner) error {
@@ -6041,6 +6194,16 @@ func (m *redisMeta) getACL(ctx Context, tx *redis.Tx, id uint32) (*aclAPI.Rule, 
 	rule.Decode(val)
 	m.aclCache.Put(id, rule)
 	return rule, nil
+}
+
+func (m *redisMeta) doInsertACL(ctx Context, rule *aclAPI.Rule) (uint32, error) {
+	var id uint32
+	err := m.txn(ctx, func(tx *redis.Tx) error {
+		var err error
+		id, err = m.insertACL(ctx, tx, rule)
+		return err
+	}, m.aclKey())
+	return id, err
 }
 
 func (m *redisMeta) insertACL(ctx Context, tx *redis.Tx, rule *aclAPI.Rule) (uint32, error) {
@@ -6123,13 +6286,17 @@ func (m *redisMeta) loadDumpedACLs(ctx Context) error {
 
 func (m *redisMeta) doStoreToken(ctx Context, token []byte) (id uint32, st syscall.Errno) {
 	err := m.txn(ctx, func(tx *redis.Tx) error {
-		newId, err := m.incrCounter(krbTokenCounter, 1)
-		if err != nil {
-			return err
+		newId := m.tokenID()
+		if newId == 0 {
+			v, err := m.incrCounter(krbTokenCounter, 1)
+			if err != nil {
+				return err
+			}
+			newId = uint32(v)
 		}
-		_, err = tx.TxPipelined(ctx, func(pipe redis.Pipeliner) error {
+		_, err := tx.TxPipelined(ctx, func(pipe redis.Pipeliner) error {
 			pipe.HSet(ctx, m.krbTokenKey(), strconv.FormatUint(uint64(newId), 10), token)
-			id = uint32(newId)
+			id = newId
 			m.genLog(ctx, pipe, time.Now(), "STORETOKEN(%d,%s)", id, logEncode(token))
 			return nil
 		})

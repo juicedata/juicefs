@@ -49,6 +49,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"net"
 	"net/http"
 	_ "net/http/pprof"
@@ -59,11 +60,11 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 	"unsafe"
 
-	"github.com/juicedata/juicefs/cmd"
 	"github.com/juicedata/juicefs/pkg/acl"
 	"github.com/juicedata/juicefs/pkg/chunk"
 	"github.com/juicedata/juicefs/pkg/fs"
@@ -85,17 +86,11 @@ var (
 	openFiles  = make(map[int32]*fwrapper)
 	nextHandle = int32(1)
 
-	fslock        sync.Mutex
-	handlers            = make(map[int64]*wrapper)
-	nextFsHandle  int64 = 0
-	activefs            = make(map[fsKey][]*wrapper)
-	logger              = utils.GetLogger("juicefs")
-	bOnce         sync.Once
-	bridges       []*Bridge
-	pOnce         sync.Once
-	pushers       []*push.Pusher
-	rOnce         sync.Once
-	remoteWriters []*RemoteWriter
+	fslock       sync.Mutex
+	handlers           = make(map[int64]*wrapper)
+	nextFsHandle int64 = 0
+	activefs           = make(map[fsKey][]*wrapper)
+	logger             = utils.GetLogger("juicefs")
 
 	userGroupCache = make(map[string]map[string][]string) // name -> (user -> groups)
 
@@ -197,10 +192,13 @@ type wrapper struct {
 	volname    string
 	ctx        meta.Context
 	m          *mapping
+	pushers    []*metricsPusher
 	user       string
+	initGroups []string
 	superuser  string
 	supergroup string
 	conf       javaConf
+	cached     bool // retained in activefs after terminate=0 without a live handle
 }
 
 type logWriter struct {
@@ -270,7 +268,7 @@ func (w *wrapper) isSuperuser(name string, groups []string) bool {
 	}
 	sg := w.getSuperGroup()
 	for _, g := range groups {
-		if g == sg {
+		if sg != "" && g == sg {
 			return true
 		}
 	}
@@ -285,7 +283,7 @@ func (w *wrapper) lookupUid(name string) uint32 {
 }
 
 func (w *wrapper) lookupGid(group string) uint32 {
-	if group == w.supergroup {
+	if group == w.conf.RootGroup {
 		return 0
 	}
 	return uint32(w.m.lookupGroup(group))
@@ -308,11 +306,20 @@ func (w *wrapper) uid2name(uid uint32) string {
 }
 
 func (w *wrapper) gid2name(gid uint32) string {
-	group := w.supergroup
+	group := w.conf.RootGroup
 	if gid > 0 {
 		group = w.m.lookupGroupID(gid)
 	}
 	return group
+}
+
+// currentGroups returns the cached groups of the handle's user, or its initial groups.
+// The caller must hold fslock.
+func (w *wrapper) currentGroups() []string {
+	if gs := userGroupCache[w.volname][w.user]; gs != nil {
+		return gs
+	}
+	return w.initGroups
 }
 
 type fwrapper struct {
@@ -352,7 +359,9 @@ type javaConf struct {
 	BackupMeta          string `json:"backupMeta"`
 	BackupSkipTrash     bool   `json:"backupSkipTrash"`
 	Heartbeat           string `json:"heartbeat"`
+	SessionTimeout      string `json:"sessionTimeout"`
 	CacheDir            string `json:"cacheDir"`
+	CacheMode           string `json:"cacheMode"`
 	CacheSize           string `json:"cacheSize"`
 	CacheItems          int64  `json:"cacheItems"`
 	FreeSpace           string `json:"freeSpace"`
@@ -392,6 +401,7 @@ type javaConf struct {
 	PushRemoteWriteAuth string `json:"pushRemoteWriteAuth"`
 	GuidMask            string `json:"guidMask"`
 	Caller              int    `json:"caller"`
+	RootGroup           string `json:"rootGroup"` // Group name mapped to GID 0.
 	Subdir              string `json:"subdir"`
 
 	AuthMethod string `json:"authMethod,omitempty"`
@@ -404,22 +414,37 @@ func cleanConf(conf javaConf) javaConf {
 	conf.AuthMethod = ""
 	conf.RealUser = ""
 	conf.SuperFS = false
+	conf.RootGroup = ""
 	return conf
 }
 
-func getOrCreate(name, user, groups, superuser, supergroup string, conf javaConf, f func() *fs.FileSystem) int64 {
+func parseCacheMode(s string) os.FileMode {
+	if s == "" {
+		return 0644
+	}
+	cm, err := strconv.ParseUint(s, 8, 32)
+	if err != nil || cm == 0 || cm > 0777 {
+		logger.Warnf("Invalid cache-mode %q, using default value 0644", s)
+		return 0644
+	}
+	return os.FileMode(cm)
+}
+
+func getOrCreate(name, user, groups, superuser, supergroup string, conf javaConf, f func() (*fs.FileSystem, []*metricsPusher)) int64 {
 	fslock.Lock()
 	defer fslock.Unlock()
 	key := fsKey{name: name, conf: cleanConf(conf)}
 	ws := activefs[key]
 	var jfs *fs.FileSystem
 	var m *mapping
+	var pushers []*metricsPusher
 	if len(ws) > 0 {
 		jfs = ws[0].FileSystem
 		m = ws[0].m
+		pushers = ws[0].pushers
 	} else {
 		m = newMapping(name)
-		jfs = f()
+		jfs, pushers = f()
 		if jfs == nil {
 			return 0
 		}
@@ -429,26 +454,49 @@ func getOrCreate(name, user, groups, superuser, supergroup string, conf javaConf
 			logger.Errorf("invalid configuration: %s", err)
 			return 0
 		}
+		for _, p := range pushers {
+			p.start()
+		}
 		logger.Infof("JuiceFileSystem created for user:%s groups:%s", user, groups)
 	}
-	w := &wrapper{jfs, name, nil, m, user, superuser, supergroup, conf}
+	if conf.RootGroup == "" {
+		conf.RootGroup = supergroup
+	}
+	w := &wrapper{
+		FileSystem: jfs,
+		volname:    name,
+		m:          m,
+		pushers:    pushers,
+		user:       user,
+		initGroups: strings.Split(groups, ","),
+		superuser:  superuser,
+		supergroup: supergroup,
+		conf:       conf,
+	}
 	if formats[name] != nil && formats[name].KerbConf != "" {
 		if _, ok := superuserChangedCb[name]; !ok {
-			jfs.Meta().OnReload(func(format *meta.Format) {
+			jfs.Meta().OnReload(func(format *meta.Format) error {
+				fslock.Lock()
+				defer fslock.Unlock()
 				kerb.loadConf(name, format.KerbConf, jfs)
-				updateAllCtx(name, user, groups)
+				updateAllCtx(name)
+				return nil
 			})
 			superuserChangedCb[name] = struct{}{}
 		}
 	}
-	activefs[key] = append(ws, w)
-	updateAllCtx(name, user, groups)
+	updateCtx(w, w.currentGroups())
+	if len(ws) == 1 && ws[0].cached {
+		activefs[key] = []*wrapper{w}
+	} else {
+		activefs[key] = append(ws, w)
+	}
 	nextFsHandle = nextFsHandle + 1
 	handlers[nextFsHandle] = w
 	return nextFsHandle
 }
 
-func updateAllCtx(name string, user, groups string) {
+func updateAllCtx(name string) {
 	var ws []*wrapper
 	for k, v := range activefs {
 		if k.name == name {
@@ -457,52 +505,133 @@ func updateAllCtx(name string, user, groups string) {
 	}
 	if len(ws) > 0 {
 		for _, w := range ws {
-			var gs []string
-			if userGroupCache[name] != nil {
-				gs = userGroupCache[name][user]
-			}
-			if gs == nil {
-				gs = strings.Split(groups, ",")
-			}
-			logger.Debugf("update groups of %s to %s", user, strings.Join(gs, ","))
+			gs := w.currentGroups()
+			logger.Debugf("update groups of %s to %s", w.user, strings.Join(gs, ","))
 			updateCtx(w, gs)
 		}
 	}
 }
 
-func push2Gateway(pushGatewayAddr, pushAuth string, pushInterVal time.Duration, registry *prometheus.Registry, commonLabels map[string]string) {
+type pushLabelsRegisterer struct {
+	prometheus.Registerer
+	labels prometheus.Labels
+}
+
+// PushLabels reports exporter labels without adding them to collected metrics.
+func (r pushLabelsRegisterer) PushLabels() prometheus.Labels {
+	return r.labels
+}
+
+const defaultPushInterval = 10 * time.Second
+
+type metricsPusher struct {
+	name     string
+	interval time.Duration
+	pushFn   func() error
+
+	mu      sync.Mutex
+	closing atomic.Bool
+	stop    chan struct{}
+	done    chan struct{}
+}
+
+func newMetricsPusher(name string, interval time.Duration, pushFn func() error) *metricsPusher {
+	if interval <= 0 {
+		interval = defaultPushInterval
+	}
+	return &metricsPusher{
+		name:     name,
+		interval: interval,
+		pushFn:   pushFn,
+		stop:     make(chan struct{}),
+		done:     make(chan struct{}),
+	}
+}
+
+func (p *metricsPusher) start() {
+	go func() {
+		defer close(p.done)
+		ticker := time.NewTicker(p.interval)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-p.stop:
+				return
+			case <-ticker.C:
+				p.flush()
+			}
+		}
+	}()
+}
+
+func (p *metricsPusher) push() {
+	if err := p.pushFn(); err != nil {
+		logger.Warnf("error pushing to %s: %s", p.name, err)
+	}
+}
+
+func (p *metricsPusher) flush() {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.closing.Load() {
+		return
+	}
+	p.push()
+}
+
+// markClosing stops scheduling new pushes without blocking on network I/O.
+func (p *metricsPusher) markClosing() {
+	if p.closing.Swap(true) {
+		return
+	}
+	close(p.stop)
+}
+
+func (p *metricsPusher) close() {
+	p.markClosing()
+	<-p.done
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.push()
+}
+
+func runPushers(ps []*metricsPusher, fn func(*metricsPusher)) {
+	if len(ps) == 1 {
+		fn(ps[0])
+		return
+	}
+	var wg sync.WaitGroup
+	for _, p := range ps {
+		wg.Add(1)
+		go func(p *metricsPusher) {
+			defer wg.Done()
+			fn(p)
+		}(p)
+	}
+	wg.Wait()
+}
+
+func newGatewayPusher(pushGatewayAddr, pushAuth string, pushInterval time.Duration, registry *prometheus.Registry, commonLabels map[string]string) *metricsPusher {
 	pusher := push.New(pushGatewayAddr, "juicefs").Gatherer(registry)
 	for k, v := range commonLabels {
 		pusher.Grouping(k, v)
 	}
 	if pushAuth != "" {
 		if strings.Contains(pushAuth, ":") {
-			parts := strings.Split(pushAuth, ":")
+			parts := strings.SplitN(pushAuth, ":", 2)
 			pusher.BasicAuth(parts[0], parts[1])
 		}
 	}
 	pusher.Client(&http.Client{Timeout: 2 * time.Second})
-	pushers = append(pushers, pusher)
-
-	pOnce.Do(func() {
-		go func() {
-			for range time.NewTicker(pushInterVal).C {
-				for _, pusher := range pushers {
-					if err := pusher.Push(); err != nil {
-						logger.Warnf("error pushing to PushGateway: %s", err)
-					}
-				}
-			}
-		}()
-	})
+	return newMetricsPusher("PushGateway", pushInterval, pusher.Push)
 }
 
-func push2RemoteWrite(remoteWrite string, pushRemoteWriteAuth string, pushInterVal time.Duration, registry *prometheus.Registry, commonLabels map[string]string) {
+func newRemoteWritePusher(remoteWrite string, pushRemoteWriteAuth string, pushInterval time.Duration, registry *prometheus.Registry, commonLabels map[string]string) *metricsPusher {
 	writer, err := NewRemoteWriter(&RemoteWriteConfig{
 		URL:           remoteWrite,
 		Gatherer:      registry,
 		Auth:          pushRemoteWriteAuth,
-		Interval:      pushInterVal,
+		Interval:      pushInterval,
 		Timeout:       2 * time.Second,
 		ErrorHandling: ContinueOnError,
 		Logger:        logger,
@@ -510,25 +639,13 @@ func push2RemoteWrite(remoteWrite string, pushRemoteWriteAuth string, pushInterV
 	})
 	if err != nil {
 		logger.Warnf("NewRemoteWriter error: %s", err)
-		return
+		return nil
 	}
-	remoteWriters = append(remoteWriters, writer)
-
-	rOnce.Do(func() {
-		go func() {
-			for range time.NewTicker(pushInterVal).C {
-				for _, writer := range remoteWriters {
-					if err := writer.Push(); err != nil {
-						logger.Warnf("error pushing to remote write: %s", err)
-					}
-				}
-			}
-		}()
-	})
+	return newMetricsPusher("RemoteWrite", pushInterval, writer.Push)
 }
 
-func push2Graphite(graphite string, pushInterVal time.Duration, registry *prometheus.Registry, commonLabels map[string]string) {
-	if bridge, err := NewBridge(&Config{
+func newGraphitePusher(graphite string, pushInterval time.Duration, registry *prometheus.Registry, commonLabels map[string]string) *metricsPusher {
+	bridge, err := NewBridge(&Config{
 		URL:           graphite,
 		Gatherer:      registry,
 		UseTags:       true,
@@ -536,23 +653,12 @@ func push2Graphite(graphite string, pushInterVal time.Duration, registry *promet
 		ErrorHandling: ContinueOnError,
 		Logger:        logger,
 		CommonLabels:  commonLabels,
-	}); err != nil {
-		logger.Warnf("NewBridge error:%s", err)
-	} else {
-		bridges = append(bridges, bridge)
-	}
-
-	bOnce.Do(func() {
-		go func() {
-			for range time.NewTicker(pushInterVal).C {
-				for _, brg := range bridges {
-					if err := brg.Push(); err != nil {
-						logger.Warnf("error pushing to Graphite: %s", err)
-					}
-				}
-			}
-		}()
 	})
+	if err != nil {
+		logger.Warnf("NewBridge error:%s", err)
+		return nil
+	}
+	return newMetricsPusher("Graphite", pushInterval, bridge.Push)
 }
 
 //export jfs_init
@@ -574,7 +680,7 @@ func jfs_init(credentialPtr uintptr, count int32, cname, cjsonConf, cuser, group
 		logger.Errorf("invalid configuration: %s", err)
 		return 0
 	}
-	return getOrCreate(name, user, C.GoString(group), C.GoString(superuser), C.GoString(supergroup), jConf, func() *fs.FileSystem {
+	return getOrCreate(name, user, C.GoString(group), C.GoString(superuser), C.GoString(supergroup), jConf, func() (*fs.FileSystem, []*metricsPusher) {
 		if jConf.Debug || os.Getenv("JUICEFS_DEBUG") != "" {
 			utils.SetLogLevel(logrus.DebugLevel)
 			go func() {
@@ -609,15 +715,17 @@ func jfs_init(credentialPtr uintptr, count int32, cname, cjsonConf, cuser, group
 		metaConf.NoBGJob = jConf.NoBGJob || jConf.NoSession
 		metaConf.OpenCache = utils.Duration(jConf.OpenCache)
 		metaConf.Heartbeat = utils.Duration(jConf.Heartbeat)
+		metaConf.SessionTimeout = utils.Duration(jConf.SessionTimeout)
 		m := meta.NewClient(jConf.MetaURL, metaConf)
 		format, err := m.Load(true)
 		if err != nil {
 			logger.Errorf("load setting: %s", err)
-			return nil
+			return nil, nil
 		}
 		formats[name] = format
 		var registerer prometheus.Registerer
 		var registry *prometheus.Registry
+		var pushers []*metricsPusher
 		if jConf.PushGateway != "" || jConf.PushGraphite != "" || jConf.PushRemoteWrite != "" || jConf.Caller == CALLER_PYTHON {
 			commonLabels := prometheus.Labels{"vol_name": name, "mp": "sdk-" + strconv.Itoa(os.Getpid())}
 			if h, err := os.Hostname(); err == nil {
@@ -630,7 +738,7 @@ func jfs_init(credentialPtr uintptr, count int32, cname, cjsonConf, cuser, group
 					var splited = strings.Split(kv, ":")
 					if len(splited) != 2 {
 						logger.Errorf("invalid label format: %s", kv)
-						return nil
+						return nil, nil
 					}
 					if utils.StringContains([]string{"mp", "vol_name", "instance"}, splited[0]) {
 						logger.Warnf("overriding reserved label: %s", splited[0])
@@ -645,20 +753,28 @@ func jfs_init(credentialPtr uintptr, count int32, cname, cjsonConf, cuser, group
 
 			var interval = utils.Duration(jConf.PushInterval)
 			if jConf.PushGraphite != "" {
-				push2Graphite(jConf.PushGraphite, interval, registry, commonLabels)
+				if p := newGraphitePusher(jConf.PushGraphite, interval, registry, commonLabels); p != nil {
+					pushers = append(pushers, p)
+				}
 			}
 			if jConf.PushGateway != "" {
-				push2Gateway(jConf.PushGateway, jConf.PushAuth, interval, registry, commonLabels)
+				pushers = append(pushers, newGatewayPusher(jConf.PushGateway, jConf.PushAuth, interval, registry, commonLabels))
 			}
 			if jConf.PushRemoteWrite != "" {
-				push2RemoteWrite(jConf.PushRemoteWrite, jConf.PushRemoteWriteAuth, interval, registry, commonLabels)
+				if p := newRemoteWritePusher(jConf.PushRemoteWrite, jConf.PushRemoteWriteAuth, interval, registry, commonLabels); p != nil {
+					pushers = append(pushers, p)
+				}
 			}
-			m.InitMetrics(registerer)
+			metaRegisterer := registerer
+			if jConf.PushGateway != "" || jConf.PushGraphite != "" || jConf.PushRemoteWrite != "" {
+				metaRegisterer = pushLabelsRegisterer{Registerer: registerer, labels: commonLabels}
+			}
+			m.InitMetrics(metaRegisterer)
 			vfs.InitMetrics(registerer)
 			go metric.UpdateMetrics(registerer)
 		}
 
-		blob, err := cmd.NewReloadableStorage(format, m, func(f *meta.Format) {
+		blob, err := fs.NewReloadableStorage(format, m, func(f *meta.Format) {
 			if jConf.Bucket != "" {
 				f.Bucket = jConf.Bucket
 			}
@@ -671,7 +787,7 @@ func jfs_init(credentialPtr uintptr, count int32, cname, cjsonConf, cuser, group
 		})
 		if err != nil {
 			logger.Errorf("object storage: %s", err)
-			return nil
+			return nil, nil
 		}
 		logger.Infof("Data use %s", blob)
 
@@ -679,11 +795,13 @@ func jfs_init(credentialPtr uintptr, count int32, cname, cjsonConf, cuser, group
 		if jConf.FreeSpace != "" {
 			freeSpaceRatio, _ = strconv.ParseFloat(jConf.FreeSpace, 64)
 		}
+		uploadLimit := utils.ParseMbpsStr("upload-limit", jConf.UploadLimit)
+		downloadLimit := utils.ParseMbpsStr("download-limit", jConf.DownloadLimit)
 		chunkConf := chunk.Config{
 			BlockSize:         format.BlockSize * 1024,
 			Compress:          format.Compression,
 			CacheDir:          jConf.CacheDir,
-			CacheMode:         0644, // all user can read cache
+			CacheMode:         parseCacheMode(jConf.CacheMode),
 			CacheSize:         utils.ParseBytesStr("cache-size", jConf.CacheSize, 'M'),
 			CacheItems:        jConf.CacheItems,
 			FreeSpace:         float32(freeSpaceRatio),
@@ -697,8 +815,8 @@ func jfs_init(credentialPtr uintptr, count int32, cname, cjsonConf, cuser, group
 			MaxUpload:         jConf.MaxUploads,
 			MaxDownload:       jConf.MaxDownloads,
 			MaxRetries:        jConf.IORetries,
-			UploadLimit:       utils.ParseMbpsStr("upload-limit", jConf.UploadLimit) * 1e6 / 8,
-			DownloadLimit:     utils.ParseMbpsStr("download-limit", jConf.DownloadLimit) * 1e6 / 8,
+			UploadLimit:       uploadLimit * 1e6 / 8,
+			DownloadLimit:     downloadLimit * 1e6 / 8,
 			Prefetch:          jConf.Prefetch,
 			Writeback:         jConf.Writeback,
 			HashPrefix:        format.HashPrefix,
@@ -729,16 +847,18 @@ func jfs_init(credentialPtr uintptr, count int32, cname, cjsonConf, cuser, group
 		err = m.NewSession(!jConf.NoSession)
 		if err != nil {
 			logger.Errorf("new session: %s", err)
-			return nil
+			return nil, nil
 		}
-		m.OnReload(func(fmt *meta.Format) {
-			if chunkConf.UploadLimit > 0 {
-				fmt.UploadLimit = chunkConf.UploadLimit
+		m.OnReload(func(format *meta.Format) error {
+			upload, download := format.UploadLimit, format.DownloadLimit
+			if uploadLimit > 0 {
+				upload = uploadLimit
 			}
-			if chunkConf.DownloadLimit > 0 {
-				fmt.DownloadLimit = chunkConf.DownloadLimit
+			if downloadLimit > 0 {
+				download = downloadLimit
 			}
-			store.UpdateLimit(fmt.UploadLimit, fmt.DownloadLimit)
+			store.UpdateLimit(upload, download)
+			return nil
 		})
 
 		conf := &vfs.Config{
@@ -763,7 +883,7 @@ func jfs_init(credentialPtr uintptr, count int32, cname, cjsonConf, cuser, group
 		jfs, err := fs.NewFileSystem(conf, m, store, registry)
 		if err != nil {
 			logger.Errorf("Initialize failed: %s", err)
-			return nil
+			return nil, nil
 		}
 		jfs.InitMetrics(registerer)
 		if format.KerbConf != "" {
@@ -774,7 +894,7 @@ func jfs_init(credentialPtr uintptr, count int32, cname, cjsonConf, cuser, group
 			var credential []byte
 			if credentialPtr == 0 {
 				logger.Errorf("kerberos credential is needed")
-				return nil
+				return nil, nil
 			}
 			credential = toBuf(credentialPtr, count)
 			hostname, _ := os.Hostname()
@@ -794,10 +914,10 @@ func jfs_init(credentialPtr uintptr, count int32, cname, cjsonConf, cuser, group
 			}
 			if eno != 0 {
 				logger.Errorf("%s auth failed for vol:%s(%s:%s): %s", jConf.AuthMethod, name, user, jConf.RealUser, eno)
-				return nil
+				return nil, nil
 			}
 		}
-		return jfs
+		return jfs, pushers
 	})
 }
 
@@ -809,10 +929,25 @@ func F(p int64) *wrapper {
 
 //export jfs_update_uid_grouping
 func jfs_update_uid_grouping(cname, uidstr *C.char, grouping *C.char) {
-	name := C.GoString(cname)
+	var uids, groups *string
+	if uidstr != nil {
+		s := C.GoString(uidstr)
+		uids = &s
+	}
+	if grouping != nil {
+		s := C.GoString(grouping)
+		groups = &s
+	}
+	updateUidGrouping(C.GoString(cname), uids, groups)
+}
+
+func updateUidGrouping(name string, uidstr, grouping *string) {
+	if uidstr == nil && grouping == nil {
+		return
+	}
 	var uids []pwent
 	if uidstr != nil {
-		for _, line := range strings.Split(C.GoString(uidstr), "\n") {
+		for _, line := range strings.Split(*uidstr, "\n") {
 			fields := strings.Split(line, ":")
 			if len(fields) < 2 {
 				continue
@@ -829,11 +964,11 @@ func jfs_update_uid_grouping(cname, uidstr *C.char, grouping *C.char) {
 		logger.Debugf("Update uids mapping\n %s", buffer.String())
 	}
 
-	var userGroups = make(map[string][]string) // user -> groups
-
+	var userGroups map[string][]string // user -> groups
 	var gids []pwent
 	if grouping != nil {
-		for _, line := range strings.Split(C.GoString(grouping), "\n") {
+		userGroups = make(map[string][]string)
+		for _, line := range strings.Split(*grouping, "\n") {
 			fields := strings.Split(line, ":")
 			if len(fields) < 2 {
 				continue
@@ -856,7 +991,11 @@ func jfs_update_uid_grouping(cname, uidstr *C.char, grouping *C.char) {
 
 	fslock.Lock()
 	defer fslock.Unlock()
-	userGroupCache[name] = userGroups
+	if grouping != nil {
+		userGroupCache[name] = userGroups
+	} else {
+		userGroups = userGroupCache[name]
+	}
 	var ws []*wrapper
 	for k, wrappers := range activefs {
 		if k.name == name {
@@ -945,40 +1084,44 @@ func jfs_term(pid int64, h int64, terminate C.int) int32 {
 	filesLock.Unlock()
 	m.Wait()
 
+	var closePushers []*metricsPusher
+	var flushPushers []*metricsPusher
+
 	fslock.Lock()
-	defer fslock.Unlock()
 	delete(handlers, h)
+activeLoop:
 	for k, ws := range activefs {
 		for i := range ws {
 			if ws[i] == w {
 				if len(ws) > 1 {
 					ws[i] = ws[len(ws)-1]
 					activefs[k] = ws[:len(ws)-1]
+					flushPushers = w.pushers
 				} else {
 					_ = w.Flush()
 					if terminate != 0 {
+						for _, p := range w.pushers {
+							p.markClosing()
+						}
 						w.Close()
 						delete(activefs, k)
+						closePushers = w.pushers
+					} else {
+						w.cached = true
+						flushPushers = w.pushers
 					}
 					// Otherwise, don't close the filesystem, so it can be re-used later
 				}
+				break activeLoop
 			}
 		}
 	}
-	for _, bridge := range bridges {
-		if err := bridge.Push(); err != nil {
-			logger.Warnf("error pushing to Graphite: %s", err)
-		}
-	}
-	for _, pusher := range pushers {
-		if err := pusher.Push(); err != nil {
-			logger.Warnf("error pushing to PushGatway: %s", err)
-		}
-	}
-	for _, remoteWriter := range remoteWriters {
-		if err := remoteWriter.Push(); err != nil {
-			logger.Warnf("error pushing to RemoteWrite: %s", err)
-		}
+	fslock.Unlock()
+
+	if len(closePushers) > 0 {
+		runPushers(closePushers, (*metricsPusher).close)
+	} else if len(flushPushers) > 0 {
+		runPushers(flushPushers, (*metricsPusher).flush)
 	}
 	return 0
 }
@@ -1629,9 +1772,7 @@ func setOwner(w *wrapper, ctx meta.Context, path string, owner, group string) in
 		return errno(err)
 	}
 	defer f.Close(ctx)
-	st, _ := f.Stat()
-	uid := uint32(st.(*fs.FileStat).Uid())
-	gid := uint32(st.(*fs.FileStat).Gid())
+	uid, gid := uint32(math.MaxUint32), uint32(math.MaxUint32)
 	if owner != "" {
 		uid = w.lookupUid(owner)
 	}
@@ -1758,7 +1899,7 @@ func jfs_listdir2(pid int64, h int64, cpath *C.char, plus bool, buf **byte, size
 }
 
 func toBuf(s uintptr, sz int32) []byte {
-	return (*[1 << 30]byte)(unsafe.Pointer(s))[:sz:sz]
+	return unsafe.Slice((*byte)(unsafe.Pointer(s)), sz)
 }
 
 //export jfs_concat
@@ -1775,6 +1916,18 @@ func jfs_concat(pid int64, h int64, _dst *C.char, buf uintptr, bufsize int32) in
 	}
 	defer df.Close(ctx)
 	srcs := strings.Split(string(toBuf(buf, bufsize-1)), "\000")
+	inodes := map[meta.Ino]struct{}{df.Inode(): {}}
+	for _, src := range srcs {
+		fi, err := w.Stat(ctx, src)
+		if err != 0 {
+			return errno(err)
+		}
+		inode := fi.Inode()
+		if _, seen := inodes[inode]; seen {
+			return EINVAL
+		}
+		inodes[inode] = struct{}{}
+	}
 	var tmp string
 	if len(srcs) > 1 {
 		tmp = filepath.Join(filepath.Dir(dst), "."+filepath.Base(dst)+".merging")
@@ -1796,8 +1949,14 @@ func jfs_concat(pid int64, h int64, _dst *C.char, buf uintptr, bufsize int32) in
 		tmp = srcs[0]
 	}
 
-	dfi, _ := df.Stat()
-	_, err = w.CopyFileRange(ctx, tmp, 0, dst, uint64(dfi.Size()), 1<<63)
+	if err = w.FlushFile(ctx, df.Inode()); err != 0 {
+		return errno(err)
+	}
+	var dstAttr meta.Attr
+	if err = w.Meta().GetAttr(ctx, df.Inode(), &dstAttr); err != 0 {
+		return errno(err)
+	}
+	_, err = w.CopyFileRange(ctx, tmp, 0, dst, dstAttr.Length, 1<<63)
 	r := errno(err)
 	if r == 0 {
 		var wg sync.WaitGroup

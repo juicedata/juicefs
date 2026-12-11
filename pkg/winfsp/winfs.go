@@ -158,7 +158,7 @@ func errorconv(err syscall.Errno) int {
 		return -fuse.EINVAL
 	case syscall.EBADFD:
 		return -fuse.EBADF
-	case syscall.EDQUOT:
+	case syscall.ENOSPC, syscall.EDQUOT:
 		return -fuse.ENOSPC
 	case syscall.EBUSY:
 		return -fuse.EBUSY
@@ -316,13 +316,6 @@ func (j *juice) Chown(path string, uid uint32, gid uint32) (e int) {
 		// FIXME: don't change ownership in windows
 		return 0
 	}
-	info, _ := f.Stat()
-	if uid == 0xffffffff {
-		uid = uint32(info.(*fs.FileStat).Uid())
-	}
-	if gid == 0xffffffff {
-		gid = uint32(info.(*fs.FileStat).Gid())
-	}
 	e = errorconv(f.Chown(ctx, uid, gid))
 	return
 }
@@ -479,6 +472,7 @@ func (j *juice) attrToStat(inode Ino, attr *meta.Attr, stat *fuse.Stat_t) {
 	stat.Size = int64(size)
 	stat.Blocks = int64(blocks)
 	stat.Rdev = uint64(rdev)
+	stat.Flags = 0
 	if attr.Flags&meta.FlagImmutable != 0 {
 		stat.Flags |= fuse.UF_READONLY
 	}
@@ -725,6 +719,9 @@ func (j *juice) Flush(path string, fh uint64) (e int) {
 		return
 	}
 	e = errorconv(j.vfs.Flush(ctx, ino, fh, 0))
+	if e == 0 {
+		j.invalidateAttrCache(ino)
+	}
 	return
 }
 
@@ -775,6 +772,9 @@ func (j *juice) Fsync(path string, datasync bool, fh uint64) (e int) {
 		e = -fuse.EBADF
 	} else {
 		e = errorconv(j.vfs.Fsync(ctx, ino, 1, fh))
+	}
+	if e == 0 {
+		j.invalidateAttrCache(ino)
 	}
 	return
 }

@@ -20,6 +20,7 @@ import (
 	"context"
 	"crypto/rand"
 	"fmt"
+	"math"
 	"mime"
 	"net"
 	"os"
@@ -222,6 +223,17 @@ func GroupName(gid int) string {
 	return name
 }
 
+func parseID(s string) (int, bool) {
+	id, err := strconv.ParseUint(s, 10, 32)
+	if err != nil {
+		return -1, false
+	}
+	if id > math.MaxInt {
+		return -1, false
+	}
+	return int(id), true
+}
+
 func LookupUser(name string) int {
 	mutex.Lock()
 	defer mutex.Unlock()
@@ -230,13 +242,15 @@ func LookupUser(name string) int {
 	}
 	var uid = -1
 	if u, err := user.Lookup(name); err == nil {
-		uid, _ = strconv.Atoi(u.Uid)
-	} else {
-		if g, e := strconv.Atoi(name); e == nil {
-			uid = g
+		if id, ok := parseID(u.Uid); ok {
+			uid = id
 		} else {
-			logger.Warnf("lookup user %s: %s", name, err)
+			logger.Warnf("invalid uid %s for user %s", u.Uid, name)
 		}
+	} else if id, ok := parseID(name); ok {
+		uid = id
+	} else {
+		logger.Warnf("lookup user %s: %s", name, err)
 	}
 	users[name] = uid
 	return uid
@@ -250,13 +264,15 @@ func LookupGroup(name string) int {
 	}
 	var gid = -1
 	if u, err := user.LookupGroup(name); err == nil {
-		gid, _ = strconv.Atoi(u.Gid)
-	} else {
-		if g, e := strconv.Atoi(name); e == nil {
-			gid = g
+		if id, ok := parseID(u.Gid); ok {
+			gid = id
 		} else {
-			logger.Warnf("lookup group %s: %s", name, err)
+			logger.Warnf("invalid gid %s for group %s", u.Gid, name)
 		}
+	} else if id, ok := parseID(name); ok {
+		gid = id
+	} else {
+		logger.Warnf("lookup group %s: %s", name, err)
 	}
 	groups[name] = gid
 	return gid

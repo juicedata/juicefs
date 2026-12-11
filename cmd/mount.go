@@ -27,7 +27,6 @@ import (
 	"os"
 	"path"
 	"path/filepath"
-	"reflect"
 	"runtime"
 	"strconv"
 	"strings"
@@ -40,6 +39,7 @@ import (
 	"github.com/urfave/cli/v2"
 
 	"github.com/juicedata/juicefs/pkg/chunk"
+	"github.com/juicedata/juicefs/pkg/fs"
 	"github.com/juicedata/juicefs/pkg/meta"
 	"github.com/juicedata/juicefs/pkg/metric"
 	"github.com/juicedata/juicefs/pkg/usage"
@@ -298,6 +298,7 @@ func getVfsConf(c *cli.Context, metaConf *meta.Config, format *meta.Format, chun
 		PPid:            os.Getppid(),
 		UMask:           0xFFFF,
 		HideInternal:    c.Bool("hide-internal"),
+		NoInternal:      c.Bool("no-internal"),
 	}
 
 	if c.IsSet("umask") {
@@ -342,6 +343,7 @@ func getMetaConf(c *cli.Context, mp string, readOnly bool) *meta.Config {
 	conf.OpenCache = utils.Duration(c.String("open-cache"))
 	conf.OpenCacheLimit = c.Uint64("open-cache-limit")
 	conf.Heartbeat = utils.Duration(c.String("heartbeat"))
+	conf.SessionTimeout = utils.Duration(c.String("session-timeout"))
 	conf.MountPoint = mp
 	conf.Subdir = c.String("subdir")
 	conf.SkipDirMtime = utils.Duration(c.String("skip-dir-mtime"))
@@ -414,10 +416,10 @@ func getChunkConf(c *cli.Context, format *meta.Format) *chunk.Config {
 		chunkConf.Readahead = 8 * chunkConf.BlockSize
 	}
 
-	if chunkConf.UploadLimit == 0 {
+	if !c.IsSet("upload-limit") {
 		chunkConf.UploadLimit = format.UploadLimit * 1e6 / 8
 	}
-	if chunkConf.DownloadLimit == 0 {
+	if !c.IsSet("download-limit") {
 		chunkConf.DownloadLimit = format.DownloadLimit * 1e6 / 8
 	}
 	chunkConf.SelfCheck(format.UUID)
@@ -448,46 +450,6 @@ func initBackgroundTasks(c *cli.Context, vfsConf *vfs.Config, metaConf *meta.Con
 	if !c.Bool("no-usage-report") {
 		go usage.ReportUsage(m, version.Version())
 	}
-}
-
-type storageHolder struct {
-	object.ObjectStorage
-	fmt meta.Format
-}
-
-func (h *storageHolder) Shutdown() {
-	object.Shutdown(h.ObjectStorage)
-}
-
-func NewReloadableStorage(format *meta.Format, cli meta.Meta, patch func(*meta.Format)) (object.ObjectStorage, error) {
-	if patch != nil {
-		patch(format)
-	}
-	blob, err := createStorage(*format)
-	if err != nil {
-		return nil, err
-	}
-	holder := &storageHolder{
-		ObjectStorage: blob,
-		fmt:           *format, // keep a copy to find the change
-	}
-	cli.OnReload(func(new *meta.Format) {
-		if patch != nil {
-			patch(new)
-		}
-		old := &holder.fmt
-		if new.Storage != old.Storage || new.Bucket != old.Bucket || new.AccessKey != old.AccessKey || new.SecretKey != old.SecretKey || new.SessionToken != old.SessionToken || new.Tiers[0].Sc != old.Tiers[0].Sc || !reflect.DeepEqual(new.Tiers, old.Tiers) {
-			logger.Infof("found new configuration: storage=%q bucket=%q ak=%q storageClass=%q tiers=%v", new.Storage, new.Bucket, new.AccessKey, new.Tiers[0].Sc, new.Tiers)
-			newBlob, err := createStorage(*new)
-			if err != nil {
-				logger.Warnf("object storage: %s", err)
-				return
-			}
-			holder.ObjectStorage = newBlob
-			holder.fmt = *new
-		}
-	})
-	return holder, nil
 }
 
 func insideContainer() bool {
@@ -613,7 +575,7 @@ func mount(c *cli.Context) error {
 	vfsConf := getVfsConf(c, metaConf, format, chunkConf)
 	setFuseOption(c, format, vfsConf)
 	if stage == 0 || stage == 3 {
-		blob, err = NewReloadableStorage(format, metaCli, updateFormat(c))
+		blob, err = fs.NewReloadableStorage(format, metaCli, updateFormat(c))
 		if err != nil {
 			return fmt.Errorf("object storage: %s", err)
 		}
@@ -667,8 +629,8 @@ func mount(c *cli.Context) error {
 		vfsConf.StatePath = fmt.Sprintf("/tmp/state%d.json", os.Getppid())
 	}
 
-	if st := metaCli.Chroot(meta.Background(), metaConf.Subdir); st != 0 {
-		return st
+	if st := metaCli.Chroot(meta.Background(), metaConf.Subdir, false); st != 0 {
+		return fmt.Errorf("chroot to %q: %s", metaConf.Subdir, st)
 	}
 	// Wrap the default registry, all prometheus.MustRegister() calls should be afterwards
 	registerer, registry := wrapRegister(c, mp, format.Name)
@@ -681,9 +643,10 @@ func mount(c *cli.Context) error {
 		logger.Fatalf("new session: %s", err)
 	}
 
-	metaCli.OnReload(func(fmt *meta.Format) {
+	metaCli.OnReload(func(fmt *meta.Format) error {
 		updateFormat(c)(fmt)
 		store.UpdateLimit(fmt.UploadLimit, fmt.DownloadLimit)
+		return nil
 	})
 	v := vfs.NewVFS(vfsConf, metaCli, store, registerer, registry)
 	installHandler(metaCli, mp, v, blob)

@@ -116,6 +116,23 @@ recreate_aws_bucket_once()
     echo "aws bucket is ready: $AWS_BUCKET"
 }
 
+delete_aws_bucket()
+{
+    local rc=$?
+    if [[ "${KEEP_AWS_BUCKET:-false}" == "true" ]]; then
+        echo "keep aws bucket: $AWS_BUCKET"
+        return $rc
+    fi
+    # Unmount first so a still-running mount cannot write into the bucket while it is removed.
+    ( cleanup_test_mounts ) >/dev/null 2>&1 || true
+    echo "delete aws bucket: $AWS_BUCKET"
+    aws s3 rb "s3://$AWS_BUCKET" --force --endpoint-url "$AWS_ENDPOINT_URL" >/tmp/aws.rb.log 2>&1 || {
+        echo "<WARN>: failed to delete aws bucket $AWS_BUCKET"
+        cat /tmp/aws.rb.log || true
+    }
+    return $rc
+}
+
 init_aws_bucket()
 {
     ensure_aws_cli
@@ -666,6 +683,26 @@ assert_info_no_empty_object_name()
     ./juicefs info --raw "$path" || true
 }
 
+test_tier_delete_bucket_after_cleanup_exit()
+{
+    local expected status output
+    for expected in 0 7; do
+        status=0
+        output=$(
+            KEEP_AWS_BUCKET=false
+            cleanup_test_mounts() { exit 1; }
+            aws() { echo "aws-delete-called" >&3; }
+            exec 3>&1
+            trap delete_aws_bucket EXIT
+            exit "$expected"
+        ) || status=$?
+        if [[ "$status" != "$expected" || "$output" != *"aws-delete-called"* ]]; then
+            echo "<FATAL>: cleanup exit interrupted bucket deletion: expected=$expected status=$status output=$output"
+            exit 1
+        fi
+    done
+}
+
 test_tier_list_and_file_set_conversion()
 {
     setup_tier_volume
@@ -1183,6 +1220,43 @@ test_tier_truncate_and_append_after_set()
         exit 1
     }
     cat /jfs/ta_case/file.bin > /dev/null
+}
+
+test_tier_kernel_writeback_cache_setattr()
+{
+    # With FUSE writeback_cache the kernel adds FATTR_CTIME (1<<10) to setattr requests
+    # on regular files, which shares its value with meta.SetAttrTier; such requests must
+    # not reset the tier.
+    setup_tier_volume
+    umount_jfs /jfs "$META_URL"
+    ./juicefs mount -d "$META_URL" /jfs --heartbeat 2s --log "$TIER_MOUNT_LOG" -o writeback_cache
+
+    mkdir -p /jfs/kwb_case
+    dd if=/dev/urandom of=/jfs/kwb_case/file.bin bs=1M count=4 status=none
+    tier_set_no_err "$META_URL" --tier 1 /kwb_case/file.bin
+    assert_tier_id /jfs/kwb_case/file.bin 1
+
+    chmod 600 /jfs/kwb_case/file.bin
+    assert_tier_id /jfs/kwb_case/file.bin 1
+    chown 1000:1000 /jfs/kwb_case/file.bin
+    assert_tier_id /jfs/kwb_case/file.bin 1
+    touch -m -d '2020-01-01 00:00:00' /jfs/kwb_case/file.bin
+    assert_tier_id /jfs/kwb_case/file.bin 1
+    touch /jfs/kwb_case/file.bin
+    assert_tier_id /jfs/kwb_case/file.bin 1
+    truncate -s 2M /jfs/kwb_case/file.bin
+    assert_tier_id /jfs/kwb_case/file.bin 1
+    # mtime/ctime of cached writes are flushed via setattr on close
+    dd if=/dev/urandom of=/jfs/kwb_case/file.bin bs=1M count=1 conv=notrunc status=none
+    assert_tier_id /jfs/kwb_case/file.bin 1
+    assert_tier_sc /jfs/kwb_case/file.bin STANDARD_IA
+
+    local actual_size
+    actual_size=$(stat -c%s /jfs/kwb_case/file.bin)
+    [[ "$actual_size" -eq $((2 * 1024 * 1024)) ]] || {
+        echo "<FATAL>: file size mismatch, expect=2097152 got=$actual_size"
+        exit 1
+    }
 }
 
 test_tier_mixed_tree_partial_overwrite()
@@ -1839,5 +1913,7 @@ test_tier_reload_no_churn_after_remount()
     assert_no_storage_reload_churn "$remount_log" 15 2
 }
 
+# The bucket name is unique per run, so nothing reuses it: delete it on exit, pass or fail.
+trap delete_aws_bucket EXIT
 init_aws_bucket
 source .github/scripts/common/run_test.sh && run_test "$@"

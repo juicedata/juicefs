@@ -158,7 +158,7 @@ public class JuiceFileSystemImpl extends FileSystem {
 
     void jfs_update_uid_grouping(String name, String uidstr, String grouping);
 
-    int jfs_term(long pid, long h);
+    int jfs_term(long pid, long h, int terminate);
 
     int jfs_open(long pid, long h, String path, @Out ByteBuffer fileLen, int flags);
 
@@ -469,12 +469,14 @@ public class JuiceFileSystemImpl extends FileSystem {
     obj.put("noSession", Boolean.valueOf(getConf(conf, "no-session", "false")));
     obj.put("noBGJob", Boolean.valueOf(getConf(conf, "no-bgjob", "false")));
     obj.put("cacheDir", getConf(conf, "cache-dir", "memory"));
+    obj.put("cacheMode", getConf(conf, "cache-mode", "0644"));
     obj.put("cacheSize", getConf(conf, "cache-size", "100"));
     obj.put("cacheItems", Integer.valueOf(getConf(conf, "cache-items", "0")));
     obj.put("openCache", getConf(conf, "open-cache", "0.0"));
     obj.put("backupMeta", getConf(conf, "backup-meta", "3600"));
     obj.put("backupSkipTrash", Boolean.valueOf(getConf(conf, "backup-skip-trash", "false")));
     obj.put("heartbeat", getConf(conf, "heartbeat", "12"));
+    obj.put("sessionTimeout", getConf(conf, "session-timeout", "0"));
     obj.put("attrTimeout", getConf(conf, "attr-cache", "0.0"));
     obj.put("entryTimeout", getConf(conf, "entry-cache", "0.0"));
     obj.put("dirEntryTimeout", getConf(conf, "dir-entry-cache", "0.0"));
@@ -1636,6 +1638,9 @@ public class JuiceFileSystemImpl extends FileSystem {
           throw new FileNotFoundException("one of srcs is missing");
         }
       }
+      if (r == EINVAL) {
+        throw new HadoopIllegalArgumentException("concat: sources must be distinct regular files other than the target " + normalizePath(dst));
+      }
       throw error(r, dst);
     }
   }
@@ -1983,7 +1988,7 @@ public class JuiceFileSystemImpl extends FileSystem {
       lastFileStatus.clear();
     });
     LOG.debug("close {}({})", name, handle);
-    lib.jfs_term(Thread.currentThread().getId(), handle);
+    lib.jfs_term(Thread.currentThread().getId(), handle, 0);
     if (metricsEnable) {
       JuiceFSInstrumentation.close();
     }
@@ -2341,8 +2346,10 @@ public class JuiceFileSystemImpl extends FileSystem {
   }
 
   public AuthCredential buildAuthCredential(String spn) throws IOException {
+    UserGroupInformation currentUser = UserGroupInformation.getCurrentUser();
     // auth use kerberos, only when the server principal is configured
-    if (spn != null && !spn.isEmpty() && UserGroupInformation.getLoginUser().hasKerberosCredentials()) {
+    if (spn != null && !spn.isEmpty()
+        && currentUser.getRealAuthenticationMethod() == UserGroupInformation.AuthenticationMethod.KERBEROS) {
       dtEnabled = true;
       byte[] cred;
       try {
@@ -2354,7 +2361,7 @@ public class JuiceFileSystemImpl extends FileSystem {
     }
 
     // auth use delegation token
-    for (Token<? extends TokenIdentifier> token : ugi.getCredentials().getAllTokens()) {
+    for (Token<? extends TokenIdentifier> token : currentUser.getCredentials().getAllTokens()) {
       if (token.getKind().equals(JuiceFSDelegationTokenIdentifier.TOKEN_KIND) &&
           buildServiceName().equals(token.getService().toString())) {
         dtEnabled = true;

@@ -20,29 +20,13 @@ import (
 	"context"
 	"fmt"
 	"io"
-	"os"
 	"path"
 	"strings"
-	"time"
 )
 
 type withPrefix struct {
 	os     ObjectStorage
 	prefix string
-}
-
-func (s *withPrefix) InitTiers(init Tiers) error {
-	if o, ok := s.os.(SupportTier); ok {
-		return o.InitTiers(init)
-	}
-	return notSupported
-}
-
-func (s *withPrefix) GetTier(ctx context.Context) Tier {
-	if o, ok := s.os.(SupportTier); ok {
-		return o.GetTier(ctx)
-	}
-	return Tier{}
 }
 
 // WithPrefix return an object storage that add a prefix to keys.
@@ -55,14 +39,12 @@ func WithPrefix(os ObjectStorage, prefix string) ObjectStorage {
 // For file-like storages, returns a new storage rooted at the parent directory.
 func DirStorage(s ObjectStorage) ObjectStorage {
 	switch t := s.(type) {
+	case *withRetry:
+		return WithRetry(DirStorage(t.ObjectStorage))
 	case *encrypted:
 		return &encrypted{ObjectStorage: DirStorage(t.ObjectStorage), enc: t.enc}
 	case *chunkedEncrypted:
 		return NewChunkedEncrypted(DirStorage(t.ObjectStorage), t.enc)
-	case *chunkedEncryptedFS:
-		return NewChunkedEncrypted(DirStorage(t.chunkedEncrypted.ObjectStorage), t.enc)
-	case *chunkedEncryptedFSSymlink:
-		return NewChunkedEncrypted(DirStorage(t.chunkedEncryptedFS.chunkedEncrypted.ObjectStorage), t.enc)
 	}
 	if strings.HasSuffix(s.String(), "/") {
 		return s
@@ -79,27 +61,6 @@ func DirStorage(s ObjectStorage) ObjectStorage {
 		return &filestore{root: dir + "/"}
 	}
 	return s
-}
-
-func (s *withPrefix) Symlink(oldName, newName string) error {
-	if w, ok := s.os.(SupportSymlink); ok {
-		return w.Symlink(oldName, s.prefix+newName)
-	}
-	return notSupported
-}
-
-func (s *withPrefix) UploadPartStream(key string, uploadID string, num int, in io.Reader) (*Part, error) {
-	if w, ok := s.os.(SupportUploadPartStream); ok {
-		return w.UploadPartStream(s.prefix+key, uploadID, num, in)
-	}
-	return nil, notSupported
-}
-
-func (s *withPrefix) Readlink(name string) (string, error) {
-	if w, ok := s.os.(SupportSymlink); ok {
-		return w.Readlink(s.prefix + name)
-	}
-	return "", notSupported
 }
 
 func (p *withPrefix) String() string {
@@ -217,27 +178,6 @@ func (p *withPrefix) ListAll(ctx context.Context, prefix, marker string, followL
 	return r2, nil
 }
 
-func (p *withPrefix) Chmod(path string, mode os.FileMode) error {
-	if fs, ok := p.os.(FileSystem); ok {
-		return fs.Chmod(p.prefix+path, mode)
-	}
-	return notSupported
-}
-
-func (p *withPrefix) Chown(path string, owner, group string) error {
-	if fs, ok := p.os.(FileSystem); ok {
-		return fs.Chown(p.prefix+path, owner, group)
-	}
-	return notSupported
-}
-
-func (p *withPrefix) Chtimes(key string, mtime time.Time) error {
-	if fs, ok := p.os.(FileSystem); ok {
-		return fs.Chtimes(p.prefix+key, mtime)
-	}
-	return notSupported
-}
-
 func (p *withPrefix) CreateMultipartUpload(ctx context.Context, key string) (*MultipartUpload, error) {
 	return p.os.CreateMultipartUpload(ctx, p.prefix+key)
 }
@@ -271,12 +211,8 @@ func (p *withPrefix) Restore(ctx context.Context, key string, days int32) error 
 }
 
 var _ ObjectStorage = (*withPrefix)(nil)
-var _ SupportTier = (*withPrefix)(nil)
 
 func IsFileSystem(object ObjectStorage) bool {
-	if o, ok := object.(*withPrefix); ok {
-		object = o.os
-	}
-	_, ok := object.(FileSystem)
+	_, ok := As[FileSystem](object)
 	return ok
 }

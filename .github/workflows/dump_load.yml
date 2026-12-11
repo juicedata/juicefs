@@ -54,7 +54,7 @@ jobs:
       matrix:
         meta: ${{ fromJson(needs.build-matrix.outputs.meta_matrix) }}
 
-    runs-on: ubuntu-latest-4-cores
+    runs-on: ubuntu-24.04-4-cores
 
     steps:
       - name: Checkout
@@ -85,6 +85,12 @@ jobs:
         uses: ./.github/actions/build
         with: 
           target: ${{steps.vars.outputs.target}}
+
+      - name: Cache TiUP
+        if: matrix.meta == 'tikv' || matrix.meta == 'tidb'
+        uses: ./.github/actions/cache-tiup
+        with:
+          meta: ${{ matrix.meta }}
 
       - name: Set up Node.js
         uses: actions/setup-node@v6
