@@ -157,7 +157,7 @@ func (s *rSlice) ReadAt(ctx context.Context, page *Page, off int) (n int, err er
 		err = s.store.load(ctx, key, tmp, s.store.shouldCache(blockSize), false)
 		return tmp, err
 	})
-	if block != nil { // nil if ctx is canceled while waiting for another fetch
+	if block != nil {
 		defer block.Release()
 	}
 	if err != nil {

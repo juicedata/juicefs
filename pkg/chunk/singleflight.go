@@ -22,8 +22,6 @@ import (
 	"sync"
 )
 
-// errOwnerCanceled marks a request whose owner gave up because its own context was canceled.
-// Waiters must not inherit that cancellation, so they retry and one of them becomes the new owner.
 var errOwnerCanceled = errors.New("singleflight owner canceled")
 
 type request struct {
@@ -44,9 +42,6 @@ func NewController() *Controller {
 	}
 }
 
-// Execute runs fn for key, or waits for the running one and shares its result.
-// If the owner's ctx is canceled before fn succeeds, the owner returns its own error
-// and a waiter takes over; a waiter whose ctx is canceled returns nil and ctx.Err().
 func (con *Controller) Execute(ctx context.Context, key string, fn func() (*Page, error)) (*Page, error) {
 	for {
 		if err := ctx.Err(); err != nil {
@@ -85,7 +80,6 @@ func (con *Controller) Execute(ctx context.Context, key string, fn func() (*Page
 			con.Lock()
 			select {
 			case <-c.done:
-				// finished concurrently, the owner may have acquired the page for us
 				con.Unlock()
 				if c.err != errOwnerCanceled {
 					c.val.Release()
@@ -102,8 +96,6 @@ func (con *Controller) Execute(ctx context.Context, key string, fn func() (*Page
 	}
 }
 
-// TryPiggyback waits for the running request of key and shares its result.
-// It returns nil, nil if there is none or its owner was canceled.
 func (con *Controller) TryPiggyback(key string) (*Page, error) {
 	con.Lock()
 	if c, ok := con.rs[key]; ok {
