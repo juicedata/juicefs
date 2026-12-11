@@ -35,6 +35,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"testing"
 	"time"
@@ -5852,6 +5853,41 @@ func testClone(t *testing.T, m Meta) {
 	if eno := m.Rmdir(Background(), RootInode, "cloneSubdir"); eno != 0 {
 		t.Fatalf("rmdir cloneSubdir: %s", eno)
 	}
+
+	t.Run("CloneRepeatedSlice", func(t *testing.T) {
+		ctx := Background()
+		var src Ino
+		require.Zero(t, m.Mknod(ctx, cloneDir, "src", TypeFile, 0644, 0, 0, "", &src, nil))
+		var id, copied uint64
+		require.Zero(t, m.NewSlice(ctx, &id))
+		const size = 100
+		require.Zero(t, m.Write(ctx, src, 0, 0, Slice{Id: id, Size: size, Len: size}, time.Now()))
+		require.Zero(t, m.CopyFileRange(ctx, src, 0, src, size, size, 0, &copied, nil))
+		require.EqualValues(t, size, copied)
+
+		var deleted atomic.Bool
+		m.OnMsg(DeleteSlice, func(args ...interface{}) error {
+			if args[0].(uint64) == id {
+				deleted.Store(true)
+			}
+			return nil
+		})
+		clones := []string{"clone1", "clone2"}
+		for _, name := range clones {
+			var count, total uint64
+			require.Zero(t, m.Clone(ctx, cloneDir, src, cloneDir, name, 0, 0, 1, &count, &total))
+		}
+		for _, name := range clones {
+			require.Zero(t, m.Unlink(ctx, cloneDir, name, true))
+		}
+		// Unlink releases the file's chunks asynchronously.
+		require.Eventually(t, func() bool { return len(m.getBase().maxDeleting) == 0 }, 3*time.Second, 10*time.Millisecond)
+		m.WaitDeleteSlices()
+		assert.False(t, deleted.Load(), "removing the clones deleted the source slice")
+
+		require.Zero(t, m.Unlink(ctx, cloneDir, "src", true))
+		require.Eventually(t, deleted.Load, 3*time.Second, 10*time.Millisecond, "removing the source should delete its slice")
+	})
 }
 
 func testCleanupDetachedNodes(t *testing.T, m Meta) {
