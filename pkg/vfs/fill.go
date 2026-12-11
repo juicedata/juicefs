@@ -263,7 +263,7 @@ func (c *CacheFiller) resolve(ctx meta.Context, scope Ino, p string, inode *Ino,
 		i, err := strconv.ParseUint(p[len(inodePrefix):], 10, 64)
 		if err == nil {
 			*inode = meta.Ino(i)
-			if !isUnderDir(ctx, c.meta, *inode, scope) {
+			if !c.meta.IsUnder(ctx, *inode, scope) {
 				return syscall.ENOENT
 			}
 			return c.meta.GetAttr(ctx, *inode, attr)
@@ -272,7 +272,7 @@ func (c *CacheFiller) resolve(ctx meta.Context, scope Ino, p string, inode *Ino,
 	p = strings.Trim(p, "/")
 	err := c.meta.Resolve(ctx, 1, p, inode, attr, false)
 	if err != syscall.ENOTSUP {
-		if err == 0 && !isUnderDir(ctx, c.meta, *inode, scope) {
+		if err == 0 && !c.meta.IsUnder(ctx, *inode, scope) {
 			return syscall.ENOENT
 		}
 		return err
@@ -321,7 +321,7 @@ func (c *CacheFiller) resolve(ctx meta.Context, scope Ino, p string, inode *Ino,
 			return err
 		}
 	}
-	if !isUnderDir(ctx, c.meta, *inode, scope) {
+	if !c.meta.IsUnder(ctx, *inode, scope) {
 		return syscall.ENOENT
 	}
 	return 0

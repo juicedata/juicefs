@@ -339,46 +339,11 @@ type chunkObj struct {
 
 const outsideRootMsg = "path not shown because it's outside of the mounted root"
 
-func isUnderDir(ctx meta.Context, m meta.Meta, inode, dir Ino) bool {
-	if dir == 0 {
-		return false
-	}
-	if dir == rootID {
-		return m.IsUnderRoot(ctx, inode)
-	}
-	if !m.IsUnderRoot(ctx, dir) {
-		return false
-	}
-	if inode == dir {
-		return true
-	}
-	if inode == 0 || inode == rootID {
-		return false
-	}
-	var attr Attr
-	for p, count := range m.GetParents(ctx, inode) {
-		if count <= 0 {
-			continue
-		}
-		for p > rootID && p != dir {
-			if st := m.GetAttr(ctx, p, &attr); st != 0 || attr.Parent == p {
-				p = 0
-				break
-			}
-			p = attr.Parent
-		}
-		if p == dir {
-			return true
-		}
-	}
-	return false
-}
-
 func getPathsUnder(ctx meta.Context, m meta.Meta, inode, dir Ino) []string {
 	if dir == rootID {
 		return m.GetPaths(ctx, inode)
 	}
-	if dir == 0 || !m.IsUnderRoot(ctx, dir) {
+	if dir == 0 || !m.IsUnder(ctx, dir, rootID) {
 		return nil
 	}
 	scopePaths := m.GetPaths(ctx, dir)
@@ -417,7 +382,7 @@ func (v *VFS) handleInternalMsg(ctx meta.Context, scope Ino, cmd uint32, r *util
 		if r.HasMore() {
 			numThreads = int(r.Get8())
 		}
-		if !isUnderDir(ctx, v.Meta, inode, scope) {
+		if !v.Meta.IsUnder(ctx, inode, scope) {
 			_, _ = out.Write([]byte{uint8(syscall.ENOENT)})
 			return
 		}
@@ -450,7 +415,7 @@ func (v *VFS) handleInternalMsg(ctx meta.Context, scope Ino, cmd uint32, r *util
 		if r.HasMore() {
 			concurrency = r.Get8()
 		}
-		if !isUnderDir(ctx, v.Meta, srcIno, scope) || !isUnderDir(ctx, v.Meta, srcParentIno, scope) || !isUnderDir(ctx, v.Meta, dstParentIno, scope) {
+		if !v.Meta.IsUnder(ctx, srcIno, scope) || !v.Meta.IsUnder(ctx, srcParentIno, scope) || !v.Meta.IsUnder(ctx, dstParentIno, scope) {
 			_, _ = out.Write([]byte{uint8(syscall.ENOENT)})
 			return
 		}
@@ -482,7 +447,7 @@ func (v *VFS) handleInternalMsg(ctx meta.Context, scope Ino, cmd uint32, r *util
 
 		wb := utils.NewBuffer(4)
 		r := syscall.ENOENT
-		if isUnderDir(ctx, v.Meta, inode, scope) {
+		if v.Meta.IsUnder(ctx, inode, scope) {
 			r = v.Meta.GetSummary(ctx, inode, &summary, recursive != 0, true)
 		}
 		if r != 0 {
@@ -554,7 +519,7 @@ func (v *VFS) handleInternalMsg(ctx meta.Context, scope Ino, cmd uint32, r *util
 		var r syscall.Errno
 		go func() {
 			logger.Infof("Start to get info v2 of %d, recursive=%d", inode, recursive)
-			if isUnderDir(ctx, v.Meta, inode, scope) {
+			if v.Meta.IsUnder(ctx, inode, scope) {
 				r = v.Meta.GetSummary(ctx, inode, &info.Summary, recursive != 0, strict)
 			} else {
 				r = syscall.ENOENT
@@ -671,7 +636,7 @@ func (v *VFS) handleInternalMsg(ctx meta.Context, scope Ino, cmd uint32, r *util
 		var r syscall.Errno
 		go func() {
 			logger.Infof("Start to get summary of %d, depth=%d, topN=%d", inode, depth, topN)
-			if isUnderDir(ctx, v.Meta, inode, scope) {
+			if v.Meta.IsUnder(ctx, inode, scope) {
 				r = v.Meta.GetTreeSummary(ctx, &tree, depth, topN, strict, sortBy,
 					func(count, bytes uint64) {
 						atomic.AddUint64(&files, count)
@@ -697,7 +662,7 @@ func (v *VFS) handleInternalMsg(ctx meta.Context, scope Ino, cmd uint32, r *util
 	case meta.CompactPath:
 		inode := Ino(r.Get64())
 		coCnt := r.Get16()
-		if !isUnderDir(ctx, v.Meta, inode, scope) {
+		if !v.Meta.IsUnder(ctx, inode, scope) {
 			_, _ = out.Write([]byte{uint8(syscall.ENOENT)})
 			return
 		}
