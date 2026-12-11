@@ -123,6 +123,9 @@ func TestSingleFlightCancel(t *testing.T) {
 		t.Helper()
 		select {
 		case r := <-ch:
+			if r.p != nil {
+				t.Cleanup(r.p.Release)
+			}
 			return r
 		case <-time.After(5 * time.Second):
 			t.Fatal("Execute did not return")
