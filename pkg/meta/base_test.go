@@ -219,6 +219,7 @@ func testMeta(t *testing.T, m Meta) {
 	testClone(t, m)
 	testCleanupDetachedNodes(t, m)
 	testBatchClone(t, m)
+	testBatchCloneFailure(t, m)
 	testACL(t, m)
 	testKerberosToken(t, m)
 	base.conf.ReadOnly = true
@@ -5389,6 +5390,115 @@ func testBatchClone(t *testing.T, m Meta) {
 	m.Remove(ctx, RootInode, "batchDst2", false, RmrDefaultThreads, nil)
 }
 
+// testBatchCloneFailure clones two files, the second one is not readable. Redis has cloned the first one
+// in an earlier transaction then, as both have more than 1000 chunks together; the others clone nothing.
+// The usage must match, and removing the cloned file must bring it back.
+func testBatchCloneFailure(t *testing.T, m Meta) {
+	ctx, base := Background(), m.getBase()
+	format := base.getFormat()
+	defer func(enabled bool) { format.UserGroupQuota = enabled }(format.UserGroupQuota)
+	format.UserGroupQuota = true
+
+	const uid, gid, length = 5001, 5002, 40 << 30
+	user := NewContext(1, uid, []uint32{gid})
+	var src, quotaDir, dst Ino
+	if st := m.Mkdir(ctx, RootInode, "failedBatchSrc", 0755, 0, 0, &src, nil); st != 0 {
+		t.Fatalf("mkdir src: %s", st)
+	}
+	if st := m.Mkdir(ctx, RootInode, "failedBatchQuota", 0777, 0, 0, &quotaDir, nil); st != 0 {
+		t.Fatalf("mkdir quota: %s", st)
+	}
+	if st := m.Mkdir(user, quotaDir, "dst", 0755, 0, 0, &dst, nil); st != 0 {
+		t.Fatalf("mkdir dst: %s", st)
+	}
+	var entries []*Entry
+	for name, mode := range map[string]uint16{"a": 0644, "b": 0600} {
+		e := &Entry{Name: []byte(name), Attr: &Attr{}}
+		if st := m.Mknod(ctx, src, name, TypeFile, mode, 0, 0, "", &e.Inode, nil); st != 0 {
+			t.Fatalf("mknod %s: %s", name, st)
+		}
+		if st := m.Truncate(ctx, e.Inode, 0, length, e.Attr, false); st != 0 {
+			t.Fatalf("truncate %s: %s", name, st)
+		}
+		entries = append(entries, e)
+	}
+	sort.Slice(entries, func(i, j int) bool { return string(entries[i].Name) < string(entries[j].Name) })
+	quotas := map[uint32]uint64{DirQuotaType: uint64(quotaDir), UserQuotaType: uid, GroupQuotaType: gid}
+	for qtype, key := range quotas {
+		if _, err := base.en.doSetQuota(ctx, qtype, key, &Quota{MaxSpace: -1, MaxInodes: -1}); err != nil {
+			t.Fatalf("set quota: %s", err)
+		}
+	}
+	base.loadQuotas()
+
+	type usage struct{ stat, dir, user, group, volume dirStat }
+	getUsage := func() usage {
+		t.Helper()
+		base.doFlushDirStat()
+		base.doFlushQuotas()
+		base.doFlushStats()
+		stat, st := base.en.doGetDirStat(ctx, dst, false)
+		if st != 0 || stat == nil {
+			t.Fatalf("get dir stat: %+v, %s", stat, st)
+		}
+		dirs, users, groups, err := base.en.doLoadQuotas(ctx)
+		if err != nil {
+			t.Fatalf("load quotas: %s", err)
+		}
+		u := usage{stat: *stat}
+		for q, d := range map[*Quota]*dirStat{dirs[uint64(quotaDir)]: &u.dir, users[uid]: &u.user, groups[gid]: &u.group} {
+			d.space, d.inodes = q.UsedSpace, q.UsedInodes
+		}
+		if u.volume.space, err = base.en.getCounter(usedSpace); err != nil {
+			t.Fatalf("get used space: %s", err)
+		}
+		if u.volume.inodes, err = base.en.getCounter(totalInodes); err != nil {
+			t.Fatalf("get total inodes: %s", err)
+		}
+		return u
+	}
+
+	before := getUsage()
+	expect := before
+	var cloned, count uint64
+	if _, ok := m.(*redisMeta); ok {
+		cloned = 1
+		expect.stat.length += length
+		for _, d := range []*dirStat{&expect.stat, &expect.dir, &expect.user, &expect.group, &expect.volume} {
+			d.space += length
+			d.inodes++
+		}
+	}
+	if st := base.BatchClone(user, src, dst, entries, 0, 022, &count); st != syscall.EACCES {
+		t.Fatalf("batch clone: got %s, want %s", st, syscall.EACCES)
+	}
+	if count != cloned {
+		t.Errorf("cloned files: got %d, want %d", count, cloned)
+	}
+	if got := getUsage(); got != expect {
+		t.Errorf("usage after the failure:\n got %+v\nwant %+v", got, expect)
+	}
+	// as the cleanup of a failed clone does
+	if st := base.emptyDir(user, dst, true, nil, make(chan int, 1)); st != 0 {
+		t.Fatalf("empty dst: %s", st)
+	}
+	if got := getUsage(); got != before {
+		t.Errorf("usage after the cleanup:\n got %+v\nwant %+v", got, before)
+	}
+
+	for qtype, key := range quotas {
+		if err := base.en.doDelQuota(ctx, qtype, key); err != nil {
+			t.Fatalf("delete quota: %s", err)
+		}
+	}
+	base.loadQuotas()
+	for _, name := range []string{"failedBatchSrc", "failedBatchQuota"} {
+		if st := m.Remove(ctx, RootInode, name, true, RmrDefaultThreads, nil); st != 0 {
+			t.Fatalf("remove %s: %s", name, st)
+		}
+	}
+}
+
 type failingAttachEngine struct {
 	engine
 	top, sub Ino
@@ -5888,6 +5998,133 @@ func testClone(t *testing.T, m Meta) {
 		require.Zero(t, m.Unlink(ctx, cloneDir, "src", true))
 		require.Eventually(t, deleted.Load, 3*time.Second, 10*time.Millisecond, "removing the source should delete its slice")
 	})
+}
+
+// testCloneCompactionRace compacts the source file from another client, with trash disabled, while m
+// clones or copies it. onChunkRead must call fn right after m has read the chunks of src in that transaction.
+func testCloneCompactionRace(t *testing.T, m, other Meta, onChunkRead func(src Ino, fn func())) {
+	if err := m.Reset(); err != nil {
+		t.Fatalf("reset meta: %s", err)
+	}
+	if err := m.Init(testFormat(), true); err != nil {
+		t.Fatalf("init meta: %s", err)
+	}
+	if _, err := other.Load(true); err != nil {
+		t.Fatalf("load format: %s", err)
+	}
+	var mu sync.Mutex
+	deleted := make(map[uint64]bool)
+	other.OnMsg(CompactChunk, func(args ...interface{}) error { return nil })
+	other.OnMsg(DeleteSlice, func(args ...interface{}) error {
+		mu.Lock()
+		defer mu.Unlock()
+		deleted[args[0].(uint64)] = true
+		return nil
+	})
+	_, isSQL := m.(*dbMeta)
+
+	ctx := Background()
+	for _, name := range []string{"Clone", "BatchClone", "CopyFileRange"} {
+		t.Run(name, func(t *testing.T) {
+			// SQLite blocks the compaction if the transaction has written something before it reads the
+			// chunks, as the clones do; otherwise the compaction commits first
+			blocked := isSQL && name != "CopyFileRange"
+			wait := 10 * time.Second
+			if blocked {
+				wait = time.Second
+			}
+			var srcDir, dstDir, src, dst Ino
+			if st := m.Mkdir(ctx, RootInode, "src"+name, 0777, 022, 0, &srcDir, nil); st != 0 {
+				t.Fatalf("mkdir src: %s", st)
+			}
+			if st := m.Mkdir(ctx, RootInode, "dst"+name, 0777, 022, 0, &dstDir, nil); st != 0 {
+				t.Fatalf("mkdir dst: %s", st)
+			}
+			if st := m.Mknod(ctx, srcDir, "f", TypeFile, 0644, 022, 0, "", &src, nil); st != 0 {
+				t.Fatalf("mknod: %s", st)
+			}
+			const size = 64 << 10
+			for i := uint32(0); i < 4; i++ {
+				var id uint64
+				if st := m.NewSlice(ctx, &id); st != 0 {
+					t.Fatalf("new slice: %s", st)
+				}
+				if st := m.Write(ctx, src, 0, i*size, Slice{Id: id, Size: size, Len: size}, time.Now()); st != 0 {
+					t.Fatalf("write: %s", st)
+				}
+			}
+
+			var once sync.Once
+			var interleaved bool
+			compacted := make(chan struct{})
+			onChunkRead(src, func() {
+				once.Do(func() {
+					go func() {
+						defer close(compacted)
+						other.(compactor).compactChunk(src, 0, false, true, 0)
+					}()
+					select {
+					case <-compacted:
+						interleaved = true
+					case <-time.After(wait):
+					}
+				})
+			})
+			var count, total uint64
+			switch name {
+			case "Clone":
+				if st := m.Clone(ctx, srcDir, src, dstDir, "f", 0, 022, 1, &count, &total); st != 0 {
+					t.Fatalf("clone: %s", st)
+				}
+			case "BatchClone":
+				// the length of the first file makes Redis clone src in another transaction
+				var big Ino
+				if st := m.Mknod(ctx, srcDir, "big", TypeFile, 0644, 022, 0, "", &big, nil); st != 0 {
+					t.Fatalf("mknod big: %s", st)
+				}
+				entries := []*Entry{
+					{Inode: big, Name: []byte("big"), Attr: &Attr{Typ: TypeFile, Length: 1 << 40}},
+					{Inode: src, Name: []byte("f"), Attr: &Attr{Typ: TypeFile}},
+				}
+				if st := m.getBase().BatchClone(ctx, srcDir, dstDir, entries, 0, 022, &count); st != 0 {
+					t.Fatalf("batch clone: %s", st)
+				}
+			case "CopyFileRange":
+				if st := m.Mknod(ctx, dstDir, "f", TypeFile, 0644, 022, 0, "", &dst, nil); st != 0 {
+					t.Fatalf("mknod dst: %s", st)
+				}
+				if st := m.CopyFileRange(ctx, src, 0, dst, 0, 4*size, 0, &count, nil); st != 0 || count != 4*size {
+					t.Fatalf("copy file range: %d bytes, %s", count, st)
+				}
+			}
+			select {
+			case <-compacted:
+			case <-time.After(time.Minute):
+				t.Fatal("the source was not compacted")
+			}
+			if interleaved == blocked {
+				t.Fatalf("compaction committed during the clone: got %t, want %t", interleaved, !blocked)
+			}
+			if ss, st := m.getBase().en.doRead(ctx, src, 0); st != 0 || len(ss) != 1 {
+				t.Fatalf("source should have 1 slice after compaction: got %d, %s", len(ss), st)
+			}
+
+			if st := m.Lookup(ctx, dstDir, "f", &dst, &Attr{}, false); st != 0 {
+				t.Fatalf("lookup clone: %s", st)
+			}
+			ss, st := m.getBase().en.doRead(ctx, dst, 0)
+			if st != 0 || len(ss) == 0 {
+				t.Fatalf("read clone: got %d slices, %s", len(ss), st)
+			}
+			mu.Lock()
+			defer mu.Unlock()
+			for _, s := range ss {
+				if deleted[s.id] {
+					t.Errorf("clone uses slice %d, which the compaction deleted", s.id)
+				}
+			}
+		})
+	}
 }
 
 func testCleanupDetachedNodes(t *testing.T, m Meta) {
