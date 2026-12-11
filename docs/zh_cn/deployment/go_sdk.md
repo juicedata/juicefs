@@ -7,9 +7,14 @@ Go SDK 让 Go 程序直接通过元数据引擎和对象存储访问 JuiceFS 文
 
 API 遵循 Go 标准库：`Client` 是绑定到一个文件系统的句柄，以 [`os.Root`](https://pkg.go.dev/os#Root) 为模型；`File` 对应 [`os.File`](https://pkg.go.dev/os#File)；`Client.FS()` 返回 [`io/fs`](https://pkg.go.dev/io/fs) 文件系统。支持的操作及与标准库的行为差异见下文。
 
+Go SDK 支持两种调用模式，提供相同的 API 和语义：
+
+- **直接调用 `pkg/fs`（默认）**：直接编译并调用 JuiceFS 的 `pkg/fs` 包。
+- **[libjfs 后端](#libjfs-backend)**：通过 `libjfs` 构建标签启用，经由 cgo 调用 libjfs 动态库，无需编译 JuiceFS 源码（例如用于企业版）。
+
 ## 快速上手
 
-使用 Go 1.25.10 及以上版本，启用 cgo 并安装 C 编译器。SDK 的包路径为 `github.com/juicedata/juicefs/sdk/go`，包名为 `juicefs`。
+使用 Go 1.25.10 及以上版本，启用 cgo 并安装 C 编译器。SDK 的包路径为 `github.com/juicedata/juicefs/sdk/go`，包名为 `juicefs`。以下步骤以默认的 `pkg/fs` 模式为例。
 
 新项目先运行 `go mod init example.com/myapp`。将 `JUICEFS_VERSION` 设为包含 Go SDK 的 JuiceFS 标签或提交。下面的命令会输出对应版本的 `go.mod` 路径。
 
@@ -207,6 +212,28 @@ http.Handle("/metrics", promhttp.HandlerFor(
 ```
 
 也可以通过 `Config.PushGateway` 将指标推送到 Pushgateway。
+
+## libjfs 后端 {#libjfs-backend}
+
+加上 `libjfs` 构建标签后，SDK 不再编译 JuiceFS 的代码，而是通过 cgo 调用 libjfs 动态库（Python SDK 和 Hadoop SDK 使用的同一个库）。API 和语义与默认构建完全相同。只能获得 libjfs 动态库、不能获得源码时（例如企业版）使用这种方式。
+
+所用的 libjfs 需要包含 Go SDK 用到的导出函数，即与 SDK 相同或更新的版本。社区版可以从源码构建：
+
+```shell
+# 在 JuiceFS 仓库的根目录执行；macOS 上请把输出文件命名为 libjfs.dylib
+go build -tags nogspt -buildmode=c-shared -o /opt/juicefs/lib/libjfs.so ./sdk/java/libjfs
+```
+
+构建程序时通过 `CGO_LDFLAGS` 指定动态库所在的目录，此时不需要 `nogspt` 标签：
+
+```shell
+CGO_LDFLAGS="-L/opt/juicefs/lib" go build -tags libjfs ./...
+```
+
+运行时动态链接器需要能找到该库：
+
+- Linux：设置 `LD_LIBRARY_PATH`，或在构建时用 `CGO_LDFLAGS="-L/opt/juicefs/lib -Wl,-rpath,/opt/juicefs/lib"` 写入搜索路径。
+- macOS：系统会去掉 `go` 命令及其子进程的 `DYLD_*` 环境变量，因此 `go run` 和 `go test` 启动的程序找不到该库。可以先 `go build`，再用 `DYLD_LIBRARY_PATH=/opt/juicefs/lib` 运行生成的程序；也可以在构建 libjfs 时加上 `-ldflags=-extldflags=-Wl,-install_name,@rpath/libjfs.dylib`，再像 Linux 一样用 `-Wl,-rpath` 写入搜索路径，此时 `go run` 和 `go test` 也能直接使用。
 
 ## 基准测试
 

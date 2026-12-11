@@ -127,6 +127,21 @@ test.fdb:
 test.sdk.go:
 	go test -tags nogspt -race -v -cover -count=1 -failfast -timeout=12m ./sdk/go/... -args -test.gocoverdir="$(shell realpath cover/)"
 
+# Builds libjfs of this repository and runs the Go SDK tests with it.
+LIBJFS_DIR ?= /tmp/juicefs-sdk-go-libjfs
+ifeq ($(shell uname -s),Darwin)
+LIBJFS_EXT := dylib
+LIBJFS_BUILD_LDFLAGS := -ldflags=-extldflags=-Wl,-install_name,@rpath/libjfs.dylib
+else
+LIBJFS_EXT := so
+LIBJFS_BUILD_LDFLAGS :=
+endif
+test.sdk.go.libjfs:
+	mkdir -p $(LIBJFS_DIR)
+	go build -tags nogspt -buildmode=c-shared $(LIBJFS_BUILD_LDFLAGS) -o $(LIBJFS_DIR)/libjfs.$(LIBJFS_EXT) ./sdk/java/libjfs
+	CGO_LDFLAGS="-L$(LIBJFS_DIR) -Wl,-rpath,$(LIBJFS_DIR)" LD_LIBRARY_PATH="$(LIBJFS_DIR)" \
+		go test -tags libjfs -race -v -cover -count=1 -failfast -timeout=12m ./sdk/go/... -args -test.gocoverdir="$(shell realpath cover/)"
+
 unit-random-test:
 	echo "Using meta:$(meta), seed: $(seed), checks:${checks}, steps: $(steps)"
 	go test ./pkg/meta/... -rapid.meta="$(meta)" -rapid.seed=$(seed) -rapid.checks=$(checks) -rapid.steps=$(steps) -run "TestFSOps" -v -failfast -count=1 -timeout=60m -cover -coverpkg=./pkg/... -args -test.gocoverdir="$(shell realpath cover/)"

@@ -98,9 +98,6 @@ var (
 
 	kerbOnce           = sync.Once{}
 	superuserChangedCb = make(map[string]struct{})
-
-	MaxDeletes = meta.RmrDefaultThreads
-	caller     = CALLER_JAVA
 )
 
 const (
@@ -199,6 +196,7 @@ type wrapper struct {
 	supergroup string
 	conf       javaConf
 	cached     bool // retained in activefs after terminate=0 without a live handle
+	fixedIds   bool // set by jfs_set_ids; updateCtx keeps the identity
 }
 
 type logWriter struct {
@@ -242,7 +240,7 @@ func jfs_set_logger(cb unsafe.Pointer) {
 func (w *wrapper) withPid(pid int64) meta.Context {
 	// mapping Java Thread ID to global one
 	ctx := meta.NewContext(w.ctx.Pid()*1000+uint32(pid), w.ctx.Uid(), w.ctx.Gids())
-	if caller == CALLER_JAVA {
+	if w.conf.Caller == CALLER_JAVA {
 		ctx = ctx.WithValue(meta.CtxKey("behavior"), BEHAVIOR_HADOOP)
 	}
 	return ctx
@@ -401,6 +399,7 @@ type javaConf struct {
 	PushRemoteWriteAuth string `json:"pushRemoteWriteAuth"`
 	GuidMask            string `json:"guidMask"`
 	Caller              int    `json:"caller"`
+	UsageTag            string `json:"usageTag,omitempty"`
 	RootGroup           string `json:"rootGroup"` // Group name mapped to GID 0.
 	Subdir              string `json:"subdir"`
 
@@ -701,11 +700,6 @@ func jfs_init(credentialPtr uintptr, count int32, cname, cjsonConf, cuser, group
 			utils.SetLogLevel(logrus.WarnLevel)
 		}
 
-		caller = jConf.Caller
-		if jConf.MaxDeletes > 0 {
-			MaxDeletes = jConf.MaxDeletes
-		}
-
 		metaConf := meta.DefaultConf()
 		metaConf.Retries = jConf.IORetries
 		metaConf.MaxDeletes = jConf.MaxDeletes
@@ -780,8 +774,9 @@ func jfs_init(credentialPtr uintptr, count int32, cname, cjsonConf, cuser, group
 			}
 			if jConf.StorageClass != "" {
 				f.Tiers[0] = object.Tier{
-					ID: 0,
-					Sc: jConf.StorageClass,
+					ID:  0,
+					Sc:  jConf.StorageClass,
+					Tag: f.Tiers[0].Tag,
 				}
 			}
 		})
@@ -878,7 +873,11 @@ func jfs_init(credentialPtr uintptr, count int32, cname, cjsonConf, cuser, group
 			go vfs.Backup(m, blob, conf.BackupMeta, conf.BackupSkipTrash)
 		}
 		if !jConf.NoUsageReport && !jConf.NoSession {
-			go usage.ReportUsage(m, "java-sdk "+version.Version())
+			tag := "java-sdk"
+			if jConf.UsageTag != "" {
+				tag = jConf.UsageTag
+			}
+			go usage.ReportUsage(m, tag+" "+version.Version())
 		}
 		jfs, err := fs.NewFileSystem(conf, m, store, registry)
 		if err != nil {
@@ -917,6 +916,7 @@ func jfs_init(credentialPtr uintptr, count int32, cname, cjsonConf, cuser, group
 				return nil, nil
 			}
 		}
+		registries[jfs] = registry
 		return jfs, pushers
 	})
 }
@@ -1012,6 +1012,9 @@ func updateUidGrouping(name string, uidstr, grouping *string) {
 }
 
 func updateCtx(w *wrapper, groups []string) {
+	if w.fixedIds {
+		return
+	}
 	if w.isSuperuser(w.user, groups) {
 		w.ctx = meta.NewContext(uint32(os.Getpid()), 0, []uint32{0})
 	} else {
@@ -1059,6 +1062,10 @@ func jfs_is_superuser(h int64, user *C.char, groups *C.char) int32 {
 
 //export jfs_term
 func jfs_term(pid int64, h int64, terminate C.int) int32 {
+	return term(pid, h, terminate != 0)
+}
+
+func term(pid int64, h int64, terminate bool) int32 {
 	w := F(h)
 	if w == nil {
 		return 0
@@ -1089,6 +1096,7 @@ func jfs_term(pid int64, h int64, terminate C.int) int32 {
 
 	fslock.Lock()
 	delete(handlers, h)
+	var ret int32
 activeLoop:
 	for k, ws := range activefs {
 		for i := range ws {
@@ -1099,12 +1107,24 @@ activeLoop:
 					flushPushers = w.pushers
 				} else {
 					_ = w.Flush()
-					if terminate != 0 {
+					if terminate {
 						for _, p := range w.pushers {
 							p.markClosing()
 						}
-						w.Close()
+						if err := w.Close(); err != nil {
+							logger.Warnf("close filesystem: %s", err)
+							ret = errno(err)
+						}
+						if m := w.Meta(); m != nil {
+							if err := m.Shutdown(); err != nil {
+								logger.Warnf("shutdown meta: %s", err)
+								if ret == 0 {
+									ret = errno(err)
+								}
+							}
+						}
 						delete(activefs, k)
+						delete(registries, w.FileSystem)
 						closePushers = w.pushers
 					} else {
 						w.cached = true
@@ -1123,7 +1143,7 @@ activeLoop:
 	} else if len(flushPushers) > 0 {
 		runPushers(flushPushers, (*metricsPusher).flush)
 	}
-	return 0
+	return ret
 }
 
 //export jfs_open
@@ -1263,7 +1283,11 @@ func jfs_rmr(pid int64, h int64, cpath *C.char) int32 {
 	if w == nil {
 		return EINVAL
 	}
-	return errno(w.Rmr(w.withPid(pid), C.GoString(cpath), false, MaxDeletes))
+	maxDeletes := w.conf.MaxDeletes
+	if maxDeletes <= 0 {
+		maxDeletes = meta.RmrDefaultThreads
+	}
+	return errno(w.Rmr(w.withPid(pid), C.GoString(cpath), false, maxDeletes))
 }
 
 //export jfs_rename
