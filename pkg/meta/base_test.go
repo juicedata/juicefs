@@ -4267,6 +4267,169 @@ func testAttrFlags(t *testing.T, m Meta) {
 	if st := m.CopyFileRange(ctx, copysrcFile, 0, copydstFile, 0, 1024, 0, nil, nil); st != syscall.EPERM {
 		t.Fatalf("copy_file_range f: %s", st)
 	}
+
+	t.Run("SetAttrFlags", func(t *testing.T) {
+		var fileIno, dirIno Ino
+		if st := m.Create(ctx, 1, "setattr_flags_file", 0644, 0, 0, &fileIno, nil); st != 0 {
+			t.Fatalf("create setattr_flags_file: %s", st)
+		}
+		defer func() {
+			_ = m.SetAttr(ctx, fileIno, SetAttrFlag, 0, &Attr{Flags: 0})
+			_ = m.Unlink(ctx, 1, "setattr_flags_file")
+		}()
+		if st := m.Mkdir(ctx, 1, "setattr_flags_dir", 0755, 0, 0, &dirIno, nil); st != 0 {
+			t.Fatalf("mkdir setattr_flags_dir: %s", st)
+		}
+		defer func() {
+			_ = m.SetAttr(ctx, dirIno, SetAttrFlag, 0, &Attr{Flags: 0})
+			_ = m.Rmdir(ctx, 1, "setattr_flags_dir")
+		}()
+
+		for _, target := range []struct {
+			name string
+			ino  Ino
+			mode uint16
+		}{
+			{"file", fileIno, 0644},
+			{"dir", dirIno, 0755},
+		} {
+			if st := m.SetAttr(ctx, target.ino, SetAttrUID|SetAttrGID|SetAttrAtime|SetAttrMtime, 0, &Attr{
+				Uid:   1000,
+				Gid:   1000,
+				Atime: 1000,
+				Mtime: 2000,
+			}); st != 0 {
+				t.Fatalf("init %s attrs: %s", target.name, st)
+			}
+
+			for _, flagCase := range []struct {
+				name       string
+				flags      uint8
+				allowTouch bool
+			}{
+				{"immutable", FlagImmutable, false},
+				{"append", FlagAppend, true},
+				{"immutable+append", FlagImmutable | FlagAppend, false},
+			} {
+				if st := m.SetAttr(ctx, target.ino, SetAttrFlag, 0, &Attr{Flags: flagCase.flags}); st != 0 {
+					t.Fatalf("%s set flags %s: %s", target.name, flagCase.name, st)
+				}
+
+				rejected := []struct {
+					name string
+					set  uint16
+					attr Attr
+				}{
+					{"chmod", SetAttrMode, Attr{Mode: 0600}},
+					{"chmod same", SetAttrMode, Attr{Mode: target.mode}},
+					{"chmod with ctime", SetAttrMode | SetAttrCtime, Attr{Mode: 0600}},
+					{"chown uid", SetAttrUID, Attr{Uid: 2000}},
+					{"chown same uid", SetAttrUID, Attr{Uid: 1000}},
+					{"chown uid with ctime", SetAttrUID | SetAttrCtime, Attr{Uid: 2000}},
+					{"chown gid", SetAttrGID, Attr{Gid: 2000}},
+					{"chown uid+gid", SetAttrUID | SetAttrGID, Attr{Uid: 2000, Gid: 2000}},
+					{"utime atime", SetAttrAtime, Attr{Atime: 3000}},
+					{"utime mtime", SetAttrMtime, Attr{Mtime: 4000}},
+					{"utime both", SetAttrAtime | SetAttrMtime, Attr{Atime: 3000, Mtime: 4000}},
+					{"utime both with ctime", SetAttrAtime | SetAttrMtime | SetAttrCtime, Attr{Atime: 3000, Mtime: 4000}},
+					{"utime same", SetAttrAtime | SetAttrMtime, Attr{Atime: 1000, Mtime: 2000}},
+					{"atime now only", SetAttrAtimeNow, Attr{}},
+					{"atime now with ctime", SetAttrAtime | SetAttrAtimeNow | SetAttrCtime, Attr{Atime: 3000}},
+					{"mtime now only", SetAttrMtimeNow, Attr{}},
+					{"mtime now with ctime", SetAttrMtime | SetAttrMtimeNow | SetAttrCtime, Attr{Mtime: 4000}},
+					{"atime now + explicit mtime", SetAttrAtimeNow | SetAttrMtime, Attr{Mtime: 4000}},
+					{"explicit atime + mtime now", SetAttrAtime | SetAttrMtimeNow, Attr{Atime: 3000}},
+					{"mtime with ctime (ordinary)", SetAttrMtime | SetAttrCtime, Attr{Mtime: 4000}},
+					{"atime now + mtime with ctime (ordinary)", SetAttrAtimeNow | SetAttrMtime | SetAttrCtime, Attr{Mtime: 4000}},
+					{"writeback touch flags (ordinary)", SetAttrAtime | SetAttrAtimeNow | SetAttrMtime | SetAttrCtime, Attr{Atime: 1000, Mtime: 4000}},
+				}
+				for _, tc := range rejected {
+					if st := m.CheckSetAttr(ctx, target.ino, tc.set, tc.attr); st != syscall.EPERM {
+						t.Fatalf("%s (%s) CheckSetAttr %s: got %s, want EPERM", target.name, flagCase.name, tc.name, st)
+					}
+					a := tc.attr
+					if st := m.SetAttr(ctx, target.ino, tc.set, 0, &a); st != syscall.EPERM {
+						t.Fatalf("%s (%s) SetAttr %s: got %s, want EPERM", target.name, flagCase.name, tc.name, st)
+					}
+				}
+
+				var got Attr
+				if st := m.GetAttr(ctx, target.ino, &got); st != 0 {
+					t.Fatalf("%s (%s) getattr: %s", target.name, flagCase.name, st)
+				}
+				if got.Mode != target.mode || got.Uid != 1000 || got.Gid != 1000 || got.Atime != 1000 || got.Mtime != 2000 {
+					t.Fatalf("%s (%s) attrs mutated on rejected SetAttr: %+v", target.name, flagCase.name, got)
+				}
+
+				// touch (both atime and mtime set to now): rejected for immutable, allowed for append-only.
+				wantTouch := syscall.EPERM
+				if flagCase.allowTouch {
+					wantTouch = 0
+				}
+				touchCases := []struct {
+					name string
+					ctx  Context
+					set  uint16
+					attr Attr
+				}{
+					{"now flags", ctx, SetAttrAtimeNow | SetAttrMtimeNow, Attr{}},
+					{"fuse now flags", ctx, SetAttrAtime | SetAttrAtimeNow | SetAttrMtime | SetAttrMtimeNow, Attr{Atime: 1000, Mtime: 2000}},
+					{"negative times", ctx, SetAttrAtime | SetAttrMtime, Attr{Atime: -1, Mtime: -1}},
+				}
+				wbCtx := WithWritebackSetAttr(ctx)
+				if target.ino == fileIno {
+					touchCases = append(touchCases, struct {
+						name string
+						ctx  Context
+						set  uint16
+						attr Attr
+					}{"writeback now flags", wbCtx, SetAttrAtime | SetAttrAtimeNow | SetAttrMtime | SetAttrCtime, Attr{Atime: 1000, Mtime: 2000}})
+				}
+				for _, tc := range touchCases {
+					if st := m.CheckSetAttr(tc.ctx, target.ino, tc.set, tc.attr); st != wantTouch {
+						t.Fatalf("%s (%s) CheckSetAttr touch %s: got %s, want %s", target.name, flagCase.name, tc.name, st, wantTouch)
+					}
+					a := tc.attr
+					if st := m.SetAttr(tc.ctx, target.ino, tc.set, 0, &a); st != wantTouch {
+						t.Fatalf("%s (%s) SetAttr touch %s: got %s, want %s", target.name, flagCase.name, tc.name, st, wantTouch)
+					}
+				}
+
+				// Validated writeback flush: allowed only on append-only regular files.
+				wantFlush := syscall.EPERM
+				if target.ino == fileIno && flagCase.allowTouch {
+					wantFlush = 0
+				}
+				flushAttr := Attr{Mtime: 2500}
+				if st := m.CheckSetAttr(wbCtx, target.ino, SetAttrMtime|SetAttrCtime, flushAttr); st != wantFlush {
+					t.Fatalf("%s (%s) CheckSetAttr writeback flush: got %s, want %s", target.name, flagCase.name, st, wantFlush)
+				}
+				if st := m.SetAttr(wbCtx, target.ino, SetAttrMtime|SetAttrCtime, 0, &flushAttr); st != wantFlush {
+					t.Fatalf("%s (%s) SetAttr writeback flush: got %s, want %s", target.name, flagCase.name, st, wantFlush)
+				}
+				if wantFlush == 0 && flushAttr.Mtime != 2500 {
+					t.Fatalf("%s (%s) writeback flush mtime = %d, want 2500", target.name, flagCase.name, flushAttr.Mtime)
+				}
+
+				if target.ino == fileIno {
+					if st := m.Truncate(ctx, fileIno, 0, 10, nil, false); st != syscall.EPERM {
+						t.Fatalf("file (%s) truncate: got %s, want EPERM", flagCase.name, st)
+					}
+					if st := m.Unlink(ctx, 1, "setattr_flags_file"); st != syscall.EPERM {
+						t.Fatalf("file (%s) unlink: got %s, want EPERM", flagCase.name, st)
+					}
+				}
+
+				// Clearing flags must still work and re-enable attribute changes.
+				if st := m.SetAttr(ctx, target.ino, SetAttrLinuxFlags, 0, &Attr{Flags: 0}); st != 0 {
+					t.Fatalf("%s (%s) clear linux flags: %s", target.name, flagCase.name, st)
+				}
+				if st := m.SetAttr(ctx, target.ino, SetAttrAtime|SetAttrMtime, 0, &Attr{Atime: 1000, Mtime: 2000}); st != 0 {
+					t.Fatalf("%s (%s) utime after clear: %s", target.name, flagCase.name, st)
+				}
+			}
+		}
+	})
 }
 
 func setAttr(t *testing.T, m Meta, inode Ino, attr *Attr) {
