@@ -21,8 +21,10 @@ import (
 	"fmt"
 	"log"
 	"os"
+	"path/filepath"
 	"runtime"
 	"sort"
+	"strings"
 	"sync"
 	"syscall"
 	"time"
@@ -1296,14 +1298,19 @@ func NewVFS(conf *Config, m meta.Meta, store chunk.ChunkStore, registerer promet
 		meta.TrashName = ".jfs" + meta.TrashName
 	}
 
-	statePath := os.Getenv("_FUSE_STATE_PATH")
+	envStatePath := os.Getenv("_FUSE_STATE_PATH")
+	statePath := envStatePath
 	if statePath == "" {
-		statePath = fmt.Sprintf("/tmp/state%d.json", os.Getppid())
+		statePath = conf.StatePath
 	}
-	if err := v.loadAllHandles(statePath); err != nil && !os.IsNotExist(err) {
-		logger.Errorf("load state from %s: %s", statePath, err)
+	if statePath != "" {
+		if err := v.loadAllHandles(statePath); err != nil && !os.IsNotExist(err) {
+			logger.Errorf("load state from %s: %s", statePath, err)
+		}
+		if envStatePath != "" && os.Getenv("JFS_SUPER_COMM") == "" && strings.HasPrefix(filepath.Base(filepath.Dir(envStatePath)), "juicefs-") {
+			_ = os.Remove(filepath.Dir(envStatePath))
+		}
 	}
-	_ = os.Rename(statePath, statePath+".bak")
 
 	go v.cleanupModified()
 	initVFSMetrics(v, writer, reader, registerer)
