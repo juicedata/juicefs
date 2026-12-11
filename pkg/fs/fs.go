@@ -638,6 +638,45 @@ func (fs *FileSystem) BatchDeleteEntries(ctx meta.Context, parent string, ps []s
 	return eno
 }
 
+type metaUnlink2 interface {
+	Unlink2(ctx meta.Context, parent Ino, name string, attr *Attr, skipCheckTrash ...bool) syscall.Errno
+}
+
+// DeleteFile removes the file p (not a directory) and returns the parent
+// directory as resolved here (logical inode) and the attributes of the entry
+// actually removed.
+func (fs *FileSystem) DeleteFile(ctx meta.Context, p string) (parent Ino, attr Attr, err syscall.Errno) {
+	defer trace.StartRegion(context.TODO(), "fs.DeleteFile").End()
+	l := vfs.NewLogContext(ctx)
+	defer func() { fs.log(l, "DeleteFile (%s): %s", p, errstr(err)) }()
+	nd, err := fs.resolveParent(ctx, p)
+	if err != 0 {
+		return
+	}
+	if nd.typ != lastNorm {
+		return 0, attr, syscall.EISDIR
+	}
+	if nd.slash {
+		// a trailing slash names a directory: never unlink a file through it
+		var inode Ino
+		var a Attr
+		if err = fs.m.Lookup(ctx, nd.dir.inode, nd.name, &inode, &a, false); err != 0 {
+			return 0, attr, err
+		}
+		if a.Typ == meta.TypeDirectory {
+			return 0, attr, syscall.EISDIR
+		}
+		return 0, attr, syscall.ENOTDIR
+	}
+	if r, ok := fs.m.(metaUnlink2); ok {
+		err = r.Unlink2(ctx, nd.dir.inode, nd.name, &attr)
+	} else {
+		err = fs.m.Unlink(ctx, nd.dir.inode, nd.name)
+	}
+	fs.InvalidateEntry(nd.dir.inode, nd.name)
+	return nd.dir.inode, attr, err
+}
+
 func (fs *FileSystem) Delete0(ctx meta.Context, p string, callByUnlink bool) (err syscall.Errno) {
 	nd, err := fs.resolveParent(ctx, p)
 	if err != 0 {
@@ -725,6 +764,25 @@ func renameComponents(p string) []string {
 }
 
 func (fs *FileSystem) Rename(ctx meta.Context, oldpath string, newpath string, flags uint32) (err syscall.Errno) {
+	return fs.Rename2(ctx, oldpath, newpath, flags, nil)
+}
+
+// RenameInfo describes what a rename actually did in the metadata engine,
+// which may differ from cached lookups when other clients changed the names.
+type RenameInfo struct {
+	SrcParent, DstParent Ino // the parent directories as resolved here (logical inodes)
+	Inode                Ino // the entry moved
+	Attr                 Attr
+	ReplacedInode        Ino // the entry replaced at the destination, 0 if none
+	Replaced             Attr
+}
+
+type metaRename2 interface {
+	Rename2(ctx meta.Context, parentSrc Ino, nameSrc string, parentDst Ino, nameDst string, flags uint32, inode *Ino, attr *Attr, tinode *Ino, tattr *Attr) syscall.Errno
+}
+
+// Rename2 is Rename that also fills info, if not nil.
+func (fs *FileSystem) Rename2(ctx meta.Context, oldpath string, newpath string, flags uint32, info *RenameInfo) (err syscall.Errno) {
 	defer trace.StartRegion(context.TODO(), "fs.Rename").End()
 	l := vfs.NewLogContext(ctx)
 	defer func() { fs.log(l, "Rename (%s,%s,%d): %s", oldpath, newpath, flags, errstr(err)) }()
@@ -755,7 +813,12 @@ func (fs *FileSystem) Rename(ctx meta.Context, oldpath string, newpath string, f
 	if err = fs.checkRename(ctx, src, dst, flags, intoSubtree); err != 0 {
 		return
 	}
-	err = fs.m.Rename(ctx, src.dir.inode, src.name, dst.dir.inode, dst.name, flags, nil, nil)
+	if r, ok := fs.m.(metaRename2); ok && info != nil {
+		info.SrcParent, info.DstParent = src.dir.inode, dst.dir.inode
+		err = r.Rename2(ctx, src.dir.inode, src.name, dst.dir.inode, dst.name, flags, &info.Inode, &info.Attr, &info.ReplacedInode, &info.Replaced)
+	} else {
+		err = fs.m.Rename(ctx, src.dir.inode, src.name, dst.dir.inode, dst.name, flags, nil, nil)
+	}
 	fs.InvalidateEntry(src.dir.inode, src.name)
 	fs.InvalidateEntry(dst.dir.inode, dst.name)
 	return

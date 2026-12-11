@@ -1872,6 +1872,13 @@ func (m *baseMeta) ReadLink(ctx Context, inode Ino, path *[]byte) syscall.Errno 
 }
 
 func (m *baseMeta) Unlink(ctx Context, parent Ino, name string, skipCheckTrash ...bool) syscall.Errno {
+	var attr Attr
+	return m.Unlink2(ctx, parent, name, &attr, skipCheckTrash...)
+}
+
+// Unlink2 is Unlink that also returns the attributes of the entry actually
+// removed (Parent may point to the trash).
+func (m *baseMeta) Unlink2(ctx Context, parent Ino, name string, attr *Attr, skipCheckTrash ...bool) syscall.Errno {
 	parent = m.checkRoot(parent)
 	if parent == RootInode && name == TrashName || parent.IsTrash() && ctx.Uid() != 0 {
 		return syscall.EPERM
@@ -1881,8 +1888,10 @@ func (m *baseMeta) Unlink(ctx Context, parent Ino, name string, skipCheckTrash .
 	}
 
 	defer m.timeit("Unlink", time.Now())
-	var attr Attr
-	err := m.en.doUnlink(ctx, parent, name, &attr, skipCheckTrash...)
+	if attr == nil {
+		attr = &Attr{}
+	}
+	err := m.en.doUnlink(ctx, parent, name, attr, skipCheckTrash...)
 	if err == 0 {
 		var diffLength uint64
 		if attr.Typ == TypeFile {
@@ -1970,6 +1979,13 @@ func (m *baseMeta) BatchClone(ctx Context, srcParent Ino, dstParent Ino, entries
 }
 
 func (m *baseMeta) Rename(ctx Context, parentSrc Ino, nameSrc string, parentDst Ino, nameDst string, flags uint32, inode *Ino, attr *Attr) syscall.Errno {
+	return m.Rename2(ctx, parentSrc, nameSrc, parentDst, nameDst, flags, inode, attr, nil, nil)
+}
+
+// Rename2 is Rename that also returns the inode and attributes of the entry
+// replaced at the destination (tinode is 0 if none), read in the same
+// transaction as the rename.
+func (m *baseMeta) Rename2(ctx Context, parentSrc Ino, nameSrc string, parentDst Ino, nameDst string, flags uint32, inode *Ino, attr *Attr, tinode *Ino, tattr *Attr) syscall.Errno {
 	parentSrc = m.checkRoot(parentSrc)
 	parentDst = m.checkRoot(parentDst)
 	if parentSrc == RootInode && nameSrc == TrashName || parentDst == RootInode && nameDst == TrashName {
@@ -2040,8 +2056,12 @@ func (m *baseMeta) Rename(ctx Context, parentSrc Ino, nameSrc string, parentDst 
 			return syscall.EDQUOT
 		}
 	}
-	tinode := new(Ino)
-	tattr := new(Attr)
+	if tinode == nil {
+		tinode = new(Ino)
+	}
+	if tattr == nil {
+		tattr = new(Attr)
+	}
 	st := m.en.doRename(ctx, parentSrc, nameSrc, parentDst, nameDst, flags, inode, tinode, attr, tattr)
 	if st == 0 && *tinode != 0 && *tinode == *inode {
 		// both names refer to the same file: POSIX requires no other action
