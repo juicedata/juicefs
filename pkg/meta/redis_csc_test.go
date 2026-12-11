@@ -360,3 +360,100 @@ func TestRedisCache(t *testing.T) {
 		require.Equal(t, newTerm, entry.term)
 	})
 }
+
+type preloadBlockingHook struct {
+	started    chan struct{}
+	ctxDone    chan struct{}
+	release    chan struct{}
+	rootAttr   string
+	signalOnce sync.Once
+}
+
+func (h *preloadBlockingHook) DialHook(next redis.DialHook) redis.DialHook { return next }
+func (h *preloadBlockingHook) ProcessPipelineHook(next redis.ProcessPipelineHook) redis.ProcessPipelineHook {
+	return next
+}
+func (h *preloadBlockingHook) ProcessHook(next redis.ProcessHook) redis.ProcessHook {
+	return func(ctx context.Context, cmd redis.Cmder) error {
+		if cmd.Name() == "get" {
+			h.signalOnce.Do(func() { close(h.started) })
+			<-ctx.Done()
+			close(h.ctxDone)
+			<-h.release
+			rsp := cmd.(*redis.StringCmd)
+			rsp.SetVal(h.rootAttr)
+			rsp.SetErr(nil)
+			return nil
+		}
+		if err := ctx.Err(); err != nil {
+			cmd.SetErr(err)
+			return err
+		}
+		return next(ctx, cmd)
+	}
+}
+
+func TestRedisPreloadCacheCloseSession(t *testing.T) {
+	conf := testConfig()
+	conf.ReadOnly = true
+	conf.Heartbeat = time.Hour
+
+	rdb := redis.NewClient(&redis.Options{
+		Addr:       "127.0.0.1:0",
+		MaxRetries: -1,
+	})
+	m := &redisMeta{
+		baseMeta: newBaseMeta("127.0.0.1:0", conf),
+		rdb:      rdb,
+		cache:    newRedisCache("", 1000, time.Minute, 10),
+	}
+	m.en = m
+	m.fmt.Store(&Format{})
+
+	hook := &preloadBlockingHook{
+		started:  make(chan struct{}),
+		ctxDone:  make(chan struct{}),
+		release:  make(chan struct{}),
+		rootAttr: string(m.marshal(&Attr{Typ: TypeDirectory, Mode: 0755})),
+	}
+	var releaseOnce sync.Once
+	release := func() { releaseOnce.Do(func() { close(hook.release) }) }
+	defer release()
+	rdb.AddHook(hook)
+
+	require.NoError(t, m.NewSession(false))
+
+	select {
+	case <-hook.started:
+	case <-time.After(3 * time.Second):
+		t.Fatal("preloadCache did not start")
+	}
+
+	closeErr := make(chan error, 1)
+	go func() {
+		closeErr <- m.CloseSession()
+	}()
+
+	select {
+	case <-hook.ctxDone:
+	case <-time.After(3 * time.Second):
+		t.Fatal("CloseSession did not cancel preloadCache context")
+	}
+
+	select {
+	case err := <-closeErr:
+		t.Fatalf("CloseSession returned before preloadCache exited (err=%v)", err)
+	case <-time.After(50 * time.Millisecond):
+	}
+
+	release()
+
+	select {
+	case err := <-closeErr:
+		require.NoError(t, err)
+	case <-time.After(3 * time.Second):
+		t.Fatal("CloseSession did not finish after preloadCache exited")
+	}
+
+	require.NoError(t, m.Shutdown())
+}
