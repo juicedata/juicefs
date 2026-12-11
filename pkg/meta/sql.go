@@ -5542,6 +5542,7 @@ func (m *dbMeta) LoadMeta(r io.Reader) error {
 		})
 	}
 	var wg sync.WaitGroup
+	var flushRemainder bool
 	for i := range chs {
 		chs[i] = make(chan interface{}, batch*2)
 		wg.Add(1)
@@ -5557,7 +5558,7 @@ func (m *dbMeta) LoadMeta(r io.Reader) error {
 					buffer = buffer[:0]
 				}
 			}
-			if len(buffer) > 0 {
+			if flushRemainder && len(buffer) > 0 {
 				if err := insert(i, buffer); err != nil {
 					logger.Fatalf("Write %d beans in channel %d: %s", len(buffer), i, err)
 				}
@@ -5565,15 +5566,25 @@ func (m *dbMeta) LoadMeta(r io.Reader) error {
 		}(i)
 	}
 
+	finishWrites := func(flush bool) {
+		flushRemainder = flush
+		for _, c := range chs {
+			close(c)
+		}
+		wg.Wait()
+	}
+
 	var aclMaxId uint32 = 0
 	dm, counters, parents, refs, err := loadEntries(r,
 		func(e *DumpedEntry) { m.loadEntry(e, chs, &aclMaxId) },
 		func(ck *chunkKey) { chs[3] <- &sliceRef{ck.id, ck.size, 1} })
 	if err != nil {
+		finishWrites(false)
 		return err
 	}
 	m.setFormat(&dm.Setting)
 	if err = m.loadDumpedACLs(Background()); err != nil {
+		finishWrites(false)
 		return err
 	}
 
@@ -5588,10 +5599,7 @@ func (m *dbMeta) LoadMeta(r io.Reader) error {
 	for _, d := range dm.DelFiles {
 		chs[5] <- &delfile{d.Inode, d.Length, d.Expire}
 	}
-	for _, c := range chs {
-		close(c)
-	}
-	wg.Wait()
+	finishWrites(true)
 
 	// update chunkRefs
 	if err = m.txn(func(s *xorm.Session) error {

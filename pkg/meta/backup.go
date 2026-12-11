@@ -289,7 +289,7 @@ func readJSONBaseline(r io.Reader, format *Format, seen map[uint64]struct{}) (in
 }
 
 // skipJSONValue skips the next value without retaining it in memory.
-func skipJSONValue(dec *json.Decoder) error {
+func skipJSONValue(dec interface{ Token() (json.Token, error) }) error {
 	depth := 0
 	for {
 		token, err := dec.Token()

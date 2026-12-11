@@ -504,6 +504,7 @@ func loadEntries(r io.Reader, load func(*DumpedEntry), addChunk func(*chunkKey))
 	}
 
 	progress := utils.NewProgress(false)
+	defer progress.Done()
 	bar := progress.AddCountBar("Loaded entries", 1) // with root
 	dm = &DumpedMeta{}
 	counters = &DumpedCounters{ // rebuild counters
@@ -544,14 +545,23 @@ func loadEntries(r io.Reader, load func(*DumpedEntry), addChunk func(*chunkKey))
 			_, err = decodeEntry(dec, 0, counters, parents, dm.Quotas, refs, bar, load, addChunk)
 		case "Trash":
 			_, err = decodeEntry(dec, 1, counters, parents, nil, refs, bar, load, addChunk)
+		default:
+			err = skipJSONValue(dec)
 		}
 		if err != nil {
 			err = fmt.Errorf("load %v: %s", name, err)
 			return
 		}
 	}
-	_, _ = dec.Token() // }
-	progress.Done()
+	end, err := dec.Token()
+	if err != nil {
+		err = fmt.Errorf("read end of metadata dump: %w", err)
+		return
+	}
+	if end != json.Delim('}') {
+		err = errors.New("invalid metadata dump: expected closing '}'")
+		return
+	}
 
 	if err = dm.validate(); err != nil {
 		return
@@ -685,6 +695,8 @@ func decodeEntry(dec *json.Decoder, parent Ino, cs *DumpedCounters, parents map[
 			err = dec.Decode(&e.AccessACL)
 		case "posix_acl_default":
 			err = dec.Decode(&e.DefaultACL)
+		default:
+			err = skipJSONValue(dec)
 		}
 		if err != nil {
 			return nil, fmt.Errorf("decode %v: %s", name, err)

@@ -107,6 +107,8 @@ juicefs load redis://192.168.1.6:6379 meta-dump
 juicefs load redis://192.168.1.6:6379 meta-dump --binary
 ```
 
+If the JSON input ends before the closing brace of the outer object, `load` returns an error. Retry with a complete dump and an empty database.
+
 Binary backups may contain repeated records, for example when Redis `SCAN` returns the same key more than once. When loading nodes, directory entries, chunks, symlinks, and extended attributes into SQLite, MySQL, or PostgreSQL, JuiceFS skips duplicate keys and logs the submitted, inserted, and skipped counts for each affected batch. Existing records are retained without comparing their contents; concurrent loading does not guarantee which occurrence is kept. MySQL uses `INSERT IGNORE`, which can also convert some invalid values into warnings.
 
 JSON imports recalculate file system statistics, including space usage and inode counters. Binary imports preserve the dumped counters when the backup identifies Redis as its source. SQL/KV backups and older backups without source information rebuild counters from the restored records, regardless of the destination engine, including Redis. If you have a deep understanding of the metadata design of JuiceFS, you can also modify the metadata backup file before restoring to debug.
