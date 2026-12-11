@@ -284,22 +284,38 @@ func Duration(s string) time.Duration {
 	}
 	v, err := strconv.ParseFloat(s, 64)
 	if err == nil {
-		return time.Microsecond * time.Duration(v*1e6)
+		us := math.Round(v * 1e6)
+		if ns := us * float64(time.Microsecond); !(ns >= -1<<63 && ns < 1<<63) {
+			logger.Warnf("Invalid duration value: %s, setting it to 0", s)
+			return 0
+		}
+		return time.Microsecond * time.Duration(us)
 	}
 
 	err = nil
-	var d time.Duration
+	var d, dayDur time.Duration
 	p := strings.Index(s, "d")
 	if p >= 0 {
 		v, err = strconv.ParseFloat(s[:p], 64)
+		if err == nil {
+			dayNs := math.Round(v * float64(24*time.Hour))
+			if !(dayNs >= -1<<63 && dayNs < 1<<63) {
+				err = fmt.Errorf("duration out of range: %s", s[:p])
+			} else {
+				dayDur = time.Duration(dayNs)
+			}
+		}
 	}
 	if err == nil && s[p+1:] != "" {
 		d, err = time.ParseDuration(s[p+1:])
+	}
+	if err == nil && ((d > 0 && dayDur > math.MaxInt64-d) || (d < 0 && dayDur < math.MinInt64-d)) {
+		err = fmt.Errorf("duration overflow: %s", s)
 	}
 
 	if err != nil {
 		logger.Warnf("Invalid duration value: %s, setting it to 0", s)
 		return 0
 	}
-	return d + time.Hour*time.Duration(v*24)
+	return d + dayDur
 }
