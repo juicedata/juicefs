@@ -651,7 +651,8 @@ func (f *fileReader) readCached(ctx meta.Context, offset uint64, buf []byte) (in
 		return 0, false
 	}
 	f.Lock()
-	if f.shouldStop() || offset+size > f.length {
+	// offset+size may wrap around for a negative offset converted to uint64
+	if f.shouldStop() || offset >= f.length || size > f.length-offset {
 		f.Unlock()
 		return 0, false
 	}
@@ -688,6 +689,15 @@ func (f *fileReader) readCached(ctx meta.Context, offset uint64, buf []byte) (in
 		pos += s.Len
 	}
 	clear(buf[read:size]) // hole after the last slice
+	// A truncate that finished while the lock was released makes the slices
+	// above read as a hole past the new end of file; let the regular path
+	// clip the read to the current length instead.
+	f.Lock()
+	stale := f.shouldStop() || offset >= f.length || size > f.length-offset
+	f.Unlock()
+	if stale {
+		return 0, false
+	}
 	return int(size), true
 }
 

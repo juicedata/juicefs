@@ -572,6 +572,10 @@ func TestReadCachedFallbacks(t *testing.T) {
 	if _, ok := fr.readCached(ctx, uint64(len(data))-2048, buf); ok {
 		t.Fatalf("read past the end should not take the fast path")
 	}
+	// pkg/fs passes a negative offset through as uint64, so offset+len wraps to 0
+	if _, ok := fr.readCached(ctx, -uint64(len(buf)), buf); ok {
+		t.Fatalf("read at a negative offset should not take the fast path")
+	}
 	if _, ok := fr.readCached(ctx, 0, buf); ok {
 		t.Fatalf("read at offset 0 should not take the fast path")
 	}
@@ -598,5 +602,17 @@ func TestReadCachedFallbacks(t *testing.T) {
 	defer bfr.Close(ctx)
 	if _, ok := bfr.readCached(ctx, 1, buf[:3]); ok {
 		t.Fatalf("uncached chunk reader should not take the fast path")
+	}
+
+	// a truncate to 0 finishes before the meta lookup returns
+	var tfr *fileReader
+	tm := &readerTestMeta{read: func() ([]meta.Slice, syscall.Errno) {
+		tfr.r.Truncate(tfr.inode, 0)
+		return nil, 0
+	}}
+	tstore := &readerTestStore{read: func(p *chunk.Page, _ int) (int, error) { return len(p.Data), nil }}
+	tfr, _ = newReaderTestFile(t, tm, tstore, 1<<20)
+	if n, eno := tfr.Read(ctx, 4096, buf); n != 0 || eno != 0 {
+		t.Fatalf("read truncated during the meta lookup: (%d,%s), want (0,0)", n, eno)
 	}
 }
