@@ -172,7 +172,7 @@ func findMountpoint(fpath string) (string, error) {
 		dir = filepath.Dir(dir)
 	}
 	mp := findMountRoot(dir)
-	if fp, err := openControlFile(mp); err == nil {
+	if fp, err := openController(mp); err == nil {
 		_ = fp.Close()
 		return mp, nil
 	}
