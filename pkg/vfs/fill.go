@@ -160,6 +160,10 @@ func (c *CacheFiller) cacheFile(ctx meta.Context, action CacheAction, resp *Cach
 }
 
 func (c *CacheFiller) Cache(ctx meta.Context, action CacheAction, paths []string, threads int, resp *CacheResponse) {
+	c.cacheUnder(ctx, meta.RootInode, action, paths, threads, resp)
+}
+
+func (c *CacheFiller) cacheUnder(ctx meta.Context, scope Ino, action CacheAction, paths []string, threads int, resp *CacheResponse) {
 	if resp == nil {
 		resp = &CacheResponse{Locations: make(map[string]uint64)}
 	}
@@ -187,7 +191,7 @@ func (c *CacheFiller) Cache(ctx meta.Context, action CacheAction, paths []string
 			logger.Warnf("Skipped %q: %s", p, err)
 			continue
 		}
-		if st := c.resolve(ctx, pathOnly, &inode, attr); st != 0 {
+		if st := c.resolve(ctx, scope, pathOnly, &inode, attr); st != 0 {
 			logger.Warnf("Failed to resolve path %s: %s", pathOnly, st)
 			continue
 		}
@@ -253,13 +257,13 @@ func parseRanges(spec string) ([]ByteRange, error) {
 	return merged, nil
 }
 
-func (c *CacheFiller) resolve(ctx meta.Context, p string, inode *Ino, attr *Attr) syscall.Errno {
+func (c *CacheFiller) resolve(ctx meta.Context, scope Ino, p string, inode *Ino, attr *Attr) syscall.Errno {
 	var inodePrefix = "inode:"
 	if strings.HasPrefix(p, inodePrefix) {
 		i, err := strconv.ParseUint(p[len(inodePrefix):], 10, 64)
 		if err == nil {
 			*inode = meta.Ino(i)
-			if !c.meta.IsUnderRoot(ctx, *inode) {
+			if !isUnderDir(ctx, c.meta, *inode, scope) {
 				return syscall.ENOENT
 			}
 			return c.meta.GetAttr(ctx, *inode, attr)
@@ -268,6 +272,9 @@ func (c *CacheFiller) resolve(ctx meta.Context, p string, inode *Ino, attr *Attr
 	p = strings.Trim(p, "/")
 	err := c.meta.Resolve(ctx, 1, p, inode, attr, false)
 	if err != syscall.ENOTSUP {
+		if err == 0 && !isUnderDir(ctx, c.meta, *inode, scope) {
+			return syscall.ENOENT
+		}
 		return err
 	}
 
@@ -302,7 +309,7 @@ func (c *CacheFiller) resolve(ctx meta.Context, p string, inode *Ino, attr *Attr
 				return syscall.ENOTSUP
 			}
 			target = path.Join(strings.Join(ss[:i], "/"), target)
-			if err = c.resolve(ctx, target, inode, attr); err != 0 {
+			if err = c.resolve(ctx, scope, target, inode, attr); err != 0 {
 				return err
 			}
 		}
@@ -313,6 +320,9 @@ func (c *CacheFiller) resolve(ctx meta.Context, p string, inode *Ino, attr *Attr
 		if err = c.meta.GetAttr(ctx, *inode, attr); err != 0 {
 			return err
 		}
+	}
+	if !isUnderDir(ctx, c.meta, *inode, scope) {
+		return syscall.ENOENT
 	}
 	return 0
 }
