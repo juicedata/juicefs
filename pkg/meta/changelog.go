@@ -32,6 +32,7 @@ const (
 	OpUnlinkBatch          = "UNLINKBATCH"
 	OpRmdir                = "RMDIR"
 	OpMove                 = "MOVE"
+	OpMoveInherit          = "MOVEINHERIT"
 	OpLink                 = "LINK"
 	OpSetAttr              = "SETATTR"
 	OpTruncate             = "TRUNCATE"
@@ -85,6 +86,7 @@ var changelogOps = map[string]changelogOpSpec{
 	OpUnlinkBatch:          {variadic, variadic},
 	OpRmdir:                {3, 1},
 	OpMove:                 {10, 1},
+	OpMoveInherit:          {13, 1},
 	OpLink:                 {4, 1},
 	OpSetAttr:              {15, 0},
 	OpTruncate:             {4, 0},
@@ -136,6 +138,15 @@ func (s changelogOpSpec) String() string {
 		return strconv.Itoa(n)
 	}
 	return fmt.Sprintf("(args=%s, results=%s)", count(s.args), count(s.results))
+}
+
+// moveChangelog records the requested creation mode, umask, and resolved GID for
+// inherited moves. Replay uses the historical destination parent's default ACL.
+func moveChangelog(src Ino, srcName string, dst Ino, dstName string, flags uint32, overwritten, trash Ino, opened, updateSrc, updateDst bool, inode Ino, inherit bool, mode, cumask uint16, gid uint32) string {
+	if inherit {
+		return fmt.Sprintf("MOVEINHERIT(%d,%s,%d,%s,%d,%d,%d,%t,%t,%t,%d,%d,%d):%d", src, logEncode2(srcName), dst, logEncode2(dstName), flags, overwritten, trash, opened, updateSrc, updateDst, mode, cumask, gid, inode)
+	}
+	return fmt.Sprintf("MOVE(%d,%s,%d,%s,%d,%d,%d,%t,%t,%t):%d", src, logEncode2(srcName), dst, logEncode2(dstName), flags, overwritten, trash, opened, updateSrc, updateDst, inode)
 }
 
 // ErrUnknownChangelogOp indicates an operation unknown to Validate.

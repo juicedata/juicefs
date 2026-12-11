@@ -38,6 +38,7 @@ type replayState struct {
 	TokenId uint32       // Source token ID for STORETOKEN.
 	Trash   Ino          // Source trash directory; zero skips trash.
 	Sid     uint64       // Source session ID for sustained inodes.
+	MoveGID *uint32      // Source GID resolved by an inherited move.
 	Mode    *uint16      // Source mode of a created or re-permissioned inode.
 	Parents map[Ino]bool // Whether the source updated each parent directory.
 	Opened  map[Ino]bool // Whether each inode was open on the source when removed.
@@ -308,7 +309,7 @@ func (r *Replayer) Replay(ctx Context, e *ChangeEntry) error {
 			return r.unlinkBatch(ctx, e)
 		case OpRmdir:
 			return r.rmdir(ctx, e)
-		case OpMove:
+		case OpMove, OpMoveInherit:
 			return r.move(ctx, e)
 		case OpClone:
 			return r.clone(ctx, e)
@@ -636,7 +637,26 @@ func (r *Replayer) move(ctx Context, e *ChangeEntry) error {
 		r.dst.getBase().doFlushDirStat()
 	}
 	var inode Ino
-	if err := changelogCall(e, r.dst.Rename(ctx, parentSrc, nameSrc, parentDst, nameDst, flags, &inode, nil)); err != nil {
+	var st syscall.Errno
+	if e.Op == OpMoveInherit {
+		mode, err := e.Uint16(10)
+		if err != nil {
+			return err
+		}
+		cumask, err := e.Uint16(11)
+		if err != nil {
+			return err
+		}
+		gid, err := e.Uint32(12)
+		if err != nil {
+			return err
+		}
+		state.MoveGID = &gid
+		st = r.dst.RenameWithInheritedMetadata(ctx, parentSrc, nameSrc, parentDst, nameDst, flags, mode, cumask, &inode, nil)
+	} else {
+		st = r.dst.Rename(ctx, parentSrc, nameSrc, parentDst, nameDst, flags, &inode, nil)
+	}
+	if err := changelogCall(e, st); err != nil {
 		return err
 	}
 	return changelogVerifyIno(e, 0, inode)

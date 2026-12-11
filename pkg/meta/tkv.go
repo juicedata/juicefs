@@ -2226,7 +2226,7 @@ func (m *kvMeta) doRmdir(ctx Context, parent Ino, name string, pinode *Ino, oldA
 	return errno(err)
 }
 
-func (m *kvMeta) doRename(ctx Context, parentSrc Ino, nameSrc string, parentDst Ino, nameDst string, flags uint32, inode, tInode *Ino, attr, tAttr *Attr) syscall.Errno {
+func (m *kvMeta) doRename(ctx Context, parentSrc Ino, nameSrc string, parentDst Ino, nameDst string, flags uint32, inheritMetadata bool, mode, cumask uint16, inode, tInode *Ino, attr, tAttr *Attr) syscall.Errno {
 	var trash Ino
 	if st := m.checkTrash(parentDst, &trash); st != 0 {
 		return st
@@ -2237,6 +2237,7 @@ func (m *kvMeta) doRename(ctx Context, parentSrc Ino, nameSrc string, parentDst 
 	var dtyp uint8
 	var tattr Attr
 	var newSpace, newInode int64
+	var oldGid, newGid uint32
 	parentLocks := []Ino{parentDst}
 	if !parentSrc.IsTrash() { // there should be no conflict if parentSrc is in trash, relax lock to accelerate `restore` subcommand
 		parentLocks = append(parentLocks, parentSrc)
@@ -2249,6 +2250,7 @@ func (m *kvMeta) doRename(ctx Context, parentSrc Ino, nameSrc string, parentDst 
 		tattr = Attr{}
 		*tInode, *tAttr = 0, Attr{}
 		newSpace, newInode = 0, 0
+		oldGid, newGid = 0, 0
 		buf := tx.get(m.entryKey(parentSrc, nameSrc))
 		if buf == nil && m.conf.CaseInsensi {
 			if e := m.resolveCase(ctx, parentSrc, nameSrc); e != nil {
@@ -2426,6 +2428,19 @@ func (m *kvMeta) doRename(ctx Context, parentSrc Ino, nameSrc string, parentDst 
 			dattr.Ctimensec = uint32(now.Nanosecond())
 			dupdate = true
 		}
+		if inheritMetadata {
+			if iattr.Typ != TypeFile {
+				return syscall.EINVAL
+			}
+			oldGid = iattr.Gid
+			if err := m.inheritFileAttr(ctx, &dattr, &iattr, mode, cumask,
+				func(id uint32) (*aclAPI.Rule, error) { return m.getACL(tx, id) },
+				func(rule *aclAPI.Rule) (uint32, error) { return m.insertACL(tx, rule) }); err != nil {
+				return err
+			}
+			newGid = iattr.Gid
+			m.runRenameMetadataConcurrencyHook(ctx)
+		}
 		iattr.Ctime = now.Unix()
 		iattr.Ctimensec = uint32(now.Nanosecond())
 		if inode != nil {
@@ -2511,7 +2526,14 @@ func (m *kvMeta) doRename(ctx Context, parentSrc Ino, nameSrc string, parentDst 
 		if dupdate {
 			tx.set(m.inodeKey(parentDst), m.marshal(&dattr))
 		}
-		m.genLog(tx, now, "MOVE(%d,%s,%d,%s,%d,%d,%d,%t,%t,%t):%d", parentSrc, logEncode2(nameSrc), parentDst, logEncode2(nameDst), flags, dino, trash, opened, supdate, dupdate, ino)
+		if inheritMetadata {
+			if st := m.checkInheritedMoveQuota(ctx, oldGid, newGid, iattr.Length, tattr.Gid, newSpace, newInode); st != 0 {
+				return st
+			}
+		}
+		if m.getFormat().ChangeLog {
+			m.doGenLog(tx, now, "%s", moveChangelog(parentSrc, nameSrc, parentDst, nameDst, flags, dino, trash, opened, supdate, dupdate, ino, inheritMetadata, mode, cumask, newGid))
+		}
 		return nil
 	}, parentLocks...)
 
@@ -2529,6 +2551,11 @@ func (m *kvMeta) doRename(ctx Context, parentSrc Ino, nameSrc string, parentDst 
 			m.updateStats(newSpace, newInode)
 			m.updateUserGroupStat(ctx, tattr.Uid, tattr.Gid, newSpace, newInode)
 		}
+	}
+	if err == nil && inheritMetadata && oldGid != newGid {
+		space := align4K(attr.Length)
+		m.updateUserGroupStat(ctx, 0, oldGid, -space, -1)
+		m.updateUserGroupStat(ctx, 0, newGid, space, 1)
 	}
 	return errno(err)
 }

@@ -469,6 +469,23 @@ func (m *baseMeta) checkGroupQuota(ctx Context, gid uint64, space, inodes int64)
 	return q.check(space, inodes)
 }
 
+// checkInheritedMoveQuota accounts for an overwritten inode only if this
+// transaction actually frees its usage in the incoming file's new group.
+func (m *baseMeta) checkInheritedMoveQuota(ctx Context, oldGID, newGID uint32, length uint64, replacedGID uint32, replacedSpace, replacedInodes int64) syscall.Errno {
+	if oldGID == newGID {
+		return 0
+	}
+	space, inodes := align4K(length), int64(1)
+	if replacedInodes < 0 && replacedGID == newGID {
+		space += replacedSpace
+		inodes += replacedInodes
+	}
+	if m.checkGroupQuota(ctx, uint64(newGID), space, inodes) {
+		return syscall.EDQUOT
+	}
+	return 0
+}
+
 func (m *baseMeta) updateDirQuota(ctx Context, inode Ino, space, inodes int64) {
 	if !m.getFormat().DirStats {
 		return
