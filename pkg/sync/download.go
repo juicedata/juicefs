@@ -129,6 +129,7 @@ func (r *parallelDownloader) Read(b []byte) (int, error) {
 		return 0, nil
 	}
 	if r.off >= r.fsize {
+		r.cancel(io.EOF)
 		return 0, io.EOF
 	}
 	if r.buf == nil {
@@ -155,6 +156,9 @@ func (r *parallelDownloader) Read(b []byte) (int, error) {
 	if len(r.cur) == 0 {
 		r.releaseBuf()
 	}
+	if r.off >= r.fsize {
+		r.cancel(io.EOF) // let the scheduler exit even if Close is not called
+	}
 	if copiedBytes != nil {
 		copiedBytes.IncrInt64(int64(n))
 	}
@@ -175,7 +179,8 @@ func (r *parallelDownloader) discard(res chan block) {
 	<-r.bufs
 }
 
-// Close stops prefetching and releases all held slots; it must be called.
+// Close stops prefetching and releases all held slots. It must be called
+// unless the downloader has been read to EOF.
 func (r *parallelDownloader) Close() {
 	r.cancel(errDownloaderClosed) // also wakes up a concurrent Read
 	r.mu.Lock()

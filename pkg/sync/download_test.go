@@ -347,6 +347,29 @@ func TestDownloadClose(t *testing.T) {
 		})
 	})
 
+	t.Run("read to EOF without close", func(t *testing.T) {
+		for _, size := range []int{0, len(content)} {
+			synctest.Test(t, func(t *testing.T) {
+				sem, bufs := make(chan int, 2), make(chan int, 2)
+				r := newParallelDownloader(src, "key", int64(size), 2, sem, bufs)
+				if size == 0 {
+					if _, err := r.Read(make([]byte, 1)); err != io.EOF {
+						t.Fatalf("Read: %v", err)
+					}
+				} else if _, err := io.ReadFull(r, make([]byte, size)); err != nil {
+					t.Fatal(err)
+				}
+				if _, err := r.Read(make([]byte, 1)); err != io.EOF {
+					t.Fatalf("Read after EOF: %v", err)
+				}
+				synctest.Wait()
+				if n := len(sem) + len(bufs); n != 0 {
+					t.Fatalf("retained %d slots", n)
+				}
+			}) // fails if the scheduler goroutine is still blocked
+		}
+	})
+
 	t.Run("concurrent released after download", func(t *testing.T) {
 		synctest.Test(t, func(t *testing.T) {
 			sem, bufs := make(chan int, 1), make(chan int, 3)
