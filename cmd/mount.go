@@ -19,6 +19,7 @@ package cmd
 import (
 	"bufio"
 	"context"
+	"errors"
 	"fmt"
 	"log"
 	"net"
@@ -47,6 +48,10 @@ import (
 	"github.com/juicedata/juicefs/pkg/version"
 	"github.com/juicedata/juicefs/pkg/vfs"
 )
+
+const MountFlushExitCode = 12
+
+var ErrMountFlush = errors.New("flush all delayed data")
 
 func cmdMount() *cli.Command {
 	return &cli.Command{
@@ -653,11 +658,19 @@ func mount(c *cli.Context) error {
 	v.UpdateFormat = updateFormat(c)
 	initBackgroundTasks(c, vfsConf, metaConf, metaCli, blob, registerer, registry)
 	mountMain(v, c)
-	if err := v.FlushAll(""); err != nil {
-		logger.Errorf("flush all delayed data: %s", err)
-	}
-	err = metaCli.CloseSession()
+	flushErr := v.FlushAll("")
+	closeErr := metaCli.CloseSession()
 	object.Shutdown(blob)
-	logger.Infof("The juicefs mount process exit successfully, mountpoint: %q", metaConf.MountPoint)
+	err = mountShutdownError(flushErr, closeErr)
+	if err == nil {
+		logger.Infof("The juicefs mount process exit successfully, mountpoint: %q", metaConf.MountPoint)
+	}
 	return err
+}
+
+func mountShutdownError(flushErr, closeErr error) error {
+	if flushErr != nil {
+		return errors.Join(fmt.Errorf("%w: %w", ErrMountFlush, flushErr), closeErr)
+	}
+	return closeErr
 }

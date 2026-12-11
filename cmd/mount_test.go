@@ -180,6 +180,17 @@ func umountTemp(t *testing.T) {
 	}
 }
 
+func TestMountShutdownError(t *testing.T) {
+	flushErr, closeErr := errors.New("flush"), errors.New("close")
+	require.NoError(t, mountShutdownError(nil, nil))
+	require.Same(t, closeErr, mountShutdownError(nil, closeErr))
+	require.ErrorIs(t, mountShutdownError(flushErr, nil), flushErr)
+	err := mountShutdownError(flushErr, closeErr)
+	require.ErrorIs(t, err, ErrMountFlush)
+	require.ErrorIs(t, err, flushErr)
+	require.ErrorIs(t, err, closeErr)
+}
+
 func TestMount(t *testing.T) {
 	mountTemp(t, nil, nil, nil)
 	defer umountTemp(t)

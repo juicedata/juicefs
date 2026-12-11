@@ -1060,6 +1060,9 @@ func launchMount(c *cli.Context, mp string, conf *vfs.Config) error {
 		} else {
 			var exitError *exec.ExitError
 			if ok := errors.As(err, &exitError); ok {
+				if exitError.ExitCode() == MountFlushExitCode {
+					return fmt.Errorf("mount worker failed its final flush: %w", err)
+				}
 				if waitStatus, ok := exitError.Sys().(syscall.WaitStatus); ok && waitStatus.ExitStatus() == meta.UmountCode {
 					logger.Errorf("received umount exit code")
 					_ = doUmount(mp, true)

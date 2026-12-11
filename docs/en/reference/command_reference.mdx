@@ -648,6 +648,8 @@ Mount a volume. The volume must be formatted in advance.
 
 JuiceFS can be mounted by root or normal user, but due to their privilege differences, cache directory and log path will vary, read below descriptions for more.
 
+A foreground mount exits with a nonzero status if it cannot flush buffered data during a normal unmount.
+
 #### Synopsis
 
 ```shell

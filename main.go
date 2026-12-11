@@ -17,10 +17,12 @@
 package main
 
 import (
+	"errors"
 	"os"
 
 	"github.com/juicedata/juicefs/cmd"
 	"github.com/juicedata/juicefs/pkg/utils"
+	"github.com/sirupsen/logrus"
 )
 
 var logger = utils.GetLogger("juicefs")
@@ -28,6 +30,10 @@ var logger = utils.GetLogger("juicefs")
 func main() {
 	err := cmd.Main(os.Args)
 	if err != nil {
+		if errors.Is(err, cmd.ErrMountFlush) {
+			logger.Logger.Log(logrus.FatalLevel, err)
+			logger.Exit(cmd.MountFlushExitCode)
+		}
 		logger.Fatal(err)
 	}
 }
