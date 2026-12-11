@@ -101,6 +101,7 @@ type engine interface {
 	doDeleteSlice(id uint64, size uint32) error
 
 	doCloneEntry(ctx Context, srcIno Ino, parent Ino, name string, ino Ino, attr *Attr, cmode uint8, cumask uint16, top bool) syscall.Errno
+	// doBatchClone populates result with the committed entries even if a later sub-batch fails.
 	doBatchClone(ctx Context, srcParent Ino, dstParent Ino, entries []*Entry, cmode uint8, cumask uint16, result *batchCloneResult) syscall.Errno
 	doAttachDirNode(ctx Context, parent Ino, dstIno Ino, name string) syscall.Errno
 	doFindDetachedNodes(t time.Time) []Ino
@@ -1955,12 +1956,16 @@ func (m *baseMeta) BatchClone(ctx Context, srcParent Ino, dstParent Ino, entries
 	}
 	var r batchCloneResult
 	st := m.en.doBatchClone(ctx, srcParent, dstParent, entries, cmode, cumask, &r)
-	if st == 0 {
+	if r.inodes > 0 {
+		statCtx := ctx
+		if statCtx.Canceled() {
+			statCtx = WrapWithoutCancel(context.WithoutCancel(ctx), ctx.Pid(), ctx.Uid(), ctx.Gids())
+		}
 		m.en.updateStats(r.space, r.inodes)
-		m.updateDirStat(ctx, dstParent, r.length, r.space, r.inodes)
-		m.updateDirQuota(ctx, dstParent, r.space, r.inodes)
+		m.updateDirStat(statCtx, dstParent, r.length, r.space, r.inodes)
+		m.updateDirQuota(statCtx, dstParent, r.space, r.inodes)
 		for _, q := range r.deltas {
-			m.updateUserGroupStat(ctx, q.Uid, q.Gid, q.Space, q.Inodes)
+			m.updateUserGroupStat(statCtx, q.Uid, q.Gid, q.Space, q.Inodes)
 		}
 		if count != nil {
 			atomic.AddUint64(count, uint64(r.inodes))
