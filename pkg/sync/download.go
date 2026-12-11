@@ -44,7 +44,6 @@ type parallelDownloader struct {
 	buf *[]byte    // current block, holds a slot
 	cur []byte     // unread part of buf
 	off int64
-	err error
 }
 
 type block struct {
@@ -64,7 +63,13 @@ var downloadBufPool = sync.Pool{
 }
 
 func (r *parallelDownloader) download() {
-	defer close(r.blocks)
+	defer func() {
+		close(r.blocks)
+		<-r.ctx.Done()              // until Close or the first error
+		for res := range r.blocks { // blocks not taken by Read
+			r.discard(res)
+		}
+	}()
 	for off := int64(0); off < r.fsize; off += r.blockSize {
 		select {
 		case r.bufs <- 1:
@@ -114,11 +119,11 @@ func (r *parallelDownloader) fetch(off, size int64) block {
 func (r *parallelDownloader) Read(b []byte) (int, error) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	if r.err == nil && r.ctx.Err() != nil {
-		r.shutdown(nil)
-	}
-	if r.err != nil {
-		return 0, r.err
+	if err := context.Cause(r.ctx); err != nil {
+		if r.buf != nil {
+			r.releaseBuf()
+		}
+		return 0, err
 	}
 	if len(b) == 0 {
 		return 0, nil
@@ -129,20 +134,18 @@ func (r *parallelDownloader) Read(b []byte) (int, error) {
 	if r.buf == nil {
 		res, ok := <-r.blocks
 		if !ok { // canceled before all blocks were queued
-			r.shutdown(nil)
-			return 0, r.err
+			return 0, context.Cause(r.ctx)
 		}
 		var blk block
 		select {
 		case blk = <-res:
 		case <-r.ctx.Done():
-			r.shutdown(res)
-			return 0, r.err
+			go r.discard(res)
+			return 0, context.Cause(r.ctx)
 		}
 		if blk.err != nil {
 			<-r.bufs
-			r.shutdown(nil)
-			return 0, r.err
+			return 0, context.Cause(r.ctx)
 		}
 		r.buf, r.cur = blk.buf, *blk.buf
 	}
@@ -164,36 +167,21 @@ func (r *parallelDownloader) releaseBuf() {
 	<-r.bufs
 }
 
-// shutdown fails the downloader with the cancel cause and releases all held
-// bufs, including the one of pending if it is not nil; the caller holds r.mu.
-func (r *parallelDownloader) shutdown(pending chan block) {
-	r.cancel(errDownloaderClosed)
-	r.err = context.Cause(r.ctx)
-	if r.buf != nil {
-		r.releaseBuf()
+// discard waits for a block that will not be read and releases its buf.
+func (r *parallelDownloader) discard(res chan block) {
+	if blk := <-res; blk.buf != nil {
+		downloadBufPool.Put(blk.buf)
 	}
-	discard := func(res chan block) {
-		if blk := <-res; blk.buf != nil {
-			downloadBufPool.Put(blk.buf)
-		}
-		<-r.bufs
-	}
-	go func() { // in-flight downloads release their bufs when they finish
-		if pending != nil {
-			discard(pending)
-		}
-		for res := range r.blocks {
-			discard(res)
-		}
-	}()
+	<-r.bufs
 }
 
+// Close stops prefetching and releases all held slots; it must be called.
 func (r *parallelDownloader) Close() {
-	r.cancel(errDownloaderClosed) // wake up a concurrent Read
+	r.cancel(errDownloaderClosed) // also wakes up a concurrent Read
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	if r.err == nil {
-		r.shutdown(nil)
+	if r.buf != nil {
+		r.releaseBuf()
 	}
 }
 
