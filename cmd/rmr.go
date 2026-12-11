@@ -54,6 +54,28 @@ $ juicefs rmr /mnt/jfs/foo`,
 	}
 }
 
+func findMountRoot(dpath string) string {
+	abs, err := filepath.Abs(dpath)
+	if err != nil {
+		return dpath
+	}
+	dev := utils.GetDev(abs)
+	if dev < 0 {
+		return abs
+	}
+	cur := abs
+	for {
+		parent := filepath.Dir(cur)
+		if parent == cur {
+			return cur
+		}
+		if utils.GetDev(parent) != dev {
+			return cur
+		}
+		cur = parent
+	}
+}
+
 func openController(dpath string) (*os.File, error) {
 	st, err := os.Stat(dpath)
 	if err != nil {
@@ -62,11 +84,16 @@ func openController(dpath string) (*os.File, error) {
 	if !st.IsDir() {
 		dpath = filepath.Dir(dpath)
 	}
-	fp, err := os.OpenFile(filepath.Join(dpath, ".jfs.control"), os.O_RDWR, 0)
-	if os.IsNotExist(err) {
-		fp, err = os.OpenFile(filepath.Join(dpath, ".control"), os.O_RDWR, 0)
+	for _, dir := range []string{findMountRoot(dpath), dpath} {
+		fp, err := os.OpenFile(filepath.Join(dir, ".jfs.control"), os.O_RDWR, 0)
+		if os.IsNotExist(err) {
+			fp, err = os.OpenFile(filepath.Join(dir, ".control"), os.O_RDWR, 0)
+		}
+		if err == nil || dir == dpath {
+			return fp, err
+		}
 	}
-	return fp, err
+	return nil, os.ErrNotExist
 }
 
 func rmr(ctx *cli.Context) error {
