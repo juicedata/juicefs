@@ -113,15 +113,23 @@ func (e *blockingDirStatFlushEngine) doUpdateDirStat(ctx Context, batch map[Ino]
 }
 
 func TestReplayMoveInheritsMetadata(t *testing.T) {
+	rule := &aclAPI.Rule{
+		Owner: 7, Group: 5, Mask: 5,
+		NamedUsers: []aclAPI.Entry{{Id: 1001, Perm: 5}},
+	}
+	t.Run("default ACL", func(t *testing.T) {
+		testReplayInheritedMove(t, rule, rule.ChildAccessACL(0666).GetMode())
+	})
+	t.Run("umask", func(t *testing.T) { testReplayInheritedMove(t, nil, 0600) })
+}
+
+func testReplayInheritedMove(t *testing.T, rule *aclAPI.Rule, wantMode uint16) {
+	t.Helper()
 	r, _ := newTestReplayer(t)
 	ctx := Background()
 	const stageName = "staged,upload"
 	const targetName = "target"
 	const finalName = "renamed,upload"
-	rule := &aclAPI.Rule{
-		Owner: 7, Group: 5, Mask: 5,
-		NamedUsers: []aclAPI.Entry{{Id: 1001, Perm: 5}},
-	}
 	var target, staged Ino
 	for _, m := range []Meta{r.src, r.dst} {
 		target = setupRenameInheritanceTarget(t, m, targetName, rule)
@@ -140,7 +148,7 @@ func TestReplayMoveInheritsMetadata(t *testing.T) {
 	// Without setgid, the source resolves GID from the caller. Replay runs as
 	// a different caller and must use the logged GID.
 	caller := NewContext(0, 0, []uint32{9876}).WithValue(CtxKey("behavior"), "linux")
-	if st := src.RenameWithInheritedMetadata(caller, RootInode, stageName, target, finalName, 0, 0666, nil, nil); st != 0 {
+	if st := src.RenameWithInheritedMetadata(caller, RootInode, stageName, target, finalName, 0, 0666, 077, nil, nil); st != 0 {
 		t.Fatalf("rename staged file on source: %s", st)
 	}
 	var logs []changeLog
@@ -168,15 +176,19 @@ func TestReplayMoveInheritsMetadata(t *testing.T) {
 		t.Fatalf("got %d inherited MOVE records, want one", moves)
 	}
 
-	wantACL := rule.ChildAccessACL(0666)
 	for _, m := range []Meta{r.src, r.dst} {
 		var inode Ino
 		var attr Attr
-		if st := m.Lookup(ctx, target, finalName, &inode, &attr, false); st != 0 || inode != staged || attr.Gid != 9876 || attr.Mode != wantACL.GetMode() {
+		if st := m.Lookup(ctx, target, finalName, &inode, &attr, false); st != 0 || inode != staged || attr.Gid != 9876 || attr.Mode != wantMode {
 			t.Fatalf("%s result inode=%d mode=%#o GID=%d status=%s", m.Name(), inode, attr.Mode, attr.Gid, st)
 		}
 		got := &aclAPI.Rule{}
-		if st := m.GetFacl(ctx, inode, aclAPI.TypeAccess, got); st != 0 || !got.IsEqual(wantACL) {
+		st := m.GetFacl(ctx, inode, aclAPI.TypeAccess, got)
+		if rule == nil {
+			if st != ENOATTR {
+				t.Fatalf("%s unexpected access ACL: status=%s ACL=%s", m.Name(), st, got)
+			}
+		} else if wantACL := rule.ChildAccessACL(0666); st != 0 || !got.IsEqual(wantACL) {
 			t.Fatalf("%s result ACL=%s status=%s, want %s", m.Name(), got, st, wantACL)
 		}
 	}

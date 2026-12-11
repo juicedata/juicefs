@@ -852,14 +852,14 @@ func (n *jfsObjects) CopyObject(ctx context.Context, srcBucket, srcObject, dstBu
 		return
 	}
 
-	eno = n.fs.RenameWithInheritedMetadata(mctx, tmp, dst, 0, 0666)
+	eno = n.fs.RenameWithInheritedMetadata(mctx, tmp, dst, 0, 0666, n.gConf.Umask)
 	if eno == syscall.ENOENT {
 		if err = n.mkdirAllInBucket(ctx, dstBucket, path.Dir(dst)); err != nil {
 			logger.Errorf("mkdirAll %s: %s", path.Dir(dst), err)
 			err = n.objectCommitErr(ctx, err, dstBucket, dstObject)
 			return
 		}
-		eno = n.fs.RenameWithInheritedMetadata(mctx, tmp, dst, 0, 0666)
+		eno = n.fs.RenameWithInheritedMetadata(mctx, tmp, dst, 0, 0666, n.gConf.Umask)
 	}
 	if eno != 0 {
 		err = n.objectCommitErr(ctx, eno, dstBucket, dstObject)
@@ -1058,7 +1058,7 @@ func (n *jfsObjects) putObject(ctx context.Context, bucket, object string, r *mi
 	rename := n.fs.Rename
 	if inheritMetadata {
 		rename = func(ctx meta.Context, oldpath, newpath string, flags uint32) syscall.Errno {
-			return n.fs.RenameWithInheritedMetadata(ctx, oldpath, newpath, flags, 0666)
+			return n.fs.RenameWithInheritedMetadata(ctx, oldpath, newpath, flags, 0666, n.gConf.Umask)
 		}
 	}
 	eno = rename(mctx, tmpname, object, 0)
@@ -1571,14 +1571,14 @@ func (n *jfsObjects) CompleteMultipartUpload(ctx context.Context, bucket, object
 	}
 
 	name := n.path(bucket, object)
-	eno = n.fs.RenameWithInheritedMetadata(mctx, tmp, name, 0, 0666)
+	eno = n.fs.RenameWithInheritedMetadata(mctx, tmp, name, 0, 0666, n.gConf.Umask)
 	if eno == syscall.ENOENT {
 		if err = n.mkdirAllInBucket(ctx, bucket, path.Dir(name)); err != nil {
 			logger.Errorf("mkdirAll %s: %s", path.Dir(name), err)
 			err = n.objectCommitErr(ctx, err, bucket, object, uploadID)
 			return
 		}
-		eno = n.fs.RenameWithInheritedMetadata(mctx, tmp, name, 0, 0666)
+		eno = n.fs.RenameWithInheritedMetadata(mctx, tmp, name, 0, 0666, n.gConf.Umask)
 	}
 	if eno != 0 {
 		err = n.objectCommitErr(ctx, eno, bucket, object, uploadID)

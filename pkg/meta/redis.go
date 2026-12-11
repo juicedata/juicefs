@@ -2508,7 +2508,7 @@ func (m *redisMeta) doRmdir(ctx Context, parent Ino, name string, pinode *Ino, o
 	return errno(err)
 }
 
-func (m *redisMeta) doRename(ctx Context, parentSrc Ino, nameSrc string, parentDst Ino, nameDst string, flags uint32, inheritMetadata bool, mode uint16, inode, tInode *Ino, attr, tAttr *Attr) syscall.Errno {
+func (m *redisMeta) doRename(ctx Context, parentSrc Ino, nameSrc string, parentDst Ino, nameDst string, flags uint32, inheritMetadata bool, mode, cumask uint16, inode, tInode *Ino, attr, tAttr *Attr) syscall.Errno {
 	exchange := flags == RenameExchange
 	var opened bool
 	var trash, dino Ino
@@ -2721,7 +2721,7 @@ func (m *redisMeta) doRename(ctx Context, parentSrc Ino, nameSrc string, parentD
 				return syscall.EINVAL
 			}
 			oldGid = iattr.Gid
-			if err := m.inheritFileAttr(ctx, &dattr, &iattr, mode,
+			if err := m.inheritFileAttr(ctx, &dattr, &iattr, mode, cumask,
 				func(id uint32) (*aclAPI.Rule, error) { return m.getACL(ctx, tx, id) },
 				func(rule *aclAPI.Rule) (uint32, error) { return m.insertACL(ctx, tx, rule) }); err != nil {
 				return err
@@ -2851,7 +2851,7 @@ func (m *redisMeta) doRename(ctx Context, parentSrc Ino, nameSrc string, parentD
 				}
 			}
 			if m.getFormat().ChangeLog {
-				m.doGenLog(ctx, pipe, now, "%s", moveChangelog(parentSrc, nameSrc, parentDst, nameDst, flags, dino, trash, opened, supdate, dupdate, ino, inheritMetadata, mode, newGid))
+				m.doGenLog(ctx, pipe, now, "%s", moveChangelog(parentSrc, nameSrc, parentDst, nameDst, flags, dino, trash, opened, supdate, dupdate, ino, inheritMetadata, mode, cumask, newGid))
 			}
 			return nil
 		})

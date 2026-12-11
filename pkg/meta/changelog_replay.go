@@ -643,12 +643,16 @@ func (r *Replayer) move(ctx Context, e *ChangeEntry) error {
 		if err != nil {
 			return err
 		}
-		gid, err := e.Uint32(11)
+		cumask, err := e.Uint16(11)
+		if err != nil {
+			return err
+		}
+		gid, err := e.Uint32(12)
 		if err != nil {
 			return err
 		}
 		state.MoveGID = &gid
-		st = r.dst.RenameWithInheritedMetadata(ctx, parentSrc, nameSrc, parentDst, nameDst, flags, mode, &inode, nil)
+		st = r.dst.RenameWithInheritedMetadata(ctx, parentSrc, nameSrc, parentDst, nameDst, flags, mode, cumask, &inode, nil)
 	} else {
 		st = r.dst.Rename(ctx, parentSrc, nameSrc, parentDst, nameDst, flags, &inode, nil)
 	}

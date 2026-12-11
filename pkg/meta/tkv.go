@@ -2226,7 +2226,7 @@ func (m *kvMeta) doRmdir(ctx Context, parent Ino, name string, pinode *Ino, oldA
 	return errno(err)
 }
 
-func (m *kvMeta) doRename(ctx Context, parentSrc Ino, nameSrc string, parentDst Ino, nameDst string, flags uint32, inheritMetadata bool, mode uint16, inode, tInode *Ino, attr, tAttr *Attr) syscall.Errno {
+func (m *kvMeta) doRename(ctx Context, parentSrc Ino, nameSrc string, parentDst Ino, nameDst string, flags uint32, inheritMetadata bool, mode, cumask uint16, inode, tInode *Ino, attr, tAttr *Attr) syscall.Errno {
 	var trash Ino
 	if st := m.checkTrash(parentDst, &trash); st != 0 {
 		return st
@@ -2433,7 +2433,7 @@ func (m *kvMeta) doRename(ctx Context, parentSrc Ino, nameSrc string, parentDst 
 				return syscall.EINVAL
 			}
 			oldGid = iattr.Gid
-			if err := m.inheritFileAttr(ctx, &dattr, &iattr, mode,
+			if err := m.inheritFileAttr(ctx, &dattr, &iattr, mode, cumask,
 				func(id uint32) (*aclAPI.Rule, error) { return m.getACL(tx, id) },
 				func(rule *aclAPI.Rule) (uint32, error) { return m.insertACL(tx, rule) }); err != nil {
 				return err
@@ -2532,7 +2532,7 @@ func (m *kvMeta) doRename(ctx Context, parentSrc Ino, nameSrc string, parentDst 
 			}
 		}
 		if m.getFormat().ChangeLog {
-			m.doGenLog(tx, now, "%s", moveChangelog(parentSrc, nameSrc, parentDst, nameDst, flags, dino, trash, opened, supdate, dupdate, ino, inheritMetadata, mode, newGid))
+			m.doGenLog(tx, now, "%s", moveChangelog(parentSrc, nameSrc, parentDst, nameDst, flags, dino, trash, opened, supdate, dupdate, ino, inheritMetadata, mode, cumask, newGid))
 		}
 		return nil
 	}, parentLocks...)

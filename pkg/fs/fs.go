@@ -725,17 +725,17 @@ func renameComponents(p string) []string {
 }
 
 func (fs *FileSystem) Rename(ctx meta.Context, oldpath string, newpath string, flags uint32) (err syscall.Errno) {
-	return fs.rename(ctx, oldpath, newpath, flags, 0, false)
+	return fs.rename(ctx, oldpath, newpath, flags, 0, 0, false)
 }
 
 // RenameWithInheritedMetadata commits a staged regular file using the
 // destination directory's GID and default ACL inheritance rules. The metadata
 // service performs the inheritance and rename in one backend transaction.
-func (fs *FileSystem) RenameWithInheritedMetadata(ctx meta.Context, oldpath string, newpath string, flags uint32, mode uint16) (err syscall.Errno) {
-	return fs.rename(ctx, oldpath, newpath, flags, mode, true)
+func (fs *FileSystem) RenameWithInheritedMetadata(ctx meta.Context, oldpath string, newpath string, flags uint32, mode, cumask uint16) (err syscall.Errno) {
+	return fs.rename(ctx, oldpath, newpath, flags, mode, cumask, true)
 }
 
-func (fs *FileSystem) rename(ctx meta.Context, oldpath string, newpath string, flags uint32, mode uint16, inheritMetadata bool) (err syscall.Errno) {
+func (fs *FileSystem) rename(ctx meta.Context, oldpath string, newpath string, flags uint32, mode, cumask uint16, inheritMetadata bool) (err syscall.Errno) {
 	defer trace.StartRegion(context.TODO(), "fs.Rename").End()
 	l := vfs.NewLogContext(ctx)
 	defer func() { fs.log(l, "Rename (%s,%s,%d): %s", oldpath, newpath, flags, errstr(err)) }()
@@ -767,7 +767,7 @@ func (fs *FileSystem) rename(ctx meta.Context, oldpath string, newpath string, f
 		return
 	}
 	if inheritMetadata {
-		err = fs.m.RenameWithInheritedMetadata(ctx, src.dir.inode, src.name, dst.dir.inode, dst.name, flags, mode, nil, nil)
+		err = fs.m.RenameWithInheritedMetadata(ctx, src.dir.inode, src.name, dst.dir.inode, dst.name, flags, mode, cumask, nil, nil)
 	} else {
 		err = fs.m.Rename(ctx, src.dir.inode, src.name, dst.dir.inode, dst.name, flags, nil, nil)
 	}

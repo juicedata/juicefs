@@ -222,6 +222,7 @@ func testMeta(t *testing.T, m Meta) {
 	testACL(t, m)
 	testRenameWithInheritedMetadata(t, m)
 	testRenameWithInheritedMetadataVariants(t, m)
+	testInheritedRenameNoopPreservesCachedAttr(t, m)
 	testRenamePreservesMetadata(t, m)
 	testRenameWithInheritedMetadataOverwrite(t, m)
 	testConcurrentRenameWithInheritedMetadata(t, m)
@@ -8726,7 +8727,7 @@ func testRenameWithInheritedMetadata(t *testing.T, m Meta) {
 
 	// The special rename should apply the destination directory's metadata to
 	// the staged file as part of the commit.
-	if st := m.RenameWithInheritedMetadata(ctx, RootInode, stageName, targetIno, "result", 0, 0666, nil, nil); st != 0 {
+	if st := m.RenameWithInheritedMetadata(ctx, RootInode, stageName, targetIno, "result", 0, 0666, 022, nil, nil); st != 0 {
 		t.Fatalf("rename with inherited metadata: %s", st)
 	}
 
@@ -8788,8 +8789,8 @@ func createRenameStage(t *testing.T, m Meta, name string) Ino {
 // destination has no default ACL or only a minimal default ACL.
 func testRenameWithInheritedMetadataVariants(t *testing.T, m Meta) {
 	// Both cases should inherit the destination GID but materialize no extended
-	// access ACL: a missing default ACL preserves the mode, while a minimal
-	// default ACL changes only the mode bits.
+	// access ACL. Without a default ACL the umask applies, while a minimal
+	// default ACL determines the mode on its own.
 	cases := []struct {
 		name        string
 		targetName  string
@@ -8801,7 +8802,7 @@ func testRenameWithInheritedMetadataVariants(t *testing.T, m Meta) {
 			name:       "without default acl",
 			targetName: "rename-inherit-no-default-acl",
 			stageName:  "rename-inherit-no-default-stage",
-			wantMode:   0644,
+			wantMode:   0600,
 		},
 		{
 			name:        "with minimal default acl",
@@ -8824,8 +8825,8 @@ func testRenameWithInheritedMetadataVariants(t *testing.T, m Meta) {
 			}()
 
 			stagedACL := &aclAPI.Rule{
-				Owner: 6, Group: 4, Mask: 4, Other: 4,
-				NamedUsers: []aclAPI.Entry{{Id: 1001, Perm: 4}},
+				Owner: 6, Group: 4, Mask: 6, Other: 4,
+				NamedUsers: []aclAPI.Entry{{Id: 1001, Perm: 6}},
 			}
 			if st := m.SetFacl(ctx, stageIno, aclAPI.TypeAccess, stagedACL); st != 0 {
 				t.Fatalf("set staged access ACL: %s", st)
@@ -8834,7 +8835,7 @@ func testRenameWithInheritedMetadataVariants(t *testing.T, m Meta) {
 				t.Fatalf("get staged access ACL: %s", st)
 			}
 
-			if st := m.RenameWithInheritedMetadata(ctx, RootInode, tc.stageName, target, "result", 0, 0666, nil, nil); st != 0 {
+			if st := m.RenameWithInheritedMetadata(ctx, RootInode, tc.stageName, target, "result", 0, 0666, 077, nil, nil); st != 0 {
 				t.Fatalf("rename with inherited metadata: %s", st)
 			}
 
@@ -8850,6 +8851,33 @@ func testRenameWithInheritedMetadataVariants(t *testing.T, m Meta) {
 				t.Fatalf("get access acl: got %s, want %s", st, ENOATTR)
 			}
 		})
+	}
+}
+
+func testInheritedRenameNoopPreservesCachedAttr(t *testing.T, m Meta) {
+	t.Helper()
+	ctx := Background()
+	const name = "rename-inherit-cache"
+	inode := createRenameStage(t, m, name)
+	defer func() { _ = m.Unlink(ctx, RootInode, name) }()
+	var slice uint64
+	if st := m.NewSlice(ctx, &slice); st != 0 {
+		t.Fatalf("allocate slice: %s", st)
+	}
+	if st := m.Write(ctx, inode, 0, 0, Slice{Id: slice, Size: 4096, Len: 4096}, time.Now()); st != 0 {
+		t.Fatalf("write staged file: %s", st)
+	}
+	var before Attr
+	if st := m.Open(ctx, inode, syscall.O_RDONLY, &before); st != 0 {
+		t.Fatalf("open staged file: %s", st)
+	}
+	defer func() { _ = m.Close(ctx, inode) }()
+	if st := m.RenameWithInheritedMetadata(ctx, RootInode, name, RootInode, name, 0, 0666, 077, nil, nil); st != 0 {
+		t.Fatalf("rename staged file to itself: %s", st)
+	}
+	var after Attr
+	if st := m.GetAttr(ctx, inode, &after); st != 0 || after.Mode != before.Mode || after.Length != before.Length {
+		t.Fatalf("attributes after no-op rename: mode=%#o length=%d status=%s, want mode=%#o length=%d", after.Mode, after.Length, st, before.Mode, before.Length)
 	}
 }
 
@@ -8960,7 +8988,7 @@ func testRenameWithInheritedMetadataOverwrite(t *testing.T, m Meta) {
 		if st := m.Close(ctx, oldIno); st != 0 {
 			t.Fatalf("close existing result: %s", st)
 		}
-		if st := m.RenameWithInheritedMetadata(ctx, RootInode, stageName, target, "result", 0, 0666, nil, nil); st != 0 {
+		if st := m.RenameWithInheritedMetadata(ctx, RootInode, stageName, target, "result", 0, 0666, 022, nil, nil); st != 0 {
 			t.Fatalf("rename over existing result: %s", st)
 		}
 
@@ -9026,7 +9054,7 @@ func testRenameWithInheritedMetadataOverwrite(t *testing.T, m Meta) {
 			t.Fatalf("close existing result: %s", st)
 		}
 		// The existing destination forces EEXIST before the rename can commit.
-		if st := m.RenameWithInheritedMetadata(ctx, RootInode, stageName, target, "result", RenameNoReplace, 0666, nil, nil); st != syscall.EEXIST {
+		if st := m.RenameWithInheritedMetadata(ctx, RootInode, stageName, target, "result", RenameNoReplace, 0666, 022, nil, nil); st != syscall.EEXIST {
 			t.Fatalf("no-replace rename: got %s, want %s", st, syscall.EEXIST)
 		}
 
@@ -9173,6 +9201,12 @@ func testConcurrentRenameWithInheritedMetadata(t *testing.T, m Meta) {
 		// another metadata client to force the backend's conflict path.
 		metadataRead := make(chan struct{})
 		release := make(chan struct{})
+		releaseRename := sync.OnceFunc(func() { close(release) })
+		var workers sync.WaitGroup
+		defer func() {
+			releaseRename()
+			workers.Wait()
+		}()
 		var hookOnce sync.Once
 		hookCtx := ctx.WithValue(renameMetadataConcurrencyHookKey, func() {
 			hookOnce.Do(func() {
@@ -9182,17 +9216,23 @@ func testConcurrentRenameWithInheritedMetadata(t *testing.T, m Meta) {
 		})
 
 		renameDone := make(chan syscall.Errno, 1)
+		workers.Add(1)
 		go func() {
-			renameDone <- m.RenameWithInheritedMetadata(hookCtx, RootInode, stageName, target, "result", 0, 0666, nil, nil)
+			defer workers.Done()
+			renameDone <- m.RenameWithInheritedMetadata(hookCtx, RootInode, stageName, target, "result", 0, 0666, 022, nil, nil)
 		}()
 		select {
 		case <-metadataRead:
+		case st := <-renameDone:
+			t.Fatalf("rename finished before reading parent metadata: %s", st)
 		case <-time.After(10 * time.Second):
 			t.Fatal("timed out waiting for rename transaction to read parent metadata")
 		}
 
 		updateDone := make(chan syscall.Errno, 1)
+		workers.Add(1)
 		go func() {
+			defer workers.Done()
 			updateDone <- updater.SetFacl(ctx, target, aclAPI.TypeDefault, ruleB)
 		}()
 
@@ -9219,7 +9259,7 @@ func testConcurrentRenameWithInheritedMetadata(t *testing.T, m Meta) {
 			}
 		}
 
-		close(release)
+		releaseRename()
 		select {
 		case st := <-renameDone:
 			if st != 0 {
@@ -9355,7 +9395,7 @@ func testRenameWithInheritedMetadataQuota(t *testing.T, m Meta) {
 	} {
 		t.Run(limit.name, func(t *testing.T) {
 			setDestinationLimit(limit.space, limit.inodes)
-			if st := m.RenameWithInheritedMetadata(ctx, RootInode, stageName, target, "result", 0, 0666, nil, nil); st != syscall.EDQUOT {
+			if st := m.RenameWithInheritedMetadata(ctx, RootInode, stageName, target, "result", 0, 0666, 022, nil, nil); st != syscall.EDQUOT {
 				t.Fatalf("rename under exhausted group quota: got %s, want EDQUOT", st)
 			}
 			var inode Ino
@@ -9375,7 +9415,7 @@ func testRenameWithInheritedMetadataQuota(t *testing.T, m Meta) {
 
 	// Inherited-metadata rename reassigns the file to newGID, so accounting must
 	// move exactly one inode and fileSize bytes between the two groups.
-	if st := m.RenameWithInheritedMetadata(ctx, RootInode, stageName, target, "result", 0, 0666, nil, nil); st != 0 {
+	if st := m.RenameWithInheritedMetadata(ctx, RootInode, stageName, target, "result", 0, 0666, 022, nil, nil); st != 0 {
 		t.Fatalf("rename with inherited metadata: %s", st)
 	}
 
@@ -9419,7 +9459,7 @@ func testRenameWithInheritedMetadataQuota(t *testing.T, m Meta) {
 		t.Fatalf("set replacement file gid: %s", st)
 	}
 	setDestinationLimit(newAfterSpace, newAfterInodes)
-	if st := m.RenameWithInheritedMetadata(ctx, RootInode, stageName, target, "existing", 0, 0666, nil, nil); st != 0 {
+	if st := m.RenameWithInheritedMetadata(ctx, RootInode, stageName, target, "existing", 0, 0666, 022, nil, nil); st != 0 {
 		t.Fatalf("overwrite within exhausted destination quota: %s", st)
 	}
 	if inodes, space := getUsage(newKey); inodes != newAfterInodes || space != newAfterSpace {
