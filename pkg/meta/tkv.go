@@ -4727,9 +4727,10 @@ func (m *kvMeta) doBatchClone(ctx Context, srcParent Ino, dstParent Ino, entries
 		}
 	}
 
-	return errno(m.txn(ctx, func(tx *kvTxn) error {
+	var res batchCloneResult
+	err := m.txn(ctx, func(tx *kvTxn) error {
 		now := m.now()
-		*result = batchCloneResult{deltas: make(ugQuotaDeltas)}
+		res = batchCloneResult{deltas: make(ugQuotaDeltas)}
 
 		// validate destination parent
 		pa := tx.get(m.inodeKey(dstParent))
@@ -4836,11 +4837,11 @@ func (m *kvMeta) doBatchClone(ctx Context, srcParent Ino, dstParent Ino, entries
 
 			entrySpace := align4K(attr.Length)
 			if attr.Typ == TypeFile {
-				result.length += int64(attr.Length)
+				res.length += int64(attr.Length)
 			}
-			result.space += entrySpace
-			result.inodes++
-			result.deltas.add(&ugQuotaDelta{
+			res.space += entrySpace
+			res.inodes++
+			res.deltas.add(&ugQuotaDelta{
 				Uid:    attr.Uid,
 				Gid:    attr.Gid,
 				Space:  entrySpace,
@@ -4894,7 +4895,14 @@ func (m *kvMeta) doBatchClone(ctx Context, srcParent Ino, dstParent Ino, entries
 		}
 
 		return nil
-	}, dstParent))
+	}, dstParent)
+	if err != nil {
+		return errno(err)
+	}
+	if result != nil {
+		*result = res
+	}
+	return 0
 }
 
 func (m *kvMeta) doAttachDirNode(ctx Context, parent Ino, inode Ino, name string) syscall.Errno {

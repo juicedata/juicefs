@@ -5379,6 +5379,26 @@ func testBatchClone(t *testing.T, m Meta) {
 	}
 	m.CleanupDetachedNodesBefore(ctx, time.Now().Add(time.Minute), nil)
 	checkUsage("after removing the detached tree", 0, 0)
+
+	// A rolled-back BatchClone (EEXIST on the last entry) must not add phantom stats or quota.
+	var conflictFile Ino
+	lastName := string(nonDirEntries[len(nonDirEntries)-1].Name)
+	if st := m.Mknod(ctx, quotaDst, lastName, TypeFile, 0644, 022, 0, "", &conflictFile, nil); st != 0 {
+		t.Fatalf("mknod conflict entry %s: %s", lastName, st)
+	}
+	checkUsage("before rolled-back BatchClone", align4K(0), 1)
+	count = 0
+	if st := m.getBase().BatchClone(ctx, srcDir, quotaDst, nonDirEntries, 0, 022, &count); st != syscall.EEXIST {
+		t.Fatalf("BatchClone with conflicting last entry: got %s, want EEXIST", st)
+	}
+	if count != 0 {
+		t.Fatalf("BatchClone rolled-back count: got %d, want 0", count)
+	}
+	checkUsage("after rolled-back BatchClone", align4K(0), 1)
+	if st := m.Unlink(ctx, quotaDst, lastName, true); st != 0 {
+		t.Fatalf("unlink conflict entry %s: %s", lastName, st)
+	}
+	checkUsage("after removing conflict entry", 0, 0)
 	if st := m.Remove(ctx, RootInode, "batchQuotaDst", true, RmrDefaultThreads, nil); st != 0 {
 		t.Fatalf("remove batchQuotaDst: %s", st)
 	}
