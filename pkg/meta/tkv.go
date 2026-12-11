@@ -1269,7 +1269,7 @@ func (m *kvMeta) doLookup(ctx Context, parent Ino, name string, inode *Ino, attr
 			m.parseAttr(a, attr)
 			m.of.Update(foundIno, attr)
 		} else {
-			logger.Warnf("no attribute for inode %d (%d, %s)", foundIno, parent, name)
+			logger.Warnf("no attribute for inode %d (%d, %q)", foundIno, parent, name)
 			*attr = Attr{Typ: foundType}
 		}
 		return nil
@@ -1714,7 +1714,7 @@ func (m *kvMeta) doUnlink(ctx Context, parent Ino, name string, attr *Attr, skip
 				attr.Parent = trash
 			}
 		} else {
-			logger.Warnf("no attribute for inode %d (%d, %s)", inode, parent, name)
+			logger.Warnf("no attribute for inode %d (%d, %q)", inode, parent, name)
 			trash = 0
 		}
 
@@ -2179,7 +2179,7 @@ func (m *kvMeta) doRmdir(ctx Context, parent Ino, name string, pinode *Ino, oldA
 				attr.Parent = trash
 			}
 		} else {
-			logger.Warnf("no attribute for inode %d (%d, %s)", inode, parent, name)
+			logger.Warnf("no attribute for inode %d (%d, %q)", inode, parent, name)
 			trash = 0
 		}
 		pattr.Nlink--
@@ -2319,7 +2319,7 @@ func (m *kvMeta) doRename(ctx Context, parentSrc Ino, nameSrc string, parentDst 
 			dtyp, dino = m.parseEntry(dbuf)
 			a := tx.get(m.inodeKey(dino))
 			if a == nil { // corrupt entry
-				logger.Warnf("no attribute for inode %d (%d, %s)", dino, parentDst, nameDst)
+				logger.Warnf("no attribute for inode %d (%d, %q)", dino, parentDst, nameDst)
 				trash = 0
 			}
 			m.parseAttr(a, &tattr)

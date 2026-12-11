@@ -1066,7 +1066,7 @@ func (m *redisMeta) doLookup(ctx Context, parent Ino, name string, inode *Ino, a
 			})
 		}
 	} else if err == redis.Nil { // corrupt entry
-		logger.Warnf("no attribute for inode %d (%d, %s)", foundIno, parent, name)
+		logger.Warnf("no attribute for inode %d (%d, %q)", foundIno, parent, name)
 		*attr = Attr{Typ: foundType}
 		err = nil
 	}
@@ -1914,7 +1914,7 @@ func (m *redisMeta) doUnlink(ctx Context, parent Ino, name string, attr *Attr, s
 				attr.Parent = trash
 			}
 		} else {
-			logger.Warnf("no attribute for inode %d (%d, %s)", inode, parent, name)
+			logger.Warnf("no attribute for inode %d (%d, %q)", inode, parent, name)
 			trash = 0
 		}
 
@@ -2466,7 +2466,7 @@ func (m *redisMeta) doRmdir(ctx Context, parent Ino, name string, pinode *Ino, o
 				attr.Parent = trash
 			}
 		} else {
-			logger.Warnf("no attribute for inode %d (%d, %s)", inode, parent, name)
+			logger.Warnf("no attribute for inode %d (%d, %q)", inode, parent, name)
 			trash = 0
 		}
 
@@ -2650,7 +2650,7 @@ func (m *redisMeta) doRename(ctx Context, parentSrc Ino, nameSrc string, parentD
 		now := m.now()
 		if dino > 0 {
 			if rs[3] == nil {
-				logger.Warnf("no attribute for inode %d (%d, %s)", dino, parentDst, nameDst)
+				logger.Warnf("no attribute for inode %d (%d, %q)", dino, parentDst, nameDst)
 				trash = 0
 			} else {
 				m.parseAttr([]byte(rs[3].(string)), &tattr)

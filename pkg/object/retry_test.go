@@ -33,6 +33,8 @@ import (
 	"github.com/aws/smithy-go"
 	smithyhttp "github.com/aws/smithy-go/transport/http"
 	"github.com/juicedata/juicefs/pkg/utils"
+	"github.com/sirupsen/logrus"
+	logtest "github.com/sirupsen/logrus/hooks/test"
 )
 
 type flakyStore struct {
@@ -151,6 +153,21 @@ func TestWithRetry(t *testing.T) {
 	mem, _ := CreateStorage("mem", "", "", "", "")
 	transient := httpStatusErr(503)
 	ctx := context.Background()
+
+	t.Run("quoted key in retry log", func(t *testing.T) {
+		hooks := logger.ReplaceHooks(make(logrus.LevelHooks))
+		t.Cleanup(func() { logger.ReplaceHooks(hooks) })
+		hook := logtest.NewLocal(&logger.Logger)
+		f := &flakyStore{ObjectStorage: mem, fails: 1, err: transient}
+		key := "report 2026"
+		if err := WithRetry(f).Put(ctx, key, strings.NewReader("data")); err != nil {
+			t.Fatal(err)
+		}
+		entry := hook.LastEntry()
+		if entry == nil || !strings.Contains(entry.Message, fmt.Sprintf("%q", key)) {
+			t.Fatalf("expected quoted key in retry log: %v", entry)
+		}
+	})
 
 	t.Run("recover", func(t *testing.T) {
 		f := &flakyStore{ObjectStorage: mem, fails: 3, err: transient}

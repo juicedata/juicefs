@@ -1349,7 +1349,7 @@ func (m *baseMeta) Lookup(ctx Context, parent Ino, name string, inode *Ino, attr
 		if e := m.resolveCase(ctx, parent, name); e != nil {
 			*inode = e.Inode
 			if st = m.GetAttr(ctx, *inode, attr); st == syscall.ENOENT {
-				logger.Warnf("no attribute for inode %d (%d, %s)", e.Inode, parent, e.Name)
+				logger.Warnf("no attribute for inode %d (%d, %q)", e.Inode, parent, e.Name)
 				*attr = *e.Attr
 				st = 0
 			}
@@ -3210,7 +3210,7 @@ func (m *baseMeta) trashEntry(parent, inode Ino, name string) string {
 	s := fmt.Sprintf("%d-%d-%s", parent, inode, name)
 	if len(s) > MaxName {
 		s = s[:MaxName]
-		logger.Warnf("File name is too long as a trash entry, truncating it: %s -> %s", name, s)
+		logger.Warnf("File name is too long as a trash entry, truncating it: %q -> %q", name, s)
 	}
 	return s
 }

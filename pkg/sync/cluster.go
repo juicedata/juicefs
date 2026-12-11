@@ -327,7 +327,8 @@ func startManager(ctx context.Context, config *Config, tasks <-chan object.Objec
 				checkpointMgr.MarkFailed(key)
 			}
 		}
-		logger.Debugf("receive stats %+v from %s", r, req.RemoteAddr)
+		logger.Debugf("receive stats from %s: copied=%d copiedBytes=%d checked=%d checkedBytes=%d deleted=%d skipped=%d skippedBytes=%d failed=%d delayDelDirs=%d completedKeys=%d failedKeys=%d multipartUploads=%d",
+			req.RemoteAddr, r.Copied, r.CopiedBytes, r.Checked, r.CheckedBytes, r.Deleted, r.Skipped, r.SkippedBytes, r.Failed, len(r.DelayDelDir), len(r.CompletedKeys), len(r.FailedKeys), len(r.MultipartUploads))
 		_, _ = w.Write([]byte("OK"))
 	})
 	var addr string
