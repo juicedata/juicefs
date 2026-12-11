@@ -51,7 +51,7 @@ type KeyIndex interface {
 	add(key cacheKey, item cacheItem)
 	// remove removes key, staging blocks will not be removed unless explicitly requested
 	remove(key cacheKey, staging bool) *cacheItem
-	get(key cacheKey) *cacheItem
+	get(key cacheKey) (cacheItem, bool)
 	peek(key cacheKey) (cacheItem, bool)
 	peekAtime(key cacheKey) uint32
 	len() int
@@ -109,14 +109,13 @@ func (p *noneEviction) remove(key cacheKey, staging bool) *cacheItem {
 	return &item
 }
 
-func (p *noneEviction) get(key cacheKey) *cacheItem {
+func (p *noneEviction) get(key cacheKey) (cacheItem, bool) {
 	if iter, ok := p.keys[key]; ok {
 		// update atime
 		p.keys[key] = cacheItem{iter.size, uint32(time.Now().Unix())}
-		iter = iter.withScanGen(false)
-		return &iter
+		return iter.withScanGen(false), true
 	}
-	return nil
+	return cacheItem{}, false
 }
 
 func (p *noneEviction) peek(key cacheKey) (cacheItem, bool) {
@@ -300,17 +299,16 @@ func (p *lruEviction) remove(key cacheKey, staging bool) *cacheItem {
 	return &res
 }
 
-func (p *lruEviction) get(key cacheKey) *cacheItem {
+func (p *lruEviction) get(key cacheKey) (cacheItem, bool) {
 	if iter, ok := p.keys[key]; ok {
 		// update atime
 		iter.atime = uint32(time.Now().Unix())
 		if iter.pos != notInLru {
 			heap.Fix(&p.lruHeap, iter.pos)
 		}
-		res := iter.withScanGen(false)
-		return &res
+		return iter.withScanGen(false), true
 	}
-	return nil
+	return cacheItem{}, false
 }
 
 func (p *lruEviction) peek(key cacheKey) (cacheItem, bool) {

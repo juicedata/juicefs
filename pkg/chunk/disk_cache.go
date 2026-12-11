@@ -447,7 +447,7 @@ func (cache *diskCache) cache(key string, p *Page, force, dropCache bool) {
 		return
 	}
 	k := cache.getCacheKey(key)
-	if cache.keys.get(k) != nil {
+	if _, ok := cache.keys.get(k); ok {
 		return
 	}
 	p.Acquire()
@@ -663,8 +663,10 @@ func (cache *diskCache) load(key string) (ReadCloser, error) {
 		return NewPageReader(p), nil
 	}
 	k := cache.getCacheKey(key)
-	if cache.scanned && cache.keys.get(k) == nil {
-		return nil, errNotCached
+	if cache.scanned {
+		if _, ok := cache.keys.get(k); !ok {
+			return nil, errNotCached
+		}
 	}
 	cache.Unlock()
 
@@ -694,8 +696,10 @@ func (cache *diskCache) exist(key string) (bool, error) {
 		return true, nil
 	}
 	k := cache.getCacheKey(key)
-	if cache.scanned && cache.keys.get(k) == nil {
-		return false, errNotCached
+	if cache.scanned {
+		if _, ok := cache.keys.get(k); !ok {
+			return false, errNotCached
+		}
 	}
 	cache.Unlock()
 	var err error
@@ -762,7 +766,7 @@ func (cache *diskCache) addItem(key string, size int32, atime uint32, fromScan b
 			prevSize = it.size
 			atime = max(atime, it.atime)
 		}
-	} else if iter := cache.keys.get(k); iter != nil {
+	} else if iter, ok := cache.keys.get(k); ok {
 		prevSize, atime = iter.size, iter.atime
 	}
 	if prevSize > 0 {
