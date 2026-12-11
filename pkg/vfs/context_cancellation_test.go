@@ -206,7 +206,7 @@ func runInternalControlWithCancel(t *testing.T, v *VFS, cmd uint32, payload []by
 	out := &bytes.Buffer{}
 	done := make(chan struct{})
 	go func() {
-		v.handleInternalMsg(ctx, cmd, utils.FromBuffer(payload), out)
+		v.handleInternalMsg(ctx, rootID, cmd, utils.FromBuffer(payload), out)
 		close(done)
 	}()
 	ctx.Cancel()

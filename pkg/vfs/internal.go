@@ -403,11 +403,7 @@ func getPathsUnder(ctx meta.Context, m meta.Meta, inode, dir Ino) []string {
 	return res
 }
 
-func (v *VFS) handleInternalMsg(ctx meta.Context, cmd uint32, r *utils.Buffer, out io.Writer) {
-	v.handleScopedInternalMsg(ctx, rootID, cmd, r, out)
-}
-
-func (v *VFS) handleScopedInternalMsg(ctx meta.Context, scope Ino, cmd uint32, r *utils.Buffer, out io.Writer) {
+func (v *VFS) handleInternalMsg(ctx meta.Context, scope Ino, cmd uint32, r *utils.Buffer, out io.Writer) {
 	switch cmd {
 	case meta.Rmr:
 		done := make(chan struct{})
