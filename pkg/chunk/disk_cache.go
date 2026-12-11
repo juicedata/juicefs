@@ -776,7 +776,7 @@ func (cache *diskCache) addItem(key string, size int32, atime uint32, fromScan b
 	if size > 0 {
 		cache.used += int64(size + 4096)
 	}
-	if cache.scanned && cache.full() && cache.keys.name() != EvictionNone {
+	if !fromScan && cache.full() && cache.keys.name() != EvictionNone {
 		logger.Debugf("Cleanup cache when add new data (%s): %d blocks (%s)", cache.dir, cache.keys.len(), humanize.IBytes(uint64(cache.used)))
 		cache.cleanupFull()
 	}
