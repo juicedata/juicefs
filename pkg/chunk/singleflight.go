@@ -42,6 +42,8 @@ func NewController() *Controller {
 	}
 }
 
+// Execute may return a nil page when the caller's context is canceled.
+// The caller must release any non-nil page, even when an error is returned.
 func (con *Controller) Execute(ctx context.Context, key string, fn func() (*Page, error)) (*Page, error) {
 	for {
 		if err := ctx.Err(); err != nil {

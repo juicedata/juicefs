@@ -913,7 +913,9 @@ func NewCachedStore(storage object.ObjectStorage, config Config, reg prometheus.
 			err := store.load(context.TODO(), key, p, false, false) // delay writing cache until singleflight ends to prevent blocking waiters
 			return p, err
 		})
-		defer block.Release()
+		if block != nil {
+			defer block.Release()
+		}
 		if err == nil && block == p {
 			store.bcache.cache(key, block, true, !store.conf.OSCache)
 		}
