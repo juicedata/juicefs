@@ -2525,6 +2525,7 @@ func (m *dbMeta) doRename(ctx Context, parentSrc Ino, nameSrc string, parentDst 
 		dino = 0
 		*tInode, *tAttr = 0, Attr{}
 		newSpace, newInode = 0, 0
+		oldGid, newGid = 0, 0
 		trash = requestedTrash
 		var spn = node{Inode: parentSrc}
 		var dpn = node{Inode: parentDst}
@@ -2890,7 +2891,14 @@ func (m *dbMeta) doRename(ctx Context, parentSrc Ino, nameSrc string, parentDst 
 				}
 			}
 		}
-		m.genLog(ctx, s, now, "MOVE(%d,%s,%d,%s,%d,%d,%d,%t,%t,%t):%d", parentSrc, logEncode2(nameSrc), parentDst, logEncode2(nameDst), flags, dino, trash, opened, supdate, updateDstParent, se.Inode)
+		if inheritMetadata {
+			if st := m.checkInheritedMoveQuota(ctx, oldGid, newGid, sn.Length, dn.Gid, newSpace, newInode); st != 0 {
+				return st
+			}
+		}
+		if m.getFormat().ChangeLog {
+			m.doGenLog(ctx, s, now, "%s", moveChangelog(parentSrc, nameSrc, parentDst, nameDst, flags, dino, trash, opened, supdate, updateDstParent, se.Inode, inheritMetadata, mode, newGid))
+		}
 		return err
 	}, parentLocks...)
 	if err == nil && !exchange && dino > 0 {

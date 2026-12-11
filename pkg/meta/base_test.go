@@ -8823,6 +8823,17 @@ func testRenameWithInheritedMetadataVariants(t *testing.T, m Meta) {
 				_ = m.Rmdir(ctx, RootInode, tc.targetName)
 			}()
 
+			stagedACL := &aclAPI.Rule{
+				Owner: 6, Group: 4, Mask: 4, Other: 4,
+				NamedUsers: []aclAPI.Entry{{Id: 1001, Perm: 4}},
+			}
+			if st := m.SetFacl(ctx, stageIno, aclAPI.TypeAccess, stagedACL); st != 0 {
+				t.Fatalf("set staged access ACL: %s", st)
+			}
+			if st := m.GetFacl(ctx, stageIno, aclAPI.TypeAccess, &aclAPI.Rule{}); st != 0 {
+				t.Fatalf("get staged access ACL: %s", st)
+			}
+
 			if st := m.RenameWithInheritedMetadata(ctx, RootInode, tc.stageName, target, "result", 0, 0666, nil, nil); st != 0 {
 				t.Fatalf("rename with inherited metadata: %s", st)
 			}
@@ -9315,8 +9326,52 @@ func testRenameWithInheritedMetadataQuota(t *testing.T, m Meta) {
 		t.Fatalf("close staged file: %s", st)
 	}
 
+	var existing Ino
+	if st := m.Create(ctx, target, "existing", 0644, 0, 0, &existing, nil); st != 0 {
+		t.Fatalf("create existing destination file: %s", st)
+	}
+	if st := m.Close(ctx, existing); st != 0 {
+		t.Fatalf("close existing destination file: %s", st)
+	}
+	defer func() { _ = m.Unlink(ctx, target, "existing") }()
+
 	oldBeforeInodes, oldBeforeSpace := getUsage(oldKey)
 	newBeforeInodes, newBeforeSpace := getUsage(newKey)
+
+	setDestinationLimit := func(space, inodes int64) {
+		t.Helper()
+		if err := m.HandleQuota(ctx, QuotaSet, newKey, GroupQuotaType,
+			map[string]*Quota{newKey: {MaxSpace: space, MaxInodes: inodes}}, false, false, false); err != nil {
+			t.Fatalf("set destination group quota: %s", err)
+		}
+		m.getBase().loadQuotas()
+	}
+	for _, limit := range []struct {
+		name          string
+		space, inodes int64
+	}{
+		{"space", newBeforeSpace, 100},
+		{"inodes", 1 << 30, newBeforeInodes},
+	} {
+		t.Run(limit.name, func(t *testing.T) {
+			setDestinationLimit(limit.space, limit.inodes)
+			if st := m.RenameWithInheritedMetadata(ctx, RootInode, stageName, target, "result", 0, 0666, nil, nil); st != syscall.EDQUOT {
+				t.Fatalf("rename under exhausted group quota: got %s, want EDQUOT", st)
+			}
+			var inode Ino
+			var attr Attr
+			if st := m.Lookup(ctx, RootInode, stageName, &inode, &attr, false); st != 0 || inode != stageIno || attr.Gid != oldGID {
+				t.Fatalf("staged file changed after quota rejection: inode=%d gid=%d status=%s", inode, attr.Gid, st)
+			}
+			if st := m.Lookup(ctx, target, "result", &inode, &attr, false); st != syscall.ENOENT {
+				t.Fatalf("destination changed after quota rejection: %s", st)
+			}
+			if inodes, space := getUsage(newKey); inodes != newBeforeInodes || space != newBeforeSpace {
+				t.Fatalf("destination quota usage changed after rejection: inodes=%d space=%d", inodes, space)
+			}
+		})
+	}
+	setDestinationLimit(1<<30, 100)
 
 	// Inherited-metadata rename reassigns the file to newGID, so accounting must
 	// move exactly one inode and fileSize bytes between the two groups.
@@ -9356,6 +9411,19 @@ func testRenameWithInheritedMetadataQuota(t *testing.T, m Meta) {
 		t.Fatalf("ordinary rename changed group quota: before old=%d/%d new=%d/%d, after old=%d/%d new=%d/%d",
 			oldBeforeInodes, oldBeforeSpace, newBeforeInodes, newBeforeSpace,
 			oldAfterInodes, oldAfterSpace, newAfterInodes, newAfterSpace)
+	}
+
+	// Replacing a file in the same group can reuse its inode and space.
+	replacement := createRenameStage(t, m, stageName)
+	if st := m.SetAttr(ctx, replacement, SetAttrGID, 0, &Attr{Gid: oldGID}); st != 0 {
+		t.Fatalf("set replacement file gid: %s", st)
+	}
+	setDestinationLimit(newAfterSpace, newAfterInodes)
+	if st := m.RenameWithInheritedMetadata(ctx, RootInode, stageName, target, "existing", 0, 0666, nil, nil); st != 0 {
+		t.Fatalf("overwrite within exhausted destination quota: %s", st)
+	}
+	if inodes, space := getUsage(newKey); inodes != newAfterInodes || space != newAfterSpace {
+		t.Fatalf("replacement charged destination quota: inodes=%d space=%d", inodes, space)
 	}
 }
 

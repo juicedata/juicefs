@@ -2534,6 +2534,7 @@ func (m *redisMeta) doRename(ctx Context, parentSrc Ino, nameSrc string, parentD
 		tattr = Attr{}
 		*tInode, *tAttr = 0, Attr{}
 		newSpace, newInode = 0, 0
+		oldGid, newGid = 0, 0
 		buf, err := tx.HGet(ctx, m.entryKey(parentSrc), nameSrc).Bytes()
 		if err == redis.Nil && m.conf.CaseInsensi {
 			if e := m.resolveCase(ctx, parentSrc, nameSrc); e != nil {
@@ -2844,7 +2845,14 @@ func (m *redisMeta) doRename(ctx Context, parentSrc Ino, nameSrc string, parentD
 			if dupdate {
 				pipe.Set(ctx, m.inodeKey(parentDst), m.marshal(&dattr), 0)
 			}
-			m.genLog(ctx, pipe, now, "MOVE(%d,%s,%d,%s,%d,%d,%d,%t,%t,%t):%d", parentSrc, logEncode2(nameSrc), parentDst, logEncode2(nameDst), flags, dino, trash, opened, supdate, dupdate, ino)
+			if inheritMetadata {
+				if st := m.checkInheritedMoveQuota(ctx, oldGid, newGid, iattr.Length, tattr.Gid, newSpace, newInode); st != 0 {
+					return st
+				}
+			}
+			if m.getFormat().ChangeLog {
+				m.doGenLog(ctx, pipe, now, "%s", moveChangelog(parentSrc, nameSrc, parentDst, nameDst, flags, dino, trash, opened, supdate, dupdate, ino, inheritMetadata, mode, newGid))
+			}
 			return nil
 		})
 		return err

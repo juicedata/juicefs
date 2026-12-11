@@ -26,6 +26,8 @@ import (
 	"syscall"
 	"testing"
 	"time"
+
+	aclAPI "github.com/juicedata/juicefs/pkg/acl"
 )
 
 func newTestReplayer(t *testing.T) (*Replayer, *baseMeta) {
@@ -108,6 +110,76 @@ type blockingDirStatFlushEngine struct {
 func (e *blockingDirStatFlushEngine) doUpdateDirStat(ctx Context, batch map[Ino]dirStat) error {
 	e.once.Do(func() { close(e.entered); <-e.release })
 	return e.engine.doUpdateDirStat(ctx, batch)
+}
+
+func TestReplayMoveInheritsMetadata(t *testing.T) {
+	r, _ := newTestReplayer(t)
+	ctx := Background()
+	const stageName = "staged,upload"
+	const targetName = "target"
+	const finalName = "renamed,upload"
+	rule := &aclAPI.Rule{
+		Owner: 7, Group: 5, Mask: 5,
+		NamedUsers: []aclAPI.Entry{{Id: 1001, Perm: 5}},
+	}
+	var target, staged Ino
+	for _, m := range []Meta{r.src, r.dst} {
+		target = setupRenameInheritanceTarget(t, m, targetName, rule)
+		if st := m.SetAttr(ctx, target, SetAttrMode, 0, &Attr{Mode: 0777}); st != 0 {
+			t.Fatalf("set target mode: %s", st)
+		}
+		staged = createRenameStage(t, m, stageName)
+	}
+
+	src := r.src.(*dbMeta)
+	format := src.getFormat().Clone()
+	format.ChangeLog = true
+	if err := src.Init(format, false); err != nil {
+		t.Fatalf("enable source changelog: %s", err)
+	}
+	// Without setgid, the source resolves GID from the caller. Replay runs as
+	// a different caller and must use the logged GID.
+	caller := NewContext(0, 0, []uint32{9876}).WithValue(CtxKey("behavior"), "linux")
+	if st := src.RenameWithInheritedMetadata(caller, RootInode, stageName, target, finalName, 0, 0666, nil, nil); st != 0 {
+		t.Fatalf("rename staged file on source: %s", st)
+	}
+	var logs []changeLog
+	if err := src.db.Find(&logs); err != nil {
+		t.Fatalf("read source changelog: %s", err)
+	}
+	var moves int
+	for _, log := range logs {
+		entry, err := ParseChangeEntry(log.Id, log.Entry)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if entry.Op != OpMoveInherit {
+			continue
+		}
+		moves++
+		if err := entry.Validate(); err != nil {
+			t.Fatal(err)
+		}
+		if err := r.Replay(ctx, entry); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if moves != 1 {
+		t.Fatalf("got %d inherited MOVE records, want one", moves)
+	}
+
+	wantACL := rule.ChildAccessACL(0666)
+	for _, m := range []Meta{r.src, r.dst} {
+		var inode Ino
+		var attr Attr
+		if st := m.Lookup(ctx, target, finalName, &inode, &attr, false); st != 0 || inode != staged || attr.Gid != 9876 || attr.Mode != wantACL.GetMode() {
+			t.Fatalf("%s result inode=%d mode=%#o GID=%d status=%s", m.Name(), inode, attr.Mode, attr.Gid, st)
+		}
+		got := &aclAPI.Rule{}
+		if st := m.GetFacl(ctx, inode, aclAPI.TypeAccess, got); st != 0 || !got.IsEqual(wantACL) {
+			t.Fatalf("%s result ACL=%s status=%s, want %s", m.Name(), got, st, wantACL)
+		}
+	}
 }
 
 func TestReplayMoveDuringDirStatFlush(t *testing.T) {

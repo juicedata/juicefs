@@ -1665,6 +1665,10 @@ func (m *baseMeta) inheritGid(ctx Context, _type uint8, parentGid uint32, parent
 func (m *baseMeta) inheritFileAttr(ctx Context, parentAttr, attr *Attr, mode uint16,
 	getACL func(uint32) (*aclAPI.Rule, error), insertACL func(*aclAPI.Rule) (uint32, error)) error {
 	attr.Gid = m.inheritGid(ctx, TypeFile, parentAttr.Gid, parentAttr.Mode)
+	if replay := m.replay.Load(); replay != nil && replay.MoveGID != nil {
+		attr.Gid = *replay.MoveGID
+	}
+	attr.AccessACL = aclAPI.None
 	mode &= 07777
 	if parentAttr.DefaultACL == aclAPI.None {
 		return nil
