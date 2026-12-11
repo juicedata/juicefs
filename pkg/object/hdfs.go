@@ -260,10 +260,6 @@ func (h *hdfsclient) List(ctx context.Context, prefix, marker, token, delimiter 
 		entries, err = file.Readdir(0)
 	}
 	if err != nil {
-		if os.IsPermission(err) {
-			logger.Warnf("skip %s: %s", dir, err)
-			return nil, false, "", nil
-		}
 		if os.IsNotExist(err) {
 			return nil, false, "", nil
 		}
