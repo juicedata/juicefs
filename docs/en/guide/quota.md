@@ -127,6 +127,8 @@ The client reads the latest storage quota settings from the metadata engine peri
 
 JuiceFS began to support directory-level storage quota since v1.1, and you can use the `juicefs quota` subcommand for directory quota management and query.
 
+When you delete the last object in a directory through [S3 Gateway](gateway.md), the gateway keeps the directory if it has its own quota. The same limits apply to new objects in that directory.
+
 :::tip
 The usage statistic relies on the mount process, please do not use this feature until all writable mount processes are upgraded to v1.1.0.
 :::

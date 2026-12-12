@@ -618,14 +618,18 @@ func (n *jfsObjects) DeleteObject(ctx context.Context, bucket, object string, op
 // pruneEmptyDirs removes dir and its now-empty ancestor directories, going up
 // until (but not including) the bucket root. It only operates within the bucket
 // subtree and stops at the bucket root, a still non-empty or already removed
-// directory, or an explicit directory object (marked with atime==0, kept).
+// directory, an explicit directory object (atime == 0), or a directory with a quota.
 func (n *jfsObjects) pruneEmptyDirs(root, dir string) error {
 	// A path-boundary prefix so a sibling that merely shares a name prefix (e.g.
 	// bucket "foobar" vs root "/foo") is not treated as inside the bucket subtree.
 	prefix := strings.TrimSuffix(root, sep) + sep
 	for dir != root && strings.HasPrefix(dir, prefix) {
-		if fi, _ := n.fs.Stat(mctx, dir); fi == nil || fi.Atime() == 0 {
+		fi, _ := n.fs.Stat(mctx, dir)
+		if fi == nil || fi.Atime() == 0 {
 			break
+		}
+		if hasQuota, err := meta.HasDirQuota(mctx, n.fs.Meta(), fi.Inode()); err != nil || hasQuota {
+			return err
 		}
 		if eno := n.fs.Rmdir(mctx, dir); eno != 0 {
 			if fs.IsNotEmpty(eno) || fs.IsNotExist(eno) {
