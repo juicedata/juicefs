@@ -5137,6 +5137,22 @@ func testBatchClone(t *testing.T, m Meta) {
 		t.Fatalf("symlink sym1: %s", st)
 	}
 
+	special := []struct {
+		name string
+		typ  uint8
+		rdev uint32
+	}{
+		{"fifo", TypeFIFO, 0},
+		{"socket", TypeSocket, 0},
+		{"block", TypeBlockDev, 0x801},
+		{"char", TypeCharDev, 0x103},
+	}
+	for _, node := range special {
+		if st := m.Mknod(ctx, srcDir, node.name, node.typ, 0644, 022, node.rdev, "", nil, nil); st != 0 {
+			t.Fatalf("mknod %s: %s", node.name, st)
+		}
+	}
+
 	// create destination directory
 	var dstDir Ino
 	if st := m.Mkdir(ctx, RootInode, "batchDst", 0755, 022, 0, &dstDir, nil); st != 0 {
@@ -5183,6 +5199,15 @@ func testBatchClone(t *testing.T, m Meta) {
 	}
 	if len(dstMap) != len(nonDirEntries) {
 		t.Fatalf("cloned entry count: got %d, want %d", len(dstMap), len(nonDirEntries))
+	}
+	for _, node := range special {
+		e := dstMap[node.name]
+		if e == nil {
+			t.Fatalf("%s not cloned", node.name)
+		}
+		if e.Attr.Typ != node.typ || e.Attr.Rdev != node.rdev {
+			t.Errorf("%s: got type %d rdev %d, want type %d rdev %d", node.name, e.Attr.Typ, e.Attr.Rdev, node.typ, node.rdev)
+		}
 	}
 
 	// verify file1 clone: data, xattr
