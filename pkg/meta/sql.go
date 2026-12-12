@@ -1346,6 +1346,22 @@ func (m *dbMeta) shouldRetry(err error) bool {
 	}
 }
 
+func (m *dbMeta) shouldRetryTxn(err error, committing bool) bool {
+	if m.Name() == "postgres" {
+		if committing {
+			// Losing the COMMIT reply does not prove rollback. Only replay
+			// a serialization failure or deadlock reported by PostgreSQL.
+			var pg interface{ SQLState() string }
+			return errors.As(err, &pg) && (pg.SQLState() == "40001" || pg.SQLState() == "40P01")
+		}
+		// A disconnect before COMMIT cannot commit this transaction.
+		if errors.Is(err, io.ErrUnexpectedEOF) || errors.Is(err, syscall.ECONNRESET) || errors.Is(err, syscall.EPIPE) {
+			return true
+		}
+	}
+	return m.shouldRetry(err)
+}
+
 func (m *dbMeta) txn(f func(s *xorm.Session) error, inodes ...Ino) error {
 	if m.conf.ReadOnly {
 		return syscall.EROFS
@@ -1364,13 +1380,17 @@ func (m *dbMeta) txn(f func(s *xorm.Session) error, inodes ...Ino) error {
 		method  txMethod
 	)
 	for i := 0; i < 50; i++ {
+		committing := false
 		_, err := m.db.Transaction(func(s *xorm.Session) (interface{}, error) {
-			return nil, f(s)
+			err := f(s)
+			// XORM issues COMMIT only after a successful callback.
+			committing = err == nil
+			return nil, err
 		})
 		if eno, ok := err.(syscall.Errno); ok && eno == 0 {
 			err = nil
 		}
-		if err != nil && m.shouldRetry(err) {
+		if err != nil && m.shouldRetryTxn(err, committing) {
 			m.txRestart.WithLabelValues(method.name(context.TODO())).Add(1)
 			logger.Debugf("Transaction failed, restart it (tried %d): %s", i+1, err)
 			lastErr = err
