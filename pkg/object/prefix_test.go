@@ -17,8 +17,54 @@
 package object
 
 import (
+	"context"
 	"testing"
+	"time"
+
+	"github.com/stretchr/testify/require"
 )
+
+type uploadListStore struct {
+	ObjectStorage
+}
+
+func (uploadListStore) ListUploads(_ context.Context, marker string) ([]*PendingPart, string, error) {
+	switch marker {
+	case "":
+		return []*PendingPart{{Key: "a"}, {Key: "other/file"}}, "other/file", nil
+	case "other/file":
+		return []*PendingPart{
+			{Key: "vol/file", UploadID: "id", Created: time.Unix(1, 0)},
+			{Key: "vol/sub/file"},
+			{Key: "vol2/file"},
+		}, "", nil
+	default:
+		return nil, "", context.Canceled
+	}
+}
+
+func TestPrefixListUploads(t *testing.T) {
+	store := WithPrefix(uploadListStore{}, "vol/")
+	parts, marker, err := store.ListUploads(t.Context(), "")
+	require.NoError(t, err)
+	require.Empty(t, parts)
+	require.Equal(t, "other/file", marker)
+
+	parts, marker, err = store.ListUploads(t.Context(), marker)
+	require.NoError(t, err)
+	require.Equal(t, []*PendingPart{
+		{Key: "file", UploadID: "id", Created: time.Unix(1, 0)},
+		{Key: "sub/file"},
+	}, parts)
+	require.Empty(t, marker)
+
+	_, _, err = store.ListUploads(t.Context(), "invalid")
+	require.ErrorIs(t, err, context.Canceled)
+
+	parts, _, err = WithPrefix(uploadListStore{}, "").ListUploads(t.Context(), "")
+	require.NoError(t, err)
+	require.Equal(t, []*PendingPart{{Key: "a"}, {Key: "other/file"}}, parts)
+}
 
 func TestDirStorage(t *testing.T) {
 	base, _ := CreateStorage("mem", "bucket", "", "", "")

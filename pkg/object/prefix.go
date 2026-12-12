@@ -200,10 +200,14 @@ func (p *withPrefix) CompleteUpload(ctx context.Context, key string, uploadID st
 
 func (p *withPrefix) ListUploads(ctx context.Context, marker string) ([]*PendingPart, string, error) {
 	parts, nextMarker, err := p.os.ListUploads(ctx, marker)
+	filtered := parts[:0]
 	for _, part := range parts {
-		part.Key = part.Key[len(p.prefix):]
+		if key, ok := strings.CutPrefix(part.Key, p.prefix); ok {
+			part.Key = key
+			filtered = append(filtered, part)
+		}
 	}
-	return parts, nextMarker, err
+	return filtered, nextMarker, err
 }
 
 func (p *withPrefix) Restore(ctx context.Context, key string, days int32) error {
