@@ -2897,7 +2897,7 @@ func (m *dbMeta) doRename(ctx Context, parentSrc Ino, nameSrc string, parentDst 
 			}
 		}
 		if m.getFormat().ChangeLog {
-			m.doGenLog(ctx, s, now, "%s", moveChangelog(parentSrc, nameSrc, parentDst, nameDst, flags, dino, trash, opened, supdate, updateDstParent, se.Inode, inheritMetadata, mode, cumask, newGid))
+			m.doGenLog(ctx, s, now, "%s", moveChangelog(parentSrc, nameSrc, parentDst, nameDst, flags, dino, trash, opened, supdate, updateDstParent, se.Inode, inheritMetadata, mode, cumask, newGid, sn.Mode))
 		}
 		return err
 	}, parentLocks...)

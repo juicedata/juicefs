@@ -1664,6 +1664,9 @@ func (m *baseMeta) inheritGid(ctx Context, _type uint8, parentGid uint32, parent
 // atomic with the inode update and rename.
 func (m *baseMeta) inheritFileAttr(ctx Context, parentAttr, attr *Attr, mode, cumask uint16,
 	getACL func(uint32) (*aclAPI.Rule, error), insertACL func(*aclAPI.Rule) (uint32, error)) error {
+	if m.checkPermission(ctx) && ctx.Uid() != 0 && ctx.Uid() != attr.Uid {
+		return syscall.EPERM
+	}
 	attr.Gid = m.inheritGid(ctx, TypeFile, parentAttr.Gid, parentAttr.Mode)
 	if replay := m.replay.Load(); replay != nil && replay.MoveGID != nil {
 		attr.Gid = *replay.MoveGID
@@ -1671,7 +1674,7 @@ func (m *baseMeta) inheritFileAttr(ctx Context, parentAttr, attr *Attr, mode, cu
 	attr.AccessACL = aclAPI.None
 	mode &= 07777
 	if parentAttr.DefaultACL == aclAPI.None {
-		attr.Mode = mode &^ cumask
+		attr.Mode = m.inheritMode(ctx, TypeFile, parentAttr.Gid, parentAttr.Mode, mode&^cumask)
 		return nil
 	}
 
@@ -1680,7 +1683,7 @@ func (m *baseMeta) inheritFileAttr(ctx Context, parentAttr, attr *Attr, mode, cu
 		return err
 	}
 	if rule.IsMinimal() {
-		attr.Mode = mode & (0xFE00 | rule.GetMode())
+		attr.Mode = m.inheritMode(ctx, TypeFile, parentAttr.Gid, parentAttr.Mode, mode&(0xFE00|rule.GetMode()))
 		return nil
 	}
 
@@ -1690,7 +1693,7 @@ func (m *baseMeta) inheritFileAttr(ctx Context, parentAttr, attr *Attr, mode, cu
 		return err
 	}
 	attr.AccessACL = id
-	attr.Mode = (mode & 0xFE00) | cRule.GetMode()
+	attr.Mode = m.inheritMode(ctx, TypeFile, parentAttr.Gid, parentAttr.Mode, (mode&0xFE00)|cRule.GetMode())
 	return nil
 }
 

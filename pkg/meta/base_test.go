@@ -222,6 +222,7 @@ func testMeta(t *testing.T, m Meta) {
 	testACL(t, m)
 	testRenameWithInheritedMetadata(t, m)
 	testRenameWithInheritedMetadataVariants(t, m)
+	testInheritedRenamePermissions(t, m)
 	testInheritedRenameNoopPreservesCachedAttr(t, m)
 	testRenamePreservesMetadata(t, m)
 	testRenameWithInheritedMetadataOverwrite(t, m)
@@ -8851,6 +8852,40 @@ func testRenameWithInheritedMetadataVariants(t *testing.T, m Meta) {
 				t.Fatalf("get access acl: got %s, want %s", st, ENOATTR)
 			}
 		})
+	}
+}
+
+func testInheritedRenamePermissions(t *testing.T, m Meta) {
+	t.Helper()
+	ctx := Background()
+	const dirName = "rename-inherit-permissions"
+	var dir Ino
+	if st := m.Mkdir(ctx, RootInode, dirName, 02777, 0, 0, &dir, nil); st != 0 {
+		t.Fatalf("create staging directory: %s", st)
+	}
+	defer func() { _ = m.Rmdir(ctx, RootInode, dirName) }()
+	for _, name := range []string{"protected", "owned", "result"} {
+		defer func() { _ = m.Unlink(ctx, dir, name) }()
+	}
+	caller := NewContext(0, 1234, []uint32{5678}).WithValue(CtxKey("behavior"), "linux")
+	for _, file := range []struct {
+		ctx  Context
+		name string
+	}{{ctx, "protected"}, {caller, "owned"}} {
+		var inode Ino
+		if st := m.Create(file.ctx, dir, file.name, 0600, 0, 0, &inode, nil); st != 0 {
+			t.Fatalf("create staged file: %s", st)
+		}
+		if st := m.Close(file.ctx, inode); st != 0 {
+			t.Fatalf("close staged file: %s", st)
+		}
+	}
+	if st := m.RenameWithInheritedMetadata(caller, dir, "protected", dir, "result", 0, 0600, 0, nil, nil); st != syscall.EPERM {
+		t.Fatalf("rename another owner's file: got %s, want EPERM", st)
+	}
+	var attr Attr
+	if st := m.RenameWithInheritedMetadata(caller, dir, "owned", dir, "result", 0, 02770, 0, nil, &attr); st != 0 || attr.Mode != 0770 {
+		t.Fatalf("inherit executable mode: got %#o (%s), want 0770", attr.Mode, st)
 	}
 }
 

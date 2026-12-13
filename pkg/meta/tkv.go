@@ -2525,6 +2525,10 @@ func (m *kvMeta) doRename(ctx Context, parentSrc Ino, nameSrc string, parentDst 
 		tx.set(m.entryKey(parentDst, nameDst), buf)
 		if dupdate {
 			tx.set(m.inodeKey(parentDst), m.marshal(&dattr))
+		} else if inheritMetadata {
+			// Include the ACL-bearing parent in the write set so snapshot
+			// transactions detect a concurrent default ACL change.
+			tx.set(m.inodeKey(parentDst), rs[1])
 		}
 		if inheritMetadata {
 			if st := m.checkInheritedMoveQuota(ctx, oldGid, newGid, iattr.Length, tattr.Gid, newSpace, newInode); st != 0 {
@@ -2532,7 +2536,7 @@ func (m *kvMeta) doRename(ctx Context, parentSrc Ino, nameSrc string, parentDst 
 			}
 		}
 		if m.getFormat().ChangeLog {
-			m.doGenLog(tx, now, "%s", moveChangelog(parentSrc, nameSrc, parentDst, nameDst, flags, dino, trash, opened, supdate, dupdate, ino, inheritMetadata, mode, cumask, newGid))
+			m.doGenLog(tx, now, "%s", moveChangelog(parentSrc, nameSrc, parentDst, nameDst, flags, dino, trash, opened, supdate, dupdate, ino, inheritMetadata, mode, cumask, newGid, iattr.Mode))
 		}
 		return nil
 	}, parentLocks...)

@@ -2851,7 +2851,7 @@ func (m *redisMeta) doRename(ctx Context, parentSrc Ino, nameSrc string, parentD
 				}
 			}
 			if m.getFormat().ChangeLog {
-				m.doGenLog(ctx, pipe, now, "%s", moveChangelog(parentSrc, nameSrc, parentDst, nameDst, flags, dino, trash, opened, supdate, dupdate, ino, inheritMetadata, mode, cumask, newGid))
+				m.doGenLog(ctx, pipe, now, "%s", moveChangelog(parentSrc, nameSrc, parentDst, nameDst, flags, dino, trash, opened, supdate, dupdate, ino, inheritMetadata, mode, cumask, newGid, iattr.Mode))
 			}
 			return nil
 		})
