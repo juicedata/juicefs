@@ -644,3 +644,176 @@ func TestReadAtNeverReportsSuccessWithUnfilledBuffer(t *testing.T) {
 	t.Logf("reads: ok=%d failed=%d CORRUPT=%d", ok.Load(), failed.Load(), bad.Load())
 	require.Zero(t, bad.Load(), "ReadAt reported success but delivered another block's bytes")
 }
+
+// putGate holds the upload of key until release is closed.
+type putGate struct {
+	object.ObjectStorage
+	key     string
+	entered chan struct{}
+	release chan struct{}
+	open    func() // releases the upload
+}
+
+func newPutGate(t *testing.T, storage object.ObjectStorage, key string) *putGate {
+	g := &putGate{ObjectStorage: storage, key: key, entered: make(chan struct{}, 1), release: make(chan struct{})}
+	var once sync.Once
+	g.open = func() { once.Do(func() { close(g.release) }) }
+	t.Cleanup(g.open)
+	return g
+}
+
+func (g *putGate) Put(ctx context.Context, key string, in io.Reader, getters ...object.AttrGetter) error {
+	if key == g.key {
+		g.entered <- struct{}{}
+		<-g.release
+	}
+	return g.ObjectStorage.Put(ctx, key, in, getters...)
+}
+
+type failingPut struct{ object.ObjectStorage }
+
+func (failingPut) Put(context.Context, string, io.Reader, ...object.AttrGetter) error {
+	return errors.New("put failed")
+}
+
+func TestStagingBlocksGauge(t *testing.T) {
+	const key = "chunks/0/0/1_0_4" // block 0 of slice 1, 4 bytes
+	newStore := func(t *testing.T, storage object.ObjectStorage, dir string, uploadDelay time.Duration) *cachedStore {
+		conf := defaultConf
+		conf.CacheDir = dir
+		conf.Writeback = true
+		conf.WritebackThresholdSize = conf.BlockSize + 1
+		conf.UploadDelay = uploadDelay
+		store := NewCachedStore(storage, conf, nil).(*cachedStore)
+		shutdownOnCleanup(t, store)
+		return store
+	}
+	assertGauge := func(t assert.TestingT, store *cachedStore, blocks, bytes float64, name string) {
+		m := store.bcache.(*cacheManager).metrics
+		assert.Equal(t, blocks, toFloat64(m.stageBlocks), "staging blocks of %s", name)
+		assert.Equal(t, bytes, toFloat64(m.stageBlockBytes), "staging block bytes of %s", name)
+	}
+	write := func(t *testing.T, store *cachedStore) {
+		w := store.NewWriter(1, 0)
+		_, err := w.WriteAt([]byte("good"), 0)
+		require.NoError(t, err)
+		require.NoError(t, w.Finish(4))
+	}
+	// stageLeftover leaves a staged block in dir, as a client that exited before uploading it
+	stageLeftover := func(t *testing.T, dir string) string {
+		p := filepath.Join(dir, stagingDir, key)
+		require.NoError(t, os.MkdirAll(filepath.Dir(p), 0755))
+		require.NoError(t, os.WriteFile(p, []byte("good"), 0600))
+		return p
+	}
+
+	t.Run("two stores upload a block of their shared cache dir", func(t *testing.T) {
+		mem, _ := object.CreateStorage("mem", "", "", "", "")
+		dir := t.TempDir()
+		p := filepath.Join(dir, stagingDir, key)
+		gateA, gateB := newPutGate(t, mem, key), newPutGate(t, mem, key)
+
+		a := newStore(t, gateA, dir, 0)
+		write(t, a)
+		<-gateA.entered // a staged the block and uploads it
+		b := newStore(t, gateB, dir, 0)
+		<-gateB.entered // b found the block in its scan and uploads it too
+		gateA.open()
+		require.Eventually(t, func() bool {
+			_, err := os.Stat(p)
+			return os.IsNotExist(err)
+		}, time.Second, time.Millisecond*10, "a removes the staged block once it's uploaded")
+		gateB.open()
+
+		assert.EventuallyWithT(t, func(c *assert.CollectT) {
+			assertGauge(c, a, 0, 0, "a")
+			assertGauge(c, b, 0, 0, "b")
+			assert.False(c, b.isPendingValid(key), "b keeps the block pending")
+		}, time.Second, time.Millisecond*10)
+	})
+
+	t.Run("staged block is gone before the store opens it", func(t *testing.T) {
+		mem, _ := object.CreateStorage("mem", "", "", "", "")
+		dir := t.TempDir()
+		p := stageLeftover(t, dir)
+		store := newStore(t, mem, dir, time.Hour) // the delay keeps the block pending
+		require.Eventually(t, func() bool { return store.isPendingValid(key) }, time.Second, time.Millisecond*10)
+		assertGauge(t, store, 1, 4, "store")
+
+		require.NoError(t, os.Remove(p)) // another client uploaded and removed it
+		store.uploadStagingFile(key, p)
+
+		assertGauge(t, store, 0, 0, "store")
+		assert.False(t, store.isPendingValid(key), "the block stays pending")
+	})
+
+	t.Run("staged block removed after its upload counts once", func(t *testing.T) {
+		mem, _ := object.CreateStorage("mem", "", "", "", "")
+		store := newStore(t, mem, t.TempDir(), 0)
+		write(t, store)
+		require.Eventually(t, func() bool {
+			_, err := mem.Head(ctx, key)
+			return err == nil && !store.isPendingValid(key)
+		}, time.Second, time.Millisecond*10)
+		assert.EventuallyWithT(t, func(c *assert.CollectT) { assertGauge(c, store, 0, 0, "store") }, time.Second, time.Millisecond*10)
+
+		require.NoError(t, store.Remove(1, 4))
+
+		assertGauge(t, store, 0, 0, "store")
+	})
+
+	t.Run("failed upload keeps the count", func(t *testing.T) {
+		mem, _ := object.CreateStorage("mem", "", "", "", "")
+		dir := t.TempDir()
+		p := stageLeftover(t, dir)
+		store := newStore(t, failingPut{mem}, dir, time.Hour)
+		require.Eventually(t, func() bool { return store.isPendingValid(key) }, time.Second, time.Millisecond*10)
+
+		store.uploadStagingFile(key, p)
+
+		assertGauge(t, store, 1, 4, "store")
+		assert.True(t, store.isPendingValid(key), "the block is no longer pending")
+		_, err := os.Stat(p)
+		assert.NoError(t, err)
+	})
+
+	t.Run("failed remove keeps the count until the block is removed", func(t *testing.T) {
+		mem, _ := object.CreateStorage("mem", "", "", "", "")
+		dir := t.TempDir()
+		store := newStore(t, mem, dir, time.Hour) // the delay keeps the block pending
+		write(t, store)
+		p := filepath.Join(dir, stagingDir, key)
+		require.NoError(t, os.Remove(p))
+		require.NoError(t, os.MkdirAll(filepath.Join(p, "x"), 0755)) // a non-empty dir fails the remove
+
+		require.Error(t, store.bcache.removeStage(key))
+		assertGauge(t, store, 1, 4, "store")
+
+		require.NoError(t, os.RemoveAll(p))
+		require.NoError(t, os.WriteFile(p, []byte("good"), 0600))
+		require.NoError(t, store.bcache.removeStage(key))
+		assertGauge(t, store, 0, 0, "store")
+	})
+
+	t.Run("scan of its own staged block counts it once", func(t *testing.T) {
+		mem, _ := object.CreateStorage("mem", "", "", "", "")
+		store := newStore(t, mem, t.TempDir(), time.Hour) // the delay keeps the block pending
+		write(t, store)
+
+		store.bcache.(*cacheManager).stores[0].scanStaging() // as the scan at start does when it runs late
+
+		assertGauge(t, store, 1, 4, "store")
+	})
+
+	t.Run("staged block the scan counted first counts once", func(t *testing.T) {
+		mem, _ := object.CreateStorage("mem", "", "", "", "")
+		dir := t.TempDir()
+		stageLeftover(t, dir)
+		store := newStore(t, mem, dir, time.Hour) // the delay keeps the block pending
+		require.Eventually(t, func() bool { return store.isPendingValid(key) }, time.Second, time.Millisecond*10)
+
+		write(t, store) // stages it again, as when the scan at start sees a stage between its rename and its count
+
+		assertGauge(t, store, 1, 4, "store")
+	})
+}
