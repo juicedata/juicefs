@@ -33,6 +33,7 @@ import (
 
 	"github.com/juicedata/juicefs/pkg/compress"
 	"github.com/juicedata/juicefs/pkg/object"
+	"github.com/prometheus/client_golang/prometheus"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -676,6 +677,18 @@ func (failingPut) Put(context.Context, string, io.Reader, ...object.AttrGetter) 
 	return errors.New("put failed")
 }
 
+// observeHook runs fn at its first observation
+type observeHook struct {
+	prometheus.Histogram
+	once sync.Once
+	fn   func()
+}
+
+func (h *observeHook) Observe(v float64) {
+	h.once.Do(h.fn)
+	h.Histogram.Observe(v)
+}
+
 func TestStagingBlocksGauge(t *testing.T) {
 	const key = "chunks/0/0/1_0_4" // block 0 of slice 1, 4 bytes
 	newStore := func(t *testing.T, storage object.ObjectStorage, dir string, uploadDelay time.Duration) *cachedStore {
@@ -815,5 +828,53 @@ func TestStagingBlocksGauge(t *testing.T) {
 		write(t, store) // stages it again, as when the scan at start sees a stage between its rename and its count
 
 		assertGauge(t, store, 1, 4, "store")
+	})
+
+	t.Run("staged block the scan uploads before its stage links it counts out", func(t *testing.T) {
+		mem, _ := object.CreateStorage("mem", "", "", "", "")
+		dir := t.TempDir()
+		store := newStore(t, mem, dir, time.Hour) // the delay keeps the stage from uploading the block itself
+		m := store.bcache.(*cacheManager).metrics
+		// flushPage observes its write once the staged file is published, where the scan at start may find it
+		m.cacheWriteHist = &observeHook{Histogram: m.cacheWriteHist, fn: func() {
+			store.bcache.(*cacheManager).stores[0].scanStaging()
+			store.uploadStagingFile(key, filepath.Join(dir, stagingDir, key)) // as an upload worker does with the queued block
+		}}
+
+		write(t, store)
+
+		assert.EventuallyWithT(t, func(c *assert.CollectT) { assertGauge(c, store, 0, 0, "store") }, time.Second, time.Millisecond*10)
+		_, err := mem.Head(ctx, key)
+		assert.NoError(t, err)
+	})
+
+	t.Run("staged block whose link fails counts out", func(t *testing.T) {
+		mem, _ := object.CreateStorage("mem", "", "", "", "")
+		dir := t.TempDir()
+		cached := filepath.Join(dir, cacheDir, key)
+		require.NoError(t, os.MkdirAll(filepath.Dir(cached), 0755))
+		require.NoError(t, os.WriteFile(cached, []byte("good"), 0600)) // the link to the read cache fails with EEXIST
+		store := newStore(t, mem, dir, time.Hour)
+
+		write(t, store) // staging fails without the link, so the block is uploaded directly
+
+		_, err := mem.Head(ctx, key)
+		require.NoError(t, err)
+		assert.EventuallyWithT(t, func(c *assert.CollectT) { assertGauge(c, store, 0, 0, "store") }, time.Second, time.Millisecond*10)
+		assert.NoFileExists(t, filepath.Join(dir, stagingDir, key))
+	})
+
+	t.Run("staged block gone before the scan queues it counts out", func(t *testing.T) {
+		mem, _ := object.CreateStorage("mem", "", "", "", "")
+		dir := t.TempDir()
+		p := filepath.Join(dir, stagingDir, key)
+		require.NoError(t, os.MkdirAll(filepath.Dir(p), 0755))
+		// the scan lists a dangling link that the uploader finds gone, as a file another client removes in between
+		require.NoError(t, os.Symlink(filepath.Join(dir, "gone"), p))
+		store := newStore(t, mem, dir, time.Hour)
+
+		store.bcache.(*cacheManager).stores[0].scanStaging() // as the scan at start does
+
+		assert.EventuallyWithT(t, func(c *assert.CollectT) { assertGauge(c, store, 0, 0, "store") }, time.Second, time.Millisecond*10)
 	})
 }

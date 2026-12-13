@@ -795,6 +795,9 @@ func (cache *diskCache) stage(key string, data []byte, tierID uint8) (string, er
 				cache.add(key, -int32(len(data)), uint32(time.Now().Add(-cache.stagedBlockCooldown).Unix()))
 			} else {
 				logger.Warnf("link %s to %s failed: %s", stagingPath, path, err)
+				// staging fails without the link, as the block can't be read until it's uploaded,
+				// and the caller uploads the block itself
+				_ = cache.removeStage(key)
 			}
 		}
 	}
@@ -1051,7 +1054,12 @@ func (cache *diskCache) scanStaging() {
 				cache.m.stageBlocks.Add(1)
 				cache.m.stageBlockBytes.Add(float64(origSize))
 			}
-			cache.uploader(key, path, false)
+			if !cache.uploader(key, path, false) {
+				// the uploader skips a block whose file is gone, e.g. removed by another client after the walk
+				if err := cache.statFile(path); err != nil && os.IsNotExist(err) {
+					_ = cache.removeStage(key)
+				}
+			}
 			atomic.AddUint64(&count, 1)
 			atomic.AddUint64(&usage, uint64(origSize))
 		}
