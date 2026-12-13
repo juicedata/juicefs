@@ -19,13 +19,16 @@ package meta
 import (
 	"bytes"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"os"
 	"os/exec"
 	"path"
 	"reflect"
+	"runtime/pprof"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 
@@ -488,6 +491,67 @@ func TestLoadTruncatedJSON(t *testing.T) {
 	_, _, _, _, err := loadEntries(strings.NewReader(header+extension+tree+"}"), func(*DumpedEntry) { roots++ }, nil)
 	if err != nil || roots != 1 {
 		t.Fatalf("complete dump: loaded %d entries, error %v", roots, err)
+	}
+}
+
+func TestLoadMetaTruncatedJSON(t *testing.T) {
+	dump, err := os.ReadFile(sampleFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	dump = bytes.TrimSpace(dump)
+	if !bytes.HasSuffix(dump, []byte("}")) {
+		t.Fatal("expected a complete dump fixture")
+	}
+	truncated := dump[:len(dump)-1]
+
+	for _, backend := range []struct {
+		name   string
+		open   func(*testing.T) (Meta, error)
+		writer string
+	}{
+		{"sqlite", func(t *testing.T) (Meta, error) {
+			return newSQLMeta("sqlite3", path.Join(t.TempDir(), "load.db"), testConfig())
+		}, "(*dbMeta).LoadMeta.func"},
+		{"badger", func(t *testing.T) (Meta, error) {
+			return newKVMeta("badger", t.TempDir(), testConfig())
+		}, "(*kvMeta).LoadMeta.func"},
+	} {
+		t.Run(backend.name, func(t *testing.T) {
+			m, err := backend.open(t)
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { _ = m.Shutdown() })
+			if err := m.LoadMeta(bytes.NewReader(truncated)); !errors.Is(err, io.EOF) {
+				t.Fatalf("load truncated dump: got %v, want EOF", err)
+			}
+
+			var goroutines bytes.Buffer
+			if err := pprof.Lookup("goroutine").WriteTo(&goroutines, 2); err != nil {
+				t.Fatal(err)
+			}
+			for _, stack := range strings.Split(goroutines.String(), "\n\n") {
+				if strings.Contains(stack, backend.writer) {
+					t.Errorf("LoadMeta writer still running:\n%s", stack)
+				}
+			}
+
+			if st := m.Lookup(Background(), RootInode, "d1", new(Ino), &Attr{}, false); st != syscall.ENOENT {
+				t.Fatalf("d1 after failed load: got %v, want ENOENT", st)
+			}
+			control, err := backend.open(t)
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { _ = control.Shutdown() })
+			if err := control.LoadMeta(bytes.NewReader(dump)); err != nil {
+				t.Fatalf("load complete dump: %v", err)
+			}
+			if st := control.Lookup(Background(), RootInode, "d1", new(Ino), &Attr{}, false); st != 0 {
+				t.Fatalf("look up d1 after complete load: %v", st)
+			}
+		})
 	}
 }
 
