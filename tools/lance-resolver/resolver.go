@@ -796,7 +796,7 @@ func columnWarmupPath(datasetPath string, manifest *lancepb.Manifest, dataFile *
 		cmPos := binary.LittleEndian.Uint64(entry[0:8])
 		cmLen := binary.LittleEndian.Uint64(entry[8:16])
 		fileLimit := uint64(fileSize - lanceFileFooterLen)
-		// A zero-length column metadata record is never legitimate: every
+		// A zero-length column metadata record is unexpected: every
 		// column carries at least an encoding. Proto unmarshalling would accept
 		// it silently and the caller would warm a tail-only range, i.e. a
 		// partial warmup with no warning. Treat it as corruption instead.
