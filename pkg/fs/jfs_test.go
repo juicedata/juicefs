@@ -23,8 +23,11 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
+	"syscall"
 	"testing"
+	"testing/iotest"
 	"time"
 
 	"github.com/google/uuid"
@@ -254,6 +257,35 @@ func testFileSystem(t *testing.T, s object.ObjectStorage) {
 	longName := strings.Repeat("a", 255)
 	if err := s.Put(ctx, "dir/"+longName, bytes.NewReader([]byte{0})); err != nil {
 		t.Fatalf("PUT a file with long name `%s` failed: %q", longName, err)
+	}
+}
+
+type putTestMeta struct {
+	meta.Meta
+	calls []string
+}
+
+func (m *putTestMeta) Close(ctx meta.Context, inode Ino) syscall.Errno {
+	m.calls = append(m.calls, "Close")
+	return m.Meta.Close(ctx, inode)
+}
+
+func (m *putTestMeta) Unlink(ctx meta.Context, parent Ino, name string, skipCheckTrash ...bool) syscall.Errno {
+	m.calls = append(m.calls, "Unlink")
+	return m.Meta.Unlink(ctx, parent, name, skipCheckTrash...)
+}
+
+func TestJFSPutReadError(t *testing.T) {
+	fs := createTestFS(t)
+	m := &putTestMeta{Meta: fs.m}
+	fs.m = m
+	store := &juiceFS{jfs: fs}
+	in := io.MultiReader(strings.NewReader("partial"), iotest.ErrReader(io.ErrUnexpectedEOF))
+	if err := store.Put(context.Background(), "file", in); !errors.Is(err, io.ErrUnexpectedEOF) {
+		t.Fatalf("Put returned %v, want unexpected EOF", err)
+	}
+	if want := []string{"Close", "Unlink"}; !slices.Equal(m.calls, want) {
+		t.Fatalf("Put cleanup calls = %v, want %v", m.calls, want)
 	}
 }
 
