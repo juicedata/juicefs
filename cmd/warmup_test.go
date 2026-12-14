@@ -17,10 +17,10 @@
 package cmd
 
 import (
+	"bytes"
 	"fmt"
 	"os"
 	"path/filepath"
-	"runtime"
 	"testing"
 	"time"
 
@@ -28,63 +28,70 @@ import (
 )
 
 func TestWarmup(t *testing.T) {
-	mountTemp(t, nil, nil, nil)
+	cacheDir := t.TempDir()
+	mountTemp(t, nil, nil, []string{"--cache-dir", cacheDir})
 	defer umountTemp(t)
 
-	if err := os.WriteFile(fmt.Sprintf("%s/f1.txt", testMountPoint), []byte("test"), 0644); err != nil {
-		t.Fatalf("write file failed: %s", err)
-	}
 	m := meta.NewClient(testMeta, nil)
+	defer m.Shutdown()
 	format, err := m.Load(true)
 	if err != nil {
 		t.Fatalf("load setting err: %s", err)
 	}
-	uuid := format.UUID
-	var cacheDir = "/var/jfsCache"
-	switch runtime.GOOS {
-	case "linux":
-		if os.Getuid() == 0 {
-			break
-		}
-		fallthrough
-	case "darwin", "windows":
-		homeDir, err := os.UserHomeDir()
-		if err != nil {
-			t.Fatalf("%v", err)
-		}
-		cacheDir = fmt.Sprintf("%s/.juicefs/cache", homeDir)
+
+	// Reserve the first slice ID so the test cannot rely on it.
+	ctx := meta.Background()
+	var id uint64
+	if st := m.NewSlice(ctx, &id); st != 0 {
+		t.Fatalf("reserve slice ID: %s", st)
 	}
 
-	defer os.RemoveAll(fmt.Sprintf("%s/%s", cacheDir, uuid))
-
-	filePath := fmt.Sprintf("%s/%s/raw/chunks/0/0/1_0_4", cacheDir, uuid)
-	// The cached block may carry a checksum footer, so only compare the block data.
-	cached := func() bool {
-		content, err := os.ReadFile(filePath)
-		return err == nil && len(content) >= 4 && string(content[:4]) == "test"
+	const name = "f1.txt"
+	data := []byte("test")
+	if err := os.WriteFile(filepath.Join(testMountPoint, name), data, 0644); err != nil {
+		t.Fatalf("write file failed: %s", err)
 	}
+
+	var inode meta.Ino
+	var attr meta.Attr
+	if st := m.Lookup(ctx, meta.RootInode, name, &inode, &attr, false); st != 0 {
+		t.Fatalf("lookup %s: %s", name, st)
+	}
+	keys := getObjKeys(m, format, inode, attr.Length)
+	if len(keys) != 1 || keys[0] == "" {
+		t.Fatalf("expected one block for %s, got %q", name, keys)
+	}
+	filePath := filepath.Join(cacheDir, format.UUID, "raw", keys[0])
+	waitCached := func(after string) {
+		t.Helper()
+		var content []byte
+		var readErr error
+		if !waitFor(func() bool {
+			content, readErr = os.ReadFile(filePath)
+			// The cached block may carry a checksum footer.
+			return readErr == nil && bytes.HasPrefix(content, data)
+		}) {
+			t.Fatalf("cache block %s after %s: got %q, err %v", filePath, after, content, readErr)
+		}
+	}
+
 	// The block is cached asynchronously while being uploaded. Wait until it has
 	// been flushed into the disk cache, otherwise evicting it only cancels the
 	// pending flush and the following warmup races with it. See #7464.
-	if !waitFor(cached) {
-		t.Fatalf("block was not cached after write")
-	}
+	waitCached("write")
 
 	if err = Main([]string{"", "warmup", "--evict", testMountPoint}); err != nil {
 		t.Fatalf("evict: %s", err)
 	}
 	if !waitFor(func() bool { _, err := os.Stat(filePath); return os.IsNotExist(err) }) {
-		t.Fatalf("evict: cache block still exists")
+		t.Fatalf("evict: cache block %s still exists", filePath)
 	}
 
 	if err = Main([]string{"", "warmup", testMountPoint}); err != nil {
 		t.Fatalf("warmup: %s", err)
 	}
 
-	if !waitFor(cached) {
-		content, err := os.ReadFile(filePath)
-		t.Fatalf("warmup: %s; got content %s", err, content)
-	}
+	waitCached("warmup")
 }
 
 func waitFor(cond func() bool) bool {
