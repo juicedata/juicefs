@@ -360,14 +360,25 @@ func (h *indexHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 
 	// x/net/webdav compares raw paths to reject self-copy, so "/a" vs "/a/"
 	// (or via symlinks) passes and COPY/MOVE removes the source as the destination.
-	// Compare the source it opens (following symlinks) with the entry it removes.
+	// Compare the source it opens (trimming trailing slashes and following symlinks,
+	// plus the source entry itself for MOVE) with the destination entry it removes.
 	if hfs, ok := h.Handler.FileSystem.(*webdavFS); ok && (r.Method == "COPY" || r.Method == "MOVE") {
 		if u, err := url.Parse(r.Header.Get("Destination")); err == nil && u.Path != "" && (u.Host == "" || u.Host == r.Host) {
-			src, e1 := hfs.fs.Stat(hfs.ctx, r.URL.Path)
-			dst, e2 := hfs.fs.Lstat(hfs.ctx, u.Path)
-			if e1 == 0 && e2 == 0 && src.inode == dst.inode {
-				http.Error(w, "Forbidden", http.StatusForbidden)
-				return
+			if dst, e := hfs.fs.Lstat(hfs.ctx, u.Path); e == 0 {
+				srcPath := r.URL.Path
+				if trimmed := strings.TrimRight(srcPath, "/"); trimmed != "" {
+					srcPath = trimmed
+				}
+				if src, e := hfs.fs.Stat(hfs.ctx, srcPath); e == 0 && src.inode == dst.inode {
+					http.Error(w, "Forbidden", http.StatusForbidden)
+					return
+				}
+				if r.Method == "MOVE" {
+					if src, e := hfs.fs.Lstat(hfs.ctx, srcPath); e == 0 && src.inode == dst.inode {
+						http.Error(w, "Forbidden", http.StatusForbidden)
+						return
+					}
+				}
 			}
 		}
 	}
