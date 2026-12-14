@@ -290,7 +290,7 @@ type indexHandler struct {
 func (h *indexHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 
 	// http://www.webdav.org/specs/rfc4918.html#n-guidance-for-clients-desiring-to-authenticate
-	if h.Username != "" && h.Password != "" {
+	if h.Username != "" || h.Password != "" {
 		userName, pwd, ok := r.BasicAuth()
 		if !ok {
 			w.Header().Set("WWW-Authenticate", `Basic realm="Restricted"`)
