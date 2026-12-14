@@ -955,6 +955,10 @@ func (fs *FileSystem) GetXattr(ctx meta.Context, p string, name string) (result 
 	if err != 0 {
 		return
 	}
+	// like getxattr(2), reading a value needs read permission on the file
+	if err = fs.m.Access(ctx, fi.inode, meta.MODE_MASK_R, fi.attr); err != 0 {
+		return
+	}
 	err = fs.m.GetXattr(ctx, fi.inode, name, &result)
 	return
 }

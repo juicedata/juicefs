@@ -1297,3 +1297,21 @@ func TestCloseStopsGoroutines(t *testing.T) {
 	}
 	_ = jfs.Close() // closing twice should be safe
 }
+
+func TestGetXattrChecksReadPermission(t *testing.T) {
+	jfs := createTestFS(t)
+	owner := meta.NewContext(1, 1, []uint32{2})
+	if _, err := jfs.Create(owner, "/secret", 0600, 022); err != 0 {
+		t.Fatalf("create /secret: %s", err)
+	}
+	if err := jfs.SetXattr(owner, "/secret", "user.k", []byte("v"), 0); err != 0 {
+		t.Fatalf("setxattr /secret: %s", err)
+	}
+	if v, err := jfs.GetXattr(owner, "/secret", "user.k"); err != 0 || string(v) != "v" {
+		t.Fatalf("owner getxattr /secret: %s %q", err, v)
+	}
+	other := meta.NewContext(2, 2, []uint32{3})
+	if _, err := jfs.GetXattr(other, "/secret", "user.k"); err != syscall.EACCES {
+		t.Fatalf("getxattr /secret without read permission: %s", err)
+	}
+}
