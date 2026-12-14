@@ -2368,12 +2368,58 @@ func testCompaction(t *testing.T, m Meta, trash bool) {
 		l.Unlock()
 		return nil
 	})
+	var compactions atomic.Int32
 	m.OnMsg(CompactChunk, func(args ...interface{}) error {
+		compactions.Add(1)
 		return nil
 	})
 	ctx := Background()
 	var inode Ino
 	var attr = &Attr{}
+
+	if !trash {
+		// compaction triggered by reading a chunk with many slices (--compact-by-read)
+		conf := m.getBase().conf
+		defer func(n int) { conf.CompactByRead = n }(conf.CompactByRead)
+		_ = m.Unlink(ctx, 1, "compact-by-read")
+		if st := m.Create(ctx, 1, "compact-by-read", 0650, 022, 0, &inode, attr); st != 0 {
+			t.Fatalf("create file %s", st)
+		}
+		for i := uint32(0); i < 6; i++ {
+			var sliceId uint64
+			m.NewSlice(ctx, &sliceId)
+			if st := m.Write(ctx, inode, 0, i<<20, Slice{Id: sliceId, Size: 1 << 20, Len: 1 << 20}, time.Now()); st != 0 {
+				t.Fatalf("write %d: %s", i, st)
+			}
+		}
+		for _, n := range []int{0, 7, 6} {
+			conf.CompactByRead = n
+			m.getBase().of.InvalidateChunk(inode, 0) // read from the engine, not the open file cache
+			var cs []Slice
+			if st := m.Read(ctx, inode, 0, &cs); st != 0 || len(cs) != 6 {
+				t.Fatalf("compact-by-read=%d: read: %s, %d slices", n, st, len(cs))
+			}
+			for i := 0; i < 100 && compactions.Load() == 0; i++ {
+				time.Sleep(10 * time.Millisecond)
+			}
+			if got, want := compactions.Load() > 0, n == 6; got != want {
+				t.Fatalf("compact-by-read=%d: compaction triggered %v, want %v", n, got, want)
+			}
+		}
+		var cs []Slice
+		for i := 0; i < 100; i++ {
+			m.getBase().of.InvalidateChunk(inode, 0)
+			if st := m.Read(ctx, inode, 0, &cs); st != 0 || len(cs) == 1 {
+				break
+			}
+			time.Sleep(10 * time.Millisecond)
+		}
+		if len(cs) != 1 {
+			t.Fatalf("compact-by-read: expect 1 slice after compaction, but got %d", len(cs))
+		}
+		_ = m.Unlink(ctx, 1, "compact-by-read")
+	}
+
 	_ = m.Unlink(ctx, 1, "f")
 	if st := m.Create(ctx, 1, "f", 0650, 022, 0, &inode, attr); st != 0 {
 		t.Fatalf("create file %s", st)

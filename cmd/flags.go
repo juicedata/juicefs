@@ -343,6 +343,11 @@ func metaFlags() []cli.Flag {
 			Name:  "network-interfaces",
 			Usage: "comma-separated list of network interfaces to use for IP discovery (e.g. eth0,en0), empty means all",
 		},
+		&cli.IntFlag{
+			Name:  "compact-by-read",
+			Value: 5,
+			Usage: "minimal number of slices in a chunk that will trigger compaction when reading it (0 means never)",
+		},
 	})
 }
 
