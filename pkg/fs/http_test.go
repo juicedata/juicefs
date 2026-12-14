@@ -341,31 +341,51 @@ func TestWebdavNoPprofExposure(t *testing.T) {
 func TestWebdavCopySelf(t *testing.T) {
 	jfs := createTestFS(t)
 	ctx := meta.NewContext(uint32(os.Getpid()), uint32(utils.GetCurrentUID()), []uint32{uint32(utils.GetCurrentGID())})
-	if eno := jfs.Mkdir(ctx, "/d", 0755, 0); eno != 0 {
-		t.Fatalf("mkdir /d: %s", eno)
+	for _, d := range []string{"/x/d", "/x/y"} {
+		if eno := jfs.MkdirAll(ctx, d, 0755, 0); eno != 0 {
+			t.Fatalf("mkdir %s: %s", d, eno)
+		}
 	}
-	f, eno := jfs.Create(ctx, "/d/f", 0644, 0)
-	if eno != 0 {
-		t.Fatalf("create /d/f: %s", eno)
+	for _, p := range []string{"/f", "/x/d/f"} {
+		f, eno := jfs.Create(ctx, p, 0644, 0)
+		if eno != 0 {
+			t.Fatalf("create %s: %s", p, eno)
+		}
+		_ = f.Close(ctx)
 	}
-	_ = f.Close(ctx)
+	for link, target := range map[string]string{"/ln": "x/y", "/al": "x/d"} {
+		if eno := jfs.Symlink(ctx, target, link); eno != 0 {
+			t.Fatalf("symlink %s: %s", link, eno)
+		}
+	}
 
 	handler := newWebdavHandler(jfs, WebdavConfig{})
-	for _, c := range [][2]string{{"/d", "/d/"}, {"/d/", "/d"}, {"/d", "//d"}, {"/d", "/d/../d"}} {
+	do := func(method, src, dst string) int {
+		req := httptest.NewRequest(method, "http://example.com"+src, nil)
+		req.Header.Set("Destination", "http://example.com"+dst)
+		req.Header.Set("Depth", "0")
+		req.Header.Set("Overwrite", "T")
+		w := httptest.NewRecorder()
+		handler.ServeHTTP(w, req)
+		return w.Code
+	}
+	// "/ln/../d" resolves to "/x/d" and "/al/" follows the symlink to "/x/d".
+	for _, c := range [][2]string{{"/x/d", "/x/d/"}, {"/x/d/", "/x/d"}, {"/x/d", "//x/d"}, {"/x/d", "/ln/../d"}, {"/al/", "/x/d"}} {
 		for _, method := range []string{"COPY", "MOVE"} {
-			req := httptest.NewRequest(method, "http://example.com"+c[0], nil)
-			req.Header.Set("Destination", "http://example.com"+c[1])
-			req.Header.Set("Depth", "0")
-			req.Header.Set("Overwrite", "T")
-			w := httptest.NewRecorder()
-			handler.ServeHTTP(w, req)
-			if w.Code != http.StatusForbidden {
-				t.Fatalf("%s %s -> %s: expected 403, got %d", method, c[0], c[1], w.Code)
+			if code := do(method, c[0], c[1]); code != http.StatusForbidden {
+				t.Fatalf("%s %s -> %s: expected 403, got %d", method, c[0], c[1], code)
 			}
-			if _, eno := jfs.Stat(ctx, "/d/f"); eno != 0 {
-				t.Fatalf("%s %s -> %s: /d/f lost: %s", method, c[0], c[1], eno)
+			if _, eno := jfs.Stat(ctx, "/x/d/f"); eno != 0 {
+				t.Fatalf("%s %s -> %s: /x/d/f lost: %s", method, c[0], c[1], eno)
 			}
 		}
+	}
+	// "/ln/../f" is "/x/f", not "/f".
+	if code := do("COPY", "/f", "/ln/../f"); code != http.StatusCreated {
+		t.Fatalf("COPY /f -> /ln/../f: expected 201, got %d", code)
+	}
+	if _, eno := jfs.Stat(ctx, "/x/f"); eno != 0 {
+		t.Fatalf("stat /x/f: %s", eno)
 	}
 }
 
