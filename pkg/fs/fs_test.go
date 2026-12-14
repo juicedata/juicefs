@@ -1297,3 +1297,36 @@ func TestCloseStopsGoroutines(t *testing.T) {
 	}
 	_ = jfs.Close() // closing twice should be safe
 }
+
+func TestCopyFileRangeChecksPermission(t *testing.T) {
+	jfs := createTestFS(t)
+	owner := meta.NewContext(1, 1, []uint32{2})
+	other := meta.NewContext(2, 2, []uint32{3})
+	for _, f := range []struct {
+		ctx  meta.Context
+		path string
+		mode uint16
+	}{
+		{owner, "/secret", 0600},
+		{owner, "/readonly", 0644},
+		{other, "/mine", 0644},
+	} {
+		fh, err := jfs.Create(f.ctx, f.path, f.mode, 022)
+		if err != 0 {
+			t.Fatalf("create %s: %s", f.path, err)
+		}
+		if _, err = fh.Write(f.ctx, []byte("data")); err != 0 {
+			t.Fatalf("write %s: %s", f.path, err)
+		}
+		_ = fh.Close(f.ctx)
+	}
+	if _, err := jfs.CopyFileRange(other, "/secret", 0, "/mine", 0, 4); err != syscall.EACCES {
+		t.Fatalf("copy from unreadable source: %s", err)
+	}
+	if _, err := jfs.CopyFileRange(other, "/mine", 0, "/readonly", 0, 4); err != syscall.EACCES {
+		t.Fatalf("copy into unwritable destination: %s", err)
+	}
+	if n, err := jfs.CopyFileRange(other, "/readonly", 0, "/mine", 4, 4); err != 0 || n != 4 {
+		t.Fatalf("copy readable into writable: %d %s", n, err)
+	}
+}
