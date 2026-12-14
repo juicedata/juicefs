@@ -129,18 +129,27 @@ func (r *parallelDownloader) Read(b []byte) (int, error) {
 		r.notify.Wait()
 	}
 	p := r.buffers[off]
-	err := r.err
-	r.Unlock()
 	if p == nil {
+		err := r.err
+		r.Unlock()
 		return 0, err
 	}
+	// Take ownership of the block and its slot so Close can't reclaim them during copy.
+	delete(r.buffers, off)
+	r.Unlock()
+
 	n := copy(b, (*p)[r.off-off:])
 	r.off += int64(n)
-	if r.off == off+int64(len(*p)) {
-		downloadBufPool.Put(p)
+	if r.off < off+int64(len(*p)) {
 		r.Lock()
-		delete(r.buffers, off)
+		if r.buffers != nil {
+			r.buffers[off] = p
+			p = nil
+		}
 		r.Unlock()
+	}
+	if p != nil {
+		downloadBufPool.Put(p)
 		<-r.concurrent
 	}
 	if copiedBytes != nil {
@@ -164,6 +173,7 @@ func (r *parallelDownloader) Close() {
 	if r.err == nil {
 		r.err = errors.New("closed")
 	}
+	r.notify.Broadcast()
 }
 
 func newParallelDownloader(store object.ObjectStorage, key string, size int64, bSize int64, concurrent chan int) *parallelDownloader {

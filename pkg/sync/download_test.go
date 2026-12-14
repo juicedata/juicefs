@@ -227,10 +227,44 @@ func TestDownloadClose(t *testing.T) {
 			sem := make(chan int, 1)
 			sem <- 1
 			r := newParallelDownloader(src, "key", int64(len(content)), 2, sem)
-			synctest.Wait()
-			r.Close()
+			go func() {
+				synctest.Wait() // Both Read and the scheduler are blocked.
+				r.Close()
+			}()
+			if n, err := r.Read(make([]byte, 1)); n != 0 || err == nil {
+				t.Fatalf("blocked Read returned %d, %v after Close", n, err)
+			}
 			if n := len(sem); n != 1 {
 				t.Fatalf("Close released another copy's slot: got %d", n)
+			}
+		})
+	})
+
+	t.Run("close while reading a prefetched block", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			data := bytes.Repeat([]byte("x"), 1<<20)
+			store := &downloadTestStore{get: func(_, _ int64) (io.ReadCloser, error) {
+				return io.NopCloser(bytes.NewReader(data)), nil
+			}}
+			for _, size := range []int{len(data), len(data) / 2} {
+				sem := make(chan int, 2)
+				sem <- 1 // Another copy holds this slot.
+				r := newParallelDownloader(store, "key", int64(len(data)), downloadBufSize, sem)
+				buf := make([]byte, size)
+				synctest.Wait()
+				go r.Close()
+				n, err := r.Read(buf)
+				synctest.Wait()
+				if err != nil {
+					if n != 0 || err != r.err {
+						t.Fatalf("Read returned %d, %v after Close", n, err)
+					}
+				} else if n != size || !bytes.Equal(buf, data[:size]) {
+					t.Fatalf("unexpected data from Read: got %d bytes, want %d", n, size)
+				}
+				if n := len(sem); n != 1 {
+					t.Fatalf("Read and Close left %d slots occupied, want 1", n)
+				}
 			}
 		})
 	})
