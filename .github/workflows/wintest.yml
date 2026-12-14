@@ -33,7 +33,15 @@ concurrency:
 
 jobs:
   wintest:
-    runs-on: windows-2022
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: windows-2022
+            arch: x64
+          - runner: windows-11-arm
+            arch: arm64
+    runs-on: ${{ matrix.runner }}
     env:
       Actions_Allow_Unsecure_Commands: true
     steps:
@@ -41,6 +49,7 @@ jobs:
         uses: actions/setup-go@v3
         with:
           go-version: '1.21'
+          architecture: ${{ matrix.arch }}
 
       - name: Checkout
         uses: actions/checkout@v3
@@ -132,10 +141,22 @@ jobs:
           redis-cli -h 127.0.0.1 -p 6379 ping
 
       - name: Download MinGW
+        if: matrix.arch == 'x64'
         run: |
           wget https://github.com/niXman/mingw-builds-binaries/releases/download/14.2.0-rt_v12-rev1/x86_64-14.2.0-release-win32-seh-msvcrt-rt_v12-rev1.7z -q --show-progress -O mingw.7z
           7z.exe x mingw.7z -oC:\mingw64
           ls C:\mingw64\bin
+
+      - name: Download LLVM-MinGW
+        if: matrix.arch == 'arm64'
+        run: |
+          wget https://github.com/mstorsjo/llvm-mingw/releases/download/20261202/llvm-mingw-20261202-ucrt-aarch64.zip -q --show-progress -O llvm-mingw.zip
+          7z.exe x llvm-mingw.zip -oC:\
+          ls C:\llvm-mingw-20261202-ucrt-aarch64\bin
+          "C:\llvm-mingw-20261202-ucrt-aarch64\bin" | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+          "CC=C:\llvm-mingw-20261202-ucrt-aarch64\bin\aarch64-w64-mingw32-clang.exe" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          # cgo before Go 1.26 emits export prologs that clang rejects ("cannot add 'dllexport' attribute")
+          "GOTOOLCHAIN=go1.26.0" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
 
 
       - name: Build Juicefs
