@@ -1,5 +1,5 @@
 name: 'Cache TiUP'
-description: 'Cache TiUP binary and pinned playground/PD/TiKV/TiDB components'
+description: 'Cache TiUP binary and playground/PD/TiKV/TiDB components'
 inputs:
   meta:
     description: 'Metadata engine name (tikv or tidb)'
@@ -11,14 +11,20 @@ runs:
       id: versions
       if: runner.os == 'Linux' && (inputs.meta == 'tikv' || inputs.meta == 'tidb')
       shell: bash
+      env:
+        GH_TOKEN: ${{ github.token }}
       run: |
         source .github/scripts/start_meta_engine.sh
+        TIUP_CLUSTER_VERSION=$(resolve_tiup_cluster_version)
         if [[ -z "$TIUP_PLAYGROUND_VERSION" || -z "$TIUP_CLUSTER_VERSION" ]]; then
           echo "::error::Failed to resolve TiUP versions from .github/scripts/start_meta_engine.sh"
           exit 1
         fi
+        echo "Resolved TiUP versions: playground=$TIUP_PLAYGROUND_VERSION cluster=$TIUP_CLUSTER_VERSION"
         echo "playground=$TIUP_PLAYGROUND_VERSION" >> "$GITHUB_OUTPUT"
         echo "cluster=$TIUP_CLUSTER_VERSION" >> "$GITHUB_OUTPUT"
+        echo "TIUP_PLAYGROUND_VERSION=$TIUP_PLAYGROUND_VERSION" >> "$GITHUB_ENV"
+        echo "TIUP_CLUSTER_VERSION=$TIUP_CLUSTER_VERSION" >> "$GITHUB_ENV"
 
     - name: Cache TiUP components
       if: runner.os == 'Linux' && (inputs.meta == 'tikv' || inputs.meta == 'tidb')

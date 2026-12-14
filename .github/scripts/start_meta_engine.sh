@@ -88,8 +88,142 @@ dump_playground_diagnostics() {
     return 0
 }
 
-TIUP_PLAYGROUND_VERSION="v1.17.1"
-TIUP_CLUSTER_VERSION="v8.5.7"
+TIUP_MIRROR="https://tiup-mirrors.pingcap.com"
+TIUP_PLAYGROUND_VERSION="${TIUP_PLAYGROUND_VERSION:-v1.17.1}"
+TIUP_CLUSTER_FALLBACK_VERSION="v8.5.8"
+
+tiup_os_arch() {
+    local os arch
+    os=$(uname -s | tr '[:upper:]' '[:lower:]')
+    case "$(uname -m)" in
+        x86_64|amd64) arch="amd64" ;;
+        aarch64|arm64) arch="arm64" ;;
+        *) echo "Unsupported arch: $(uname -m)" >&2; return 1 ;;
+    esac
+    echo "${os}-${arch}"
+}
+
+# Resolve the latest stable TiDB/TiKV/PD cluster version dynamically (e.g. v8.5.8).
+# Reuses TIUP_CLUSTER_VERSION if already set (for example via cache-tiup GITHUB_ENV).
+resolve_tiup_cluster_version() {
+    if [[ -n "${TIUP_CLUSTER_VERSION:-}" ]]; then
+        echo "$TIUP_CLUSTER_VERSION"
+        return 0
+    fi
+    local os_arch platform version
+    os_arch=$(tiup_os_arch 2>/dev/null || echo "linux-amd64")
+    platform="${os_arch/-//}"
+    version=$(TIUP_MIRROR="$TIUP_MIRROR" TIUP_PLATFORM="$platform" python3 - <<'EOF' 2>/dev/null || true
+import json, os, re, urllib.request
+
+mirror = os.environ["TIUP_MIRROR"].rstrip("/")
+platform = os.environ["TIUP_PLATFORM"]
+semver_re = re.compile(r"^v(\d+)\.(\d+)\.(\d+)$")
+
+def semver_key(tag):
+    m = semver_re.match(tag)
+    return tuple(int(x) for x in m.groups()) if m else None
+
+def fetch_json(url, headers=None):
+    req = urllib.request.Request(url, headers=headers or {})
+    with urllib.request.urlopen(req, timeout=10) as resp:
+        return json.loads(resp.read().decode())
+
+# 1. Try TiUP mirror component manifests (skip broken ones like missing pd.json).
+try:
+    meta = fetch_json(f"{mirror}/snapshot.json").get("signed", {}).get("meta", {})
+    for comp in ("/tidb.json", "/tikv.json"):
+        info = meta.get(comp)
+        if not info or "version" not in info:
+            continue
+        try:
+            comp_url = f"{mirror}/{info['version']}.{comp.lstrip('/')}"
+            entries = fetch_json(comp_url).get("signed", {}).get("platforms", {}).get(platform, {})
+            stables = [v for v, item in entries.items() if semver_key(v) and not item.get("yanked")]
+            if stables:
+                print(max(stables, key=semver_key))
+                raise SystemExit(0)
+        except SystemExit:
+            raise
+        except Exception:
+            continue
+except SystemExit:
+    raise
+except Exception:
+    pass
+
+# 2. Fall back to GitHub releases (semver-sorted, since /releases/latest can point to an older LTS branch).
+try:
+    headers = {"Accept": "application/vnd.github+json"}
+    token = os.environ.get("GH_TOKEN") or os.environ.get("GITHUB_TOKEN")
+    if token:
+        headers["Authorization"] = f"Bearer {token}"
+    releases = fetch_json("https://api.github.com/repos/pingcap/tidb/releases?per_page=30", headers=headers)
+    stables = [
+        r["tag_name"]
+        for r in releases
+        if not r.get("draft") and not r.get("prerelease") and semver_key(r.get("tag_name", ""))
+    ]
+    if stables:
+        print(max(stables, key=semver_key))
+        raise SystemExit(0)
+except SystemExit:
+    raise
+except Exception:
+    pass
+EOF
+    )
+    if [[ "$version" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+        echo "$version"
+    else
+        echo "$TIUP_CLUSTER_FALLBACK_VERSION"
+    fi
+}
+
+is_tiup_manifest_error() {
+    local log=$1
+    [[ -f "$log" ]] && grep -qiE "from mirror|checksum mismatch|manifest|fetch .* failed|failed to fetch" "$log"
+}
+
+download_tiup_component() {
+    local tiup_home=$1 comp=$2 version=$3 bin_name=$4
+    local target_dir="$tiup_home/components/$comp/$version"
+    local bin_path="$target_dir/$bin_name"
+    if [[ -x "$bin_path" ]]; then
+        return 0
+    fi
+    local os_arch url tmp_tar
+    os_arch=$(tiup_os_arch) || return 1
+    url="$TIUP_MIRROR/${comp}-${version}-${os_arch}.tar.gz"
+    tmp_tar=$(mktemp)
+    echo "Fallback: downloading $comp $version directly from $url"
+    if ! curl --proto '=https' --tlsv1.2 -fsSL "$url" -o "$tmp_tar"; then
+        rm -f "$tmp_tar"
+        return 1
+    fi
+    mkdir -p "$target_dir"
+    if ! tar -xzf "$tmp_tar" -C "$target_dir"; then
+        rm -f "$tmp_tar"
+        rm -rf "$target_dir"
+        return 1
+    fi
+    rm -f "$tmp_tar"
+    chmod +x "$bin_path" 2>/dev/null || true
+    if [[ ! -x "$bin_path" ]]; then
+        rm -rf "$target_dir"
+        return 1
+    fi
+}
+
+download_tiup_components_fallback() {
+    local tiup_home=$1 mode=$2 playground_ver=$3 cluster_ver=$4
+    download_tiup_component "$tiup_home" playground "$playground_ver" tiup-playground || return 1
+    download_tiup_component "$tiup_home" pd "$cluster_ver" pd-server || return 1
+    download_tiup_component "$tiup_home" tikv "$cluster_ver" tikv-server || return 1
+    if [[ "$mode" == "tidb" ]]; then
+        download_tiup_component "$tiup_home" tidb "$cluster_ver" tidb-server || return 1
+    fi
+}
 
 # Resolve a shared TIUP_HOME so both runner and sudo/root steps reuse the
 # GitHub Actions cache at /home/runner/.tiup.
@@ -131,12 +265,15 @@ install_tikv(){
     fi
     user=$(whoami)
     echo user is $user
+    TIUP_CLUSTER_VERSION=$(resolve_tiup_cluster_version)
+    export TIUP_CLUSTER_VERSION
+    echo "Using TiUP playground=$TIUP_PLAYGROUND_VERSION cluster=$TIUP_CLUSTER_VERSION"
     tiup_home=$(resolve_tiup_home)
     export TIUP_HOME="$tiup_home"
     export PATH="$tiup_home/bin:$PATH"
     tiup="$tiup_home/bin/tiup"
     if [[ ! -x "$tiup" ]]; then
-        curl --proto '=https' --tlsv1.2 -sSf https://tiup-mirrors.pingcap.com/install.sh | TIUP_HOME="$tiup_home" sh
+        curl --proto '=https' --tlsv1.2 -sSf "$TIUP_MIRROR/install.sh" | TIUP_HOME="$tiup_home" sh
     fi
     echo tiup is $tiup
     echo $(whoami) $(pwd)
@@ -146,18 +283,17 @@ install_tikv(){
     playground_bin="$tiup_home/components/playground/$TIUP_PLAYGROUND_VERSION/tiup-playground"
     pd_bin="$tiup_home/components/pd/$TIUP_CLUSTER_VERSION/pd-server"
     tikv_bin="$tiup_home/components/tikv/$TIUP_CLUSTER_VERSION/tikv-server"
+    used_cache=false
     if [[ -x "$playground_bin" && -x "$pd_bin" && -x "$tikv_bin" ]]; then
+        used_cache=true
         echo "Using cached TiUP components from $tiup_home"
-        "$tiup" "playground:$TIUP_PLAYGROUND_VERSION" "$TIUP_CLUSTER_VERSION" \
+        "$playground_bin" "$TIUP_CLUSTER_VERSION" \
             --mode tikv-slim --without-monitor \
             --pd.binpath "$pd_bin" --kv.binpath "$tikv_bin" > tikv.log 2>&1 &
     else
         # Drop stale manifest pointers so tiup re-resolves the current component
         # manifest version instead of a pruned one, see https://github.com/pingcap/tiup/issues/2057
         rm -f "$tiup_home/manifests/snapshot.json" "$tiup_home/manifests/timestamp.json"
-        # Pin v8.5.7: the tiup mirror currently serves tikv/pd tarballs for 8.5.3-8.5.6
-        # that no longer match their (republished) manifest checksums, so playground
-        # aborts with "sha256 checksum mismatch". v8.5.7 is consistent.
         # Pin playground to skip the background update check racing with root manifest updates.
         "$tiup" "playground:$TIUP_PLAYGROUND_VERSION" "$TIUP_CLUSTER_VERSION" \
             --mode tikv-slim --without-monitor > tikv.log 2>&1 &
@@ -171,6 +307,10 @@ install_tikv(){
             echo "tiup playground process (pid=$pid) exited unexpectedly."
             dump_playground_diagnostics tikv.log
             kill_tiup_playground "$tiup" 2379 2380 20160 20180
+            if [[ "$used_cache" == "false" ]] && is_tiup_manifest_error tikv.log; then
+                echo "TiUP manifest error detected; falling back to direct tarball download."
+                download_tiup_components_fallback "$tiup_home" tikv "$TIUP_PLAYGROUND_VERSION" "$TIUP_CLUSTER_VERSION" || true
+            fi
             exit 1
         fi
         echo 'head -1' > /tmp/head.txt
@@ -205,12 +345,15 @@ install_tidb(){
     fi
     user=$(whoami)
     echo user is $user
+    TIUP_CLUSTER_VERSION=$(resolve_tiup_cluster_version)
+    export TIUP_CLUSTER_VERSION
+    echo "Using TiUP playground=$TIUP_PLAYGROUND_VERSION cluster=$TIUP_CLUSTER_VERSION"
     tiup_home=$(resolve_tiup_home)
     export TIUP_HOME="$tiup_home"
     export PATH="$tiup_home/bin:$PATH"
     tiup="$tiup_home/bin/tiup"
     if [[ ! -x "$tiup" ]]; then
-        curl --proto '=https' --tlsv1.2 -sSf https://tiup-mirrors.pingcap.com/install.sh | TIUP_HOME="$tiup_home" sh
+        curl --proto '=https' --tlsv1.2 -sSf "$TIUP_MIRROR/install.sh" | TIUP_HOME="$tiup_home" sh
     fi
     echo tiup is $tiup
     
@@ -221,16 +364,17 @@ install_tidb(){
     pd_bin="$tiup_home/components/pd/$TIUP_CLUSTER_VERSION/pd-server"
     tikv_bin="$tiup_home/components/tikv/$TIUP_CLUSTER_VERSION/tikv-server"
     tidb_bin="$tiup_home/components/tidb/$TIUP_CLUSTER_VERSION/tidb-server"
+    used_cache=false
     if [[ -x "$playground_bin" && -x "$pd_bin" && -x "$tikv_bin" && -x "$tidb_bin" ]]; then
+        used_cache=true
         echo "Using cached TiUP components from $tiup_home"
-        "$tiup" "playground:$TIUP_PLAYGROUND_VERSION" "$TIUP_CLUSTER_VERSION" \
+        "$playground_bin" "$TIUP_CLUSTER_VERSION" \
             --tiflash 0 --without-monitor \
             --pd.binpath "$pd_bin" --kv.binpath "$tikv_bin" --db.binpath "$tidb_bin" > tidb.log 2>&1 &
     else
         # Drop stale manifest pointers so tiup re-resolves the current component
         # manifest version instead of a pruned one, see https://github.com/pingcap/tiup/issues/2057
         rm -f "$tiup_home/manifests/snapshot.json" "$tiup_home/manifests/timestamp.json"
-        # Pin v8.5.7, see the note in install_tikv (mirror checksum mismatch on 8.5.3-8.5.6).
         "$tiup" "playground:$TIUP_PLAYGROUND_VERSION" "$TIUP_CLUSTER_VERSION" \
             --tiflash 0 --without-monitor > tidb.log 2>&1 &
     fi
@@ -238,6 +382,16 @@ install_tidb(){
     timeout=60
     count=0
     while true; do
+        if ! kill -0 $pid 2>/dev/null; then
+            echo "tiup playground process (pid=$pid) exited unexpectedly."
+            dump_playground_diagnostics tidb.log
+            kill_tiup_playground "$tiup" 4000 10080 2379 2380 20160 20180
+            if [[ "$used_cache" == "false" ]] && is_tiup_manifest_error tidb.log; then
+                echo "TiUP manifest error detected; falling back to direct tarball download."
+                download_tiup_components_fallback "$tiup_home" tidb "$TIUP_PLAYGROUND_VERSION" "$TIUP_CLUSTER_VERSION" || true
+            fi
+            exit 1
+        fi
         lsof -i:4000 && pgrep pd-server && timeout 10 mysql -h127.0.0.1 -P4000 -uroot -e "select version();" && exit_code=0 || exit_code=$?
         if [ $exit_code -eq 0 ]; then
             fix_tiup_cache_ownership "$tiup_home"
