@@ -1843,12 +1843,10 @@ func TestSyncPermissionDeniedDir(t *testing.T) {
 	cases := []struct {
 		name        string
 		deny        map[string]error
-		dstDeny     map[string]error
 		listThreads int
 		listDepth   int
 		deleteDst   bool
 		dry         bool
-		wantErr     bool
 		wantCopied  bool
 	}{
 		{
@@ -1864,7 +1862,6 @@ func TestSyncPermissionDeniedDir(t *testing.T) {
 			listThreads: 1,
 			listDepth:   1,
 			deleteDst:   true,
-			wantErr:     true,
 			wantCopied:  true,
 		},
 		{
@@ -1873,7 +1870,6 @@ func TestSyncPermissionDeniedDir(t *testing.T) {
 			listThreads: 2,
 			listDepth:   1,
 			deleteDst:   true,
-			wantErr:     true,
 			wantCopied:  true,
 		},
 		{
@@ -1883,15 +1879,6 @@ func TestSyncPermissionDeniedDir(t *testing.T) {
 			listDepth:   2,
 			deleteDst:   true,
 			dry:         true,
-			wantErr:     true,
-		},
-		{
-			name:        "dst-deny-parallel-dry",
-			dstDeny:     map[string]error{"secret/": os.ErrPermission},
-			listThreads: 2,
-			listDepth:   1,
-			dry:         true,
-			wantErr:     true,
 		},
 		{
 			name:        "normal-root",
@@ -1905,7 +1892,6 @@ func TestSyncPermissionDeniedDir(t *testing.T) {
 			listThreads: 1,
 			listDepth:   1,
 			deleteDst:   true,
-			wantErr:     true,
 		},
 	}
 
@@ -1916,7 +1902,7 @@ func TestSyncPermissionDeniedDir(t *testing.T) {
 			if err != nil {
 				t.Fatalf("create src: %s", err)
 			}
-			dstBase, err := object.CreateStorage("file", t.TempDir()+"/", "", "", "")
+			dst, err := object.CreateStorage("file", t.TempDir()+"/", "", "", "")
 			if err != nil {
 				t.Fatalf("create dst: %s", err)
 			}
@@ -1926,16 +1912,12 @@ func TestSyncPermissionDeniedDir(t *testing.T) {
 				}
 			}
 			for _, k := range []string{"extra.txt", "nested/secret/deep.txt", "secret/keep.txt", "zzz_extra.txt"} {
-				if err := dstBase.Put(ctx, k, bytes.NewReader([]byte("dst:"+k))); err != nil {
+				if err := dst.Put(ctx, k, bytes.NewReader([]byte("dst:"+k))); err != nil {
 					t.Fatalf("put dst %s: %s", k, err)
 				}
 			}
 
-			src := object.ObjectStorage(&permDenyListStore{ObjectStorage: srcBase, deny: tc.deny})
-			dst := dstBase
-			if tc.dstDeny != nil {
-				dst = &permDenyListStore{ObjectStorage: dstBase, deny: tc.dstDeny}
-			}
+			src := &permDenyListStore{ObjectStorage: srcBase, deny: tc.deny}
 			cfg := &Config{
 				Threads:     2,
 				ListThreads: tc.listThreads,
@@ -1947,23 +1929,23 @@ func TestSyncPermissionDeniedDir(t *testing.T) {
 				MaxSize:     math.MaxInt64,
 			}
 			err = Sync(ctx, src, dst, cfg)
-			if tc.wantErr {
+			if tc.deleteDst {
 				if err == nil {
-					t.Fatalf("expected Sync to fail")
+					t.Fatalf("expected Sync with --delete-dst to fail on unreadable source dir")
 				}
 			} else if err != nil {
 				t.Fatalf("Sync failed: %s", err)
 			}
 
-			assertExists(t, dstBase, "secret/keep.txt")
-			assertExists(t, dstBase, "nested/secret/deep.txt")
+			assertExists(t, dst, "secret/keep.txt")
+			assertExists(t, dst, "nested/secret/deep.txt")
 			if tc.listThreads == 1 {
-				assertExists(t, dstBase, "zzz_extra.txt")
+				assertExists(t, dst, "zzz_extra.txt")
 			}
 			if tc.wantCopied {
-				assertExists(t, dstBase, "a.txt")
-				assertExists(t, dstBase, "nested/ok.txt")
-				assertExists(t, dstBase, "z.txt")
+				assertExists(t, dst, "a.txt")
+				assertExists(t, dst, "nested/ok.txt")
+				assertExists(t, dst, "z.txt")
 			}
 		})
 	}

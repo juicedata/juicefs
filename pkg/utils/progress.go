@@ -56,6 +56,12 @@ func (b *Bar) Done() {
 	b.Bar.SetTotal(0, true)
 }
 
+func (b *Bar) Increment() {
+	if b != nil {
+		b.Bar.Increment()
+	}
+}
+
 type DoubleSpinner struct {
 	count *mpb.Bar
 	bytes *mpb.Bar
