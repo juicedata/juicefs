@@ -1432,11 +1432,20 @@ var dstDelayDelMu sync.Mutex
 var dstDelayDel []string
 var srcDelayDelMu sync.Mutex
 var srcDelayDel []string
+var listFailed atomic.Int64
 var skipDeleteDst atomic.Bool
 
 func markSkipDeleteDst() {
 	if skipDeleteDst.CompareAndSwap(false, true) {
 		logger.Warnf("Permission error encountered while listing source, skipping destination deletions")
+	}
+}
+
+func recordListFailure() {
+	if failed != nil {
+		failed.Increment()
+	} else {
+		listFailed.Add(1)
 	}
 }
 
@@ -2023,7 +2032,7 @@ func restorePrefixFromCheckpoint(ctx context.Context, tasks chan<- object.Object
 	if !listDone && ctx.Err() == nil {
 		if err := startProducer(ctx, tasks, src, dst, prefix, listDepth, config, checkpointMgr); err != nil && ctx.Err() == nil {
 			logger.Errorf("Failed to restart producer for prefix %s: %v", prefix, err)
-			failed.Increment()
+			recordListFailure()
 		}
 	}
 	return true
@@ -2068,7 +2077,7 @@ func produceFromList(ctx context.Context, tasks chan<- object.Object, src, dst o
 				err := startProducer(ctx, tasks, src, dst, key, config.ListDepth, config, checkpointMgr)
 				if err != nil && ctx.Err() == nil {
 					logger.Errorf("list prefix %s: %s", key, err)
-					failed.Increment()
+					recordListFailure()
 				}
 				listedPrefix.Increment()
 			}
@@ -2287,7 +2296,7 @@ func startProducer(ctx context.Context, tasks chan<- object.Object, src, dst obj
 				err := startProducer(ctx, tasks, src, dst, prefix, listDepth-1, config, checkpointMgr)
 				if err != nil && ctx.Err() == nil {
 					logger.Errorf("list prefix %s: %s", prefix, err)
-					failed.Increment()
+					recordListFailure()
 				}
 			}(c.Key())
 		}
@@ -2315,6 +2324,7 @@ func startProducer(ctx context.Context, tasks chan<- object.Object, src, dst obj
 func Sync(ctx context.Context, src, dst object.ObjectStorage, config *Config) error {
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
+	listFailed.Store(0)
 	skipDeleteDst.Store(false)
 
 	var checkpointMgr *CheckpointManager
@@ -2532,6 +2542,8 @@ func Sync(ctx context.Context, src, dst object.ObjectStorage, config *Config) er
 					}
 					return fmt.Errorf("failed to handle %d objects", n+total-handled.Current())
 				}
+			} else if n := listFailed.Load(); n > 0 {
+				return fmt.Errorf("failed to handle %d objects", n)
 			}
 			if skipDeleteDst.Load() {
 				return fmt.Errorf("permission error encountered while listing source, skipped destination deletions")

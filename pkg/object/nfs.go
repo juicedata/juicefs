@@ -357,10 +357,6 @@ func (n *nfsStore) List(ctx context.Context, prefix, marker, token, delimiter st
 		if os.IsNotExist(err) {
 			return nil, false, "", nil
 		}
-		var nfsErr *nfs.Error
-		if errors.As(err, &nfsErr) && nfsErr.ErrorNum == nfs.NFS3ErrAcces {
-			return nil, false, "", fmt.Errorf("%w: %w", os.ErrPermission, err)
-		}
 		return nil, false, "", err
 	}
 	for _, e := range entries {
