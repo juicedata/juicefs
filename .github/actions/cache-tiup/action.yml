@@ -15,11 +15,16 @@ runs:
         GH_TOKEN: ${{ github.token }}
       run: |
         source .github/scripts/start_meta_engine.sh
-        TIUP_CLUSTER_VERSION=$(resolve_tiup_cluster_version)
+        tiup_home=$(resolve_tiup_home)
+        rm -f "$tiup_home/resolved-versions.env"
+        resolve_tiup_versions "$tiup_home"
         if [[ -z "$TIUP_PLAYGROUND_VERSION" || -z "$TIUP_CLUSTER_VERSION" ]]; then
           echo "::error::Failed to resolve TiUP versions from .github/scripts/start_meta_engine.sh"
           exit 1
         fi
+        mkdir -p "$tiup_home"
+        printf 'TIUP_PLAYGROUND_VERSION=%s\nTIUP_CLUSTER_VERSION=%s\n' \
+          "$TIUP_PLAYGROUND_VERSION" "$TIUP_CLUSTER_VERSION" > "$tiup_home/resolved-versions.env"
         echo "Resolved TiUP versions: playground=$TIUP_PLAYGROUND_VERSION cluster=$TIUP_CLUSTER_VERSION"
         echo "playground=$TIUP_PLAYGROUND_VERSION" >> "$GITHUB_OUTPUT"
         echo "cluster=$TIUP_CLUSTER_VERSION" >> "$GITHUB_OUTPUT"
