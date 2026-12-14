@@ -35,6 +35,7 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/juicedata/juicefs/pkg/object"
@@ -1545,6 +1546,44 @@ func TestGlobalLimitDrainWaitersOnFailure(t *testing.T) {
 	if g.healthy.Load() {
 		t.Fatalf("expected global limit to be marked unhealthy")
 	}
+}
+
+func TestCopyDataTempFileFallback(t *testing.T) {
+	missing := t.TempDir() + "/missing"
+	t.Setenv("TMPDIR", missing)
+	t.Setenv("TMP", missing) // Windows
+
+	// A sharded store takes the temporary file path even with in-memory shards.
+	store, err := object.NewSharded("mem", "dst-%d", "", "", "", 2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	oldConcurrent, oldCopiedBytes := concurrent, copiedBytes
+	t.Cleanup(func() { concurrent, copiedBytes = oldConcurrent, oldCopiedBytes })
+	copiedBytes = nil
+
+	synctest.Test(t, func(t *testing.T) {
+		// Leave room for both prefetched blocks so a regression fails without hanging.
+		concurrent = make(chan int, 3)
+		src := &zeroStore{store}
+		dst := &hookPutStore{ObjectStorage: store, onPut: func(string) {
+			synctest.Wait()
+			if n := len(concurrent); n != 1 {
+				t.Errorf("fallback holds %d slots, want 1", n)
+			}
+		}}
+		const size = maxBlock + 1
+		if _, err := CopyData(src, dst, "key", size, false); err != nil {
+			t.Fatal(err)
+		}
+		if n := len(concurrent); n != 0 {
+			t.Fatalf("fallback retained %d slots", n)
+		}
+		obj, err := dst.Head(ctx, "key")
+		if err != nil || obj.Size() != size {
+			t.Fatalf("copied object: %v, error: %v", obj, err)
+		}
+	})
 }
 
 func TestCopyDataWithoutProgress(t *testing.T) {
