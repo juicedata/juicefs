@@ -24,7 +24,9 @@ import (
 	"errors"
 	"io"
 	"net/http"
+	"net/url"
 	"os"
+	"path"
 	"slices"
 	"strings"
 	"syscall"
@@ -355,6 +357,16 @@ func (h *indexHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if !h.EnableProppatch && r.Method == "PROPPATCH" {
 		http.Error(w, "The PROPPATCH method is not currently enabled,please add the --enable-proppatch parameter and run it again", http.StatusNotImplemented)
 		return
+	}
+
+	// x/net/webdav compares raw paths, so "/a" vs "/a/" passes its self-copy
+	// check and COPY removes the source before copying it.
+	if r.Method == "COPY" || r.Method == "MOVE" {
+		if u, err := url.Parse(r.Header.Get("Destination")); err == nil && u.Path != "" &&
+			(u.Host == "" || u.Host == r.Host) && path.Clean("/"+u.Path) == path.Clean("/"+r.URL.Path) {
+			http.Error(w, "Forbidden", http.StatusForbidden)
+			return
+		}
 	}
 
 	if r.Method == "PROPFIND" {

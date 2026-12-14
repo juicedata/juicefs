@@ -338,6 +338,37 @@ func TestWebdavNoPprofExposure(t *testing.T) {
 	}
 }
 
+func TestWebdavCopySelf(t *testing.T) {
+	jfs := createTestFS(t)
+	ctx := meta.NewContext(uint32(os.Getpid()), uint32(utils.GetCurrentUID()), []uint32{uint32(utils.GetCurrentGID())})
+	if eno := jfs.Mkdir(ctx, "/d", 0755, 0); eno != 0 {
+		t.Fatalf("mkdir /d: %s", eno)
+	}
+	f, eno := jfs.Create(ctx, "/d/f", 0644, 0)
+	if eno != 0 {
+		t.Fatalf("create /d/f: %s", eno)
+	}
+	_ = f.Close(ctx)
+
+	handler := newWebdavHandler(jfs, WebdavConfig{})
+	for _, c := range [][2]string{{"/d", "/d/"}, {"/d/", "/d"}, {"/d", "//d"}, {"/d", "/d/../d"}} {
+		for _, method := range []string{"COPY", "MOVE"} {
+			req := httptest.NewRequest(method, "http://example.com"+c[0], nil)
+			req.Header.Set("Destination", "http://example.com"+c[1])
+			req.Header.Set("Depth", "0")
+			req.Header.Set("Overwrite", "T")
+			w := httptest.NewRecorder()
+			handler.ServeHTTP(w, req)
+			if w.Code != http.StatusForbidden {
+				t.Fatalf("%s %s -> %s: expected 403, got %d", method, c[0], c[1], w.Code)
+			}
+			if _, eno := jfs.Stat(ctx, "/d/f"); eno != 0 {
+				t.Fatalf("%s %s -> %s: /d/f lost: %s", method, c[0], c[1], eno)
+			}
+		}
+	}
+}
+
 func TestWebdavDirPermissions(t *testing.T) {
 	jfs := createTestFS(t)
 	owner := meta.NewContext(1, 2000, []uint32{2000})
