@@ -682,20 +682,21 @@ func inMap(obj object.ObjectStorage, m map[string]struct{}) bool {
 func doCopySingle(src, dst object.ObjectStorage, key string, size int64, calChksum bool) (uint32, error) {
 	if size > maxBlock && !inMap(dst, readInMem) && !inMap(src, fastStreamRead) {
 		var err error
-		var in io.Reader
-		downer := newParallelDownloader(src, key, size, downloadBufSize, concurrent)
-		defer downer.Close()
-		if inMap(dst, streamWrite) {
-			in = downer
-		} else {
-			var f *os.File
-			// download the object into disk
+		var f *os.File
+		if !inMap(dst, streamWrite) {
+			// Prefetch can take all the slots needed by the fallback.
 			if f, err = os.CreateTemp("", "rep"); err != nil {
 				logger.Warnf("create temp file: %s", err)
 				return doCopySingle0(src, dst, key, size, calChksum)
 			}
 			_ = os.Remove(f.Name()) // will be deleted after Close()
 			defer f.Close()
+		}
+
+		downer := newParallelDownloader(src, key, size, downloadBufSize, concurrent)
+		defer downer.Close()
+		var in io.Reader = downer
+		if f != nil {
 			buf := bufPool.Get().(*[]byte)
 			defer bufPool.Put(buf)
 			// hide f.ReadFrom to avoid discarding buf
