@@ -5811,9 +5811,10 @@ func (m *dbMeta) doBatchClone(ctx Context, srcParent Ino, dstParent Ino, entries
 		}
 	}
 
+	var res batchCloneResult
 	err := m.txn(func(s *xorm.Session) error {
 		nowNano := m.now().UnixNano()
-		*result = batchCloneResult{deltas: make(ugQuotaDeltas)}
+		res = batchCloneResult{deltas: make(ugQuotaDeltas)}
 
 		if _, err := m.validateCloneTarget(ctx, s, dstParent); err != nil {
 			return err
@@ -5882,11 +5883,11 @@ func (m *dbMeta) doBatchClone(ctx Context, srcParent Ino, dstParent Ino, entries
 
 			entrySpace := align4K(sn.Length)
 			if sn.Type == TypeFile {
-				result.length += int64(sn.Length)
+				res.length += int64(sn.Length)
 			}
-			result.space += entrySpace
-			result.inodes++
-			result.deltas.add(&ugQuotaDelta{
+			res.space += entrySpace
+			res.inodes++
+			res.deltas.add(&ugQuotaDelta{
 				Uid:    info.dstNode.Uid,
 				Gid:    info.dstNode.Gid,
 				Space:  entrySpace,
@@ -5996,6 +5997,9 @@ func (m *dbMeta) doBatchClone(ctx Context, srcParent Ino, dstParent Ino, entries
 	})
 	if err != nil {
 		return errno(err)
+	}
+	if result != nil {
+		*result = res
 	}
 	return 0
 }

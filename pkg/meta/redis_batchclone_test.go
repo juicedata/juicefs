@@ -17,9 +17,12 @@
 package meta
 
 import (
+	"context"
+	"errors"
 	"fmt"
 	"reflect"
 	"strconv"
+	"sync/atomic"
 	"syscall"
 	"testing"
 	"time"
@@ -661,4 +664,299 @@ func TestRedisHscanToMap(t *testing.T) {
 	if !reflect.DeepEqual(wantLarge, got) {
 		t.Fatalf("large hash mismatch: want %d entries got %d entries", len(wantLarge), len(got))
 	}
+}
+
+type failAfterFirstBatchCloneHook struct {
+	enabled         atomic.Bool
+	batch1Committed atomic.Bool
+	triggered       atomic.Bool
+	onFail          func() error
+}
+
+func (h *failAfterFirstBatchCloneHook) DialHook(next redis.DialHook) redis.DialHook { return next }
+
+func (h *failAfterFirstBatchCloneHook) ProcessHook(next redis.ProcessHook) redis.ProcessHook {
+	return func(ctx context.Context, cmd redis.Cmder) error {
+		if h.enabled.Load() && h.batch1Committed.Load() && cmd.Name() == "mget" {
+			h.enabled.Store(false)
+			h.batch1Committed.Store(false)
+			h.triggered.Store(true)
+			return h.onFail()
+		}
+		return next(ctx, cmd)
+	}
+}
+
+func (h *failAfterFirstBatchCloneHook) ProcessPipelineHook(next redis.ProcessPipelineHook) redis.ProcessPipelineHook {
+	return func(ctx context.Context, cmds []redis.Cmder) error {
+		err := next(ctx, cmds)
+		// Batch 1 of doBatchClone commits 1000 files (2000+ commands in TxPipelined).
+		if err == nil && h.enabled.Load() && !h.batch1Committed.Load() && len(cmds) >= 2000 {
+			h.batch1Committed.Store(true)
+		}
+		return err
+	}
+}
+
+func TestRedisBatchCloneMultiBatchFailureStatsAndQuota(t *testing.T) {
+	m := newTestRedisMeta(t, 13)
+	f := testFormat()
+	f.UserGroupQuota = true
+	if err := m.Reset(); err != nil {
+		t.Fatalf("reset meta: %v", err)
+	}
+	if err := m.Init(f, true); err != nil {
+		t.Fatalf("init meta: %v", err)
+	}
+	if err := m.NewSession(true); err != nil {
+		t.Fatalf("new session: %v", err)
+	}
+	defer m.CloseSession()
+
+	ctx := Background()
+	const fileOwnerUID = uint32(1001)
+	const fileOwnerGID = uint32(1001)
+	ownerCtx := WrapWithCancel(context.Background(), 0, fileOwnerUID, []uint32{fileOwnerGID})
+	defer ownerCtx.Cancel()
+
+	var srcDir, quotaDir, seedFile Ino
+	if st := m.Mkdir(ctx, RootInode, "src_multi_batch", 0777, 0, 0, &srcDir, nil); st != 0 {
+		t.Fatalf("mkdir src_multi_batch: %s", st)
+	}
+	if st := m.Mkdir(ctx, RootInode, "quota_dst", 0777, 0, 0, &quotaDir, nil); st != 0 {
+		t.Fatalf("mkdir quota_dst: %s", st)
+	}
+	if st := m.Mknod(ownerCtx, quotaDir, "seed", TypeFile, 0644, 0, 0, "", &seedFile, nil); st != 0 {
+		t.Fatalf("mknod seed: %s", st)
+	}
+	if st := m.Truncate(ownerCtx, seedFile, 0, 5000, nil, false); st != 0 {
+		t.Fatalf("truncate seed: %s", st)
+	}
+
+	const fileCount = 1001
+	const fileSize = uint64(5000)
+	orderedEntries := make([]*Entry, 0, fileCount)
+	for i := 0; i < fileCount; i++ {
+		var ino Ino
+		name := fmt.Sprintf("file_%04d", i)
+		if st := m.Mknod(ownerCtx, srcDir, name, TypeFile, 0644, 0, 0, "", &ino, nil); st != 0 {
+			t.Fatalf("mknod %s: %s", name, st)
+		}
+		if st := m.Truncate(ownerCtx, ino, 0, fileSize, nil, false); st != 0 {
+			t.Fatalf("truncate %s: %s", name, st)
+		}
+		orderedEntries = append(orderedEntries, &Entry{
+			Inode: ino,
+			Name:  []byte(name),
+			Attr:  &Attr{Typ: TypeFile},
+		})
+	}
+
+	const quotaPath = "/quota_dst"
+	uidKey := strconv.FormatUint(uint64(fileOwnerUID), 10)
+	gidKey := strconv.FormatUint(uint64(fileOwnerGID), 10)
+	if err := m.HandleQuota(ctx, QuotaSet, quotaPath, DirQuotaType, map[string]*Quota{
+		quotaPath: {MaxSpace: 1 << 30, MaxInodes: 100000},
+	}, false, false, false); err != nil {
+		t.Fatalf("set dir quota: %v", err)
+	}
+	if err := m.HandleQuota(ctx, QuotaSet, uidKey, UserQuotaType, map[string]*Quota{
+		uidKey: {MaxSpace: 1 << 30, MaxInodes: 100000},
+	}, false, false, false); err != nil {
+		t.Fatalf("set user quota: %v", err)
+	}
+	if err := m.HandleQuota(ctx, QuotaSet, gidKey, GroupQuotaType, map[string]*Quota{
+		gidKey: {MaxSpace: 1 << 30, MaxInodes: 100000},
+	}, false, false, false); err != nil {
+		t.Fatalf("set group quota: %v", err)
+	}
+	m.getBase().loadQuotas()
+
+	type snapshot struct {
+		usedSpace     uint64
+		usedInodes    uint64
+		memUsedSpace  int64
+		memUsedInodes int64
+		dirStat       dirStat
+		dirQuota      Quota
+		userQuota     Quota
+		groupQuota    Quota
+	}
+	takeSnapshot := func(t *testing.T, label string) snapshot {
+		t.Helper()
+		m.FlushSession()
+		var total, avail, iused, iavail uint64
+		if st := m.StatFS(ctx, RootInode, &total, &avail, &iused, &iavail); st != 0 {
+			t.Fatalf("%s StatFS: %s", label, st)
+		}
+		ds, st := m.getBase().en.doGetDirStat(ctx, quotaDir, false)
+		if st != 0 || ds == nil {
+			t.Fatalf("%s doGetDirStat: stat=%+v st=%s", label, ds, st)
+		}
+		dqs := make(map[string]*Quota)
+		if err := m.HandleQuota(ctx, QuotaGet, quotaPath, DirQuotaType, dqs, false, false, false); err != nil {
+			t.Fatalf("%s get dir quota: %v", label, err)
+		}
+		uqs := make(map[string]*Quota)
+		if err := m.HandleQuota(ctx, QuotaGet, uidKey, UserQuotaType, uqs, false, false, false); err != nil {
+			t.Fatalf("%s get user quota: %v", label, err)
+		}
+		gqs := make(map[string]*Quota)
+		if err := m.HandleQuota(ctx, QuotaGet, gidKey, GroupQuotaType, gqs, false, false, false); err != nil {
+			t.Fatalf("%s get group quota: %v", label, err)
+		}
+		return snapshot{
+			usedSpace:     total - avail,
+			usedInodes:    iused,
+			memUsedSpace:  atomic.LoadInt64(&m.usedSpace),
+			memUsedInodes: atomic.LoadInt64(&m.usedInodes),
+			dirStat:       *ds,
+			dirQuota:      Quota{UsedSpace: dqs[quotaPath].UsedSpace, UsedInodes: dqs[quotaPath].UsedInodes},
+			userQuota:     Quota{UsedSpace: uqs[uidKey].UsedSpace, UsedInodes: uqs[uidKey].UsedInodes},
+			groupQuota:    Quota{UsedSpace: gqs[gidKey].UsedSpace, UsedInodes: gqs[gidKey].UsedInodes},
+		}
+	}
+	assertEqualSnapshot := func(t *testing.T, label string, want, got snapshot) {
+		t.Helper()
+		if got.usedSpace != want.usedSpace || got.usedInodes != want.usedInodes {
+			t.Fatalf("%s StatFS drift: got space=%d inodes=%d, want space=%d inodes=%d",
+				label, got.usedSpace, got.usedInodes, want.usedSpace, want.usedInodes)
+		}
+		if got.memUsedSpace != want.memUsedSpace || got.memUsedInodes != want.memUsedInodes {
+			t.Fatalf("%s in-memory stats drift: got space=%d inodes=%d, want space=%d inodes=%d",
+				label, got.memUsedSpace, got.memUsedInodes, want.memUsedSpace, want.memUsedInodes)
+		}
+		if got.dirStat != want.dirStat {
+			t.Fatalf("%s dirStat drift: got %+v, want %+v", label, got.dirStat, want.dirStat)
+		}
+		if got.dirQuota != want.dirQuota {
+			t.Fatalf("%s dirQuota drift: got %+v, want %+v", label, got.dirQuota, want.dirQuota)
+		}
+		if got.userQuota != want.userQuota {
+			t.Fatalf("%s userQuota drift: got %+v, want %+v", label, got.userQuota, want.userQuota)
+		}
+		if got.groupQuota != want.groupQuota {
+			t.Fatalf("%s groupQuota drift: got %+v, want %+v", label, got.groupQuota, want.groupQuota)
+		}
+	}
+
+	hook := &failAfterFirstBatchCloneHook{}
+	m.rdb.AddHook(hook)
+
+	t.Run("CloneCleanupAfterSecondBatchError", func(t *testing.T) {
+		before := takeSnapshot(t, "before Clone error")
+		hook.onFail = func() error { return errors.New("injected batch 2 error") }
+		hook.batch1Committed.Store(false)
+		hook.triggered.Store(false)
+		hook.enabled.Store(true)
+		defer hook.enabled.Store(false)
+
+		var count, total uint64
+		st := m.Clone(ctx, RootInode, srcDir, quotaDir, "clone_fail_err", CLONE_MODE_PRESERVE_ATTR, 022, 1, &count, &total)
+		if st == 0 {
+			t.Fatalf("expected Clone failure when second batch fails")
+		}
+		if !hook.triggered.Load() {
+			t.Fatalf("expected second-batch failure hook to trigger after batch 1 committed")
+		}
+		after := takeSnapshot(t, "after Clone cleanup")
+		assertEqualSnapshot(t, "CloneCleanupAfterSecondBatchError", before, after)
+	})
+
+	t.Run("CloneCleanupAfterSecondBatchCancel", func(t *testing.T) {
+		before := takeSnapshot(t, "before Clone cancel")
+		cloneCtx := WrapWithCancel(context.Background(), 0, 0, []uint32{0})
+		defer cloneCtx.Cancel()
+		hook.onFail = func() error {
+			cloneCtx.Cancel()
+			return context.Canceled
+		}
+		hook.batch1Committed.Store(false)
+		hook.triggered.Store(false)
+		hook.enabled.Store(true)
+		defer hook.enabled.Store(false)
+
+		var count, total uint64
+		st := m.Clone(cloneCtx, RootInode, srcDir, quotaDir, "clone_fail_cancel", CLONE_MODE_PRESERVE_ATTR, 022, 1, &count, &total)
+		if st == 0 {
+			t.Fatalf("expected Clone failure when second batch is canceled")
+		}
+		if !hook.triggered.Load() {
+			t.Fatalf("expected second-batch cancel hook to trigger after batch 1 committed")
+		}
+		// Delayed detached-node cleanup runs with a fresh context after the canceled Clone exits.
+		m.CleanupDetachedNodesBefore(ctx, time.Now().Add(time.Minute), nil)
+		after := takeSnapshot(t, "after detached cleanup")
+		assertEqualSnapshot(t, "CloneCleanupAfterSecondBatchCancel", before, after)
+	})
+
+	t.Run("DirectBatchCloneSecondBatchEACCES", func(t *testing.T) {
+		// Make the 1001st entry unreadable by ownerCtx so batch 1 (1000 files) commits and batch 2 fails with EACCES.
+		unreadableIno := orderedEntries[fileCount-1].Inode
+		if st := m.SetAttr(ctx, unreadableIno, SetAttrUID|SetAttrGID|SetAttrMode, 0, &Attr{Uid: 0, Gid: 0, Mode: 0}); st != 0 {
+			t.Fatalf("setattr unreadable: %s", st)
+		}
+		defer m.SetAttr(ctx, unreadableIno, SetAttrUID|SetAttrGID|SetAttrMode, 0, &Attr{Uid: fileOwnerUID, Gid: fileOwnerGID, Mode: 0644})
+
+		var dstSub Ino
+		if st := m.Mkdir(ctx, quotaDir, "direct_partial", 0777, 0, 0, &dstSub, nil); st != 0 {
+			t.Fatalf("mkdir direct_partial: %s", st)
+		}
+		before := takeSnapshot(t, "before direct BatchClone")
+
+		var cloned uint64
+		st := m.getBase().BatchClone(ownerCtx, srcDir, dstSub, orderedEntries, CLONE_MODE_PRESERVE_ATTR, 022, &cloned)
+		if st != syscall.EACCES {
+			t.Fatalf("BatchClone with unreadable second batch: got %s, want EACCES", st)
+		}
+		if cloned != 1000 {
+			t.Fatalf("BatchClone partial count: got %d, want 1000", cloned)
+		}
+
+		mid := takeSnapshot(t, "after partial direct BatchClone")
+		wantSpaceDelta := int64(1000) * align4K(fileSize)
+		wantInodeDelta := int64(1000)
+		if int64(mid.usedSpace-before.usedSpace) != wantSpaceDelta || int64(mid.usedInodes-before.usedInodes) != wantInodeDelta {
+			t.Fatalf("StatFS after partial BatchClone: got delta=(%d,%d), want (%d,%d)",
+				mid.usedSpace-before.usedSpace, mid.usedInodes-before.usedInodes, wantSpaceDelta, wantInodeDelta)
+		}
+		if mid.memUsedSpace-before.memUsedSpace != wantSpaceDelta || mid.memUsedInodes-before.memUsedInodes != wantInodeDelta {
+			t.Fatalf("in-memory stats after partial BatchClone: got delta=(%d,%d), want (%d,%d)",
+				mid.memUsedSpace-before.memUsedSpace, mid.memUsedInodes-before.memUsedInodes, wantSpaceDelta, wantInodeDelta)
+		}
+		if mid.dirQuota.UsedSpace-before.dirQuota.UsedSpace != wantSpaceDelta || mid.dirQuota.UsedInodes-before.dirQuota.UsedInodes != wantInodeDelta {
+			t.Fatalf("dirQuota after partial BatchClone: got delta=(%d,%d), want (%d,%d)",
+				mid.dirQuota.UsedSpace-before.dirQuota.UsedSpace, mid.dirQuota.UsedInodes-before.dirQuota.UsedInodes, wantSpaceDelta, wantInodeDelta)
+		}
+		if mid.userQuota.UsedSpace-before.userQuota.UsedSpace != wantSpaceDelta || mid.userQuota.UsedInodes-before.userQuota.UsedInodes != wantInodeDelta {
+			t.Fatalf("userQuota after partial BatchClone: got delta=(%d,%d), want (%d,%d)",
+				mid.userQuota.UsedSpace-before.userQuota.UsedSpace, mid.userQuota.UsedInodes-before.userQuota.UsedInodes, wantSpaceDelta, wantInodeDelta)
+		}
+		if mid.groupQuota.UsedSpace-before.groupQuota.UsedSpace != wantSpaceDelta || mid.groupQuota.UsedInodes-before.groupQuota.UsedInodes != wantInodeDelta {
+			t.Fatalf("groupQuota after partial BatchClone: got delta=(%d,%d), want (%d,%d)",
+				mid.groupQuota.UsedSpace-before.groupQuota.UsedSpace, mid.groupQuota.UsedInodes-before.groupQuota.UsedInodes, wantSpaceDelta, wantInodeDelta)
+		}
+		dstStat, dstSt := m.getBase().en.doGetDirStat(ctx, dstSub, false)
+		wantDstStat := dirStat{length: int64(1000) * int64(fileSize), space: wantSpaceDelta, inodes: wantInodeDelta}
+		if dstSt != 0 || dstStat == nil || *dstStat != wantDstStat {
+			t.Fatalf("dstSub dirStat after partial BatchClone: got %+v (%s), want %+v", dstStat, dstSt, wantDstStat)
+		}
+
+		// Removing direct_partial removes the 1000 committed entries and the directory itself.
+		if st := m.Remove(ctx, quotaDir, "direct_partial", true, RmrDefaultThreads, nil); st != 0 {
+			t.Fatalf("remove direct_partial: %s", st)
+		}
+		after := takeSnapshot(t, "after removing direct_partial")
+		// Account for removing the empty direct_partial dir itself (which was created before 'before').
+		wantAfter := before
+		wantAfter.usedSpace -= uint64(align4K(0))
+		wantAfter.usedInodes--
+		wantAfter.memUsedSpace -= align4K(0)
+		wantAfter.memUsedInodes--
+		wantAfter.dirStat.space -= align4K(0)
+		wantAfter.dirStat.inodes--
+		wantAfter.dirQuota.UsedSpace -= align4K(0)
+		wantAfter.dirQuota.UsedInodes--
+		assertEqualSnapshot(t, "DirectBatchCloneSecondBatchEACCES", wantAfter, after)
+	})
 }
