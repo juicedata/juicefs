@@ -414,6 +414,22 @@ type Session struct {
 	Plocks    []Plock `json:",omitempty"`
 }
 
+// BackupStats estimates the database workload for an automatic metadata backup.
+// Row counts can lag behind current activity; DataBytes is disk usage, not RAM.
+type BackupStats struct {
+	Inodes       uint64
+	PendingFiles uint64
+	MaxTableRows uint64
+	DataBytes    uint64
+}
+
+// BackupStatsProvider is an optional capability for metadata engines that can
+// estimate backup workload without scanning their data tables.
+type BackupStatsProvider interface {
+	// A nil result means that the engine does not support workload estimates.
+	GetBackupStats(ctx Context) (*BackupStats, error)
+}
+
 // Meta is a interface for a meta service for file system.
 type Meta interface {
 	// Name of database

@@ -21,6 +21,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"math/rand"
 	"net"
 	"net/url"
 	"os"
@@ -742,6 +743,102 @@ func TestMySQLRetryDialError(t *testing.T) { //skip mutate
 	if m.(*dbMeta).shouldRetry(&net.OpError{Op: "read", Net: "tcp", Err: syscall.ECONNRESET}) {
 		t.Fatalf("read error on an established connection should not be retried")
 	}
+}
+
+func TestSQLBackupStatsUnsupported(t *testing.T) {
+	client, err := newSQLMeta("sqlite3", path.Join(t.TempDir(), "stats.db"), testConfig())
+	if err != nil {
+		t.Fatal(err)
+	}
+	m := client.(*dbMeta)
+	t.Cleanup(func() { _ = m.Shutdown() })
+	if stats, err := m.GetBackupStats(Background()); err != nil || stats != nil {
+		t.Fatalf("SQLite must keep its existing backup policy: stats=%+v, err=%v", stats, err)
+	}
+}
+
+func TestPostgreSQLClientBackupStats(t *testing.T) {
+	if os.Getenv("SKIP_NON_CORE") == "true" {
+		t.Skip("skip non-core test")
+	}
+	// Identical table names in two schemas must resolve to the volume selected
+	// by search_path. Each schema also exercises a custom table prefix.
+	client, err := newSQLMeta("postgres", "localhost:5432/test?sslmode=disable&table_prefix=backup_stats", testConfig())
+	if err != nil {
+		t.Fatal(err)
+	}
+	public := client.(*dbMeta)
+	t.Cleanup(func() { _ = public.Reset(); _ = public.Shutdown() })
+	schema := fmt.Sprintf("backup_stats_%d", time.Now().UnixNano())
+	if _, err := public.db.Exec("CREATE SCHEMA " + public.db.Quote(schema)); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _, _ = public.db.Exec("DROP SCHEMA " + public.db.Quote(schema) + " CASCADE") })
+	parent := t
+	for _, tt := range []struct {
+		name    string
+		pending int
+	}{
+		{"public", 3},
+		{schema, 7},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			client, err := newSQLMeta("postgres", "localhost:5432/test?sslmode=disable&table_prefix=backup_stats&search_path="+tt.name, testConfig())
+			if err != nil {
+				t.Fatal(err)
+			}
+			m := client.(*dbMeta)
+			parent.Cleanup(func() { _ = m.Reset(); _ = m.Shutdown() })
+			if err := m.Reset(); err != nil {
+				t.Fatal(err)
+			}
+			live, _ := prepareSQLDumpBacklog(t, m, tt.pending)
+			value := make([]byte, 32<<10)
+			_, _ = rand.New(rand.NewSource(1)).Read(value)
+			if st := m.SetXattr(Background(), live, "user.large", value, XattrCreateOrReplace); st != 0 {
+				t.Fatal(st)
+			}
+			for _, name := range []string{"node", "delfile", "chunk", "chunk_ref", "edge", "symlink", "xattr", "acl"} {
+				if _, err := m.db.Exec("ANALYZE " + m.db.Quote(m.tablePrefix+name)); err != nil {
+					t.Fatal(err)
+				}
+			}
+			stats, err := m.GetBackupStats(Background())
+			if err != nil {
+				t.Fatal(err)
+			}
+			if stats.Inodes != 3 || stats.PendingFiles != uint64(tt.pending) || stats.MaxTableRows < uint64(tt.pending+2) || stats.DataBytes < uint64(len(value)) {
+				t.Fatalf("unexpected workload estimate: %+v", stats)
+			}
+			if _, err := m.db.Exec("DROP TABLE " + m.db.Quote(m.tablePrefix+"acl")); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := m.GetBackupStats(Background()); err == nil {
+				t.Fatal("missing table must not produce a small-volume estimate")
+			}
+		})
+	}
+}
+
+func TestPostgreSQLClientDumpPendingFiles(t *testing.T) {
+	if os.Getenv("SKIP_NON_CORE") == "true" {
+		t.Skip("skip non-core test")
+	}
+	client, err := newSQLMeta("postgres", "localhost:5432/test?sslmode=disable", testConfig())
+	if err != nil {
+		t.Fatal(err)
+	}
+	m := client.(*dbMeta)
+	t.Cleanup(func() {
+		if err := m.Reset(); err != nil {
+			t.Error(err)
+		}
+		_ = m.Shutdown()
+	})
+	if err := m.Reset(); err != nil {
+		t.Fatal(err)
+	}
+	testSQLDumpPendingFiles(t, m, 1500)
 }
 
 func TestPostgreSQLClient(t *testing.T) { //skip mutate
