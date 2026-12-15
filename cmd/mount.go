@@ -653,7 +653,6 @@ func mount(c *cli.Context) error {
 	v.UpdateFormat = updateFormat(c)
 	initBackgroundTasks(c, vfsConf, metaConf, metaCli, blob, registerer, registry)
 	mountMain(v, c)
-	// A nonzero exit here could cause a service manager to remount the volume.
 	shutdownMount(metaConf.MountPoint, v.FlushAll, metaCli.CloseSession, blob)
 	return nil
 }
