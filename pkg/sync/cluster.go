@@ -239,14 +239,27 @@ func sendStats(addr string, multipartUploads *workerMultipartUploads) {
 	}
 }
 
-func startManager(config *Config, tasks <-chan object.Object, checkpointMgr *CheckpointManager) (string, func(), error) {
+func startManager(ctx context.Context, config *Config, tasks <-chan object.Object, checkpointMgr *CheckpointManager) (string, func(), error) {
 	mux := http.NewServeMux()
 	mux.HandleFunc("/fetch", func(w http.ResponseWriter, req *http.Request) {
+		if ctx.Err() != nil {
+			_, _ = w.Write([]byte("[]"))
+			return
+		}
 		var objs []object.Object
 		var total int64
-		obj, ok := <-tasks
-		if !ok {
+		var obj object.Object
+		var ok bool
+		select {
+		case obj, ok = <-tasks:
+			if !ok {
+				_, _ = w.Write([]byte("[]"))
+				return
+			}
+		case <-ctx.Done():
 			_, _ = w.Write([]byte("[]"))
+			return
+		case <-req.Context().Done():
 			return
 		}
 		objs = append(objs, obj)
@@ -365,7 +378,7 @@ func startManager(config *Config, tasks <-chan object.Object, checkpointMgr *Che
 // were dispatched but never acknowledged (e.g. the worker was lost), so retry them together
 // with the failed keys once, unless they exceed 20% of the objects in this run.
 // resumed is the number of objects handled by previous runs.
-func retryUnfinished(src, dst object.ObjectStorage, config *Config, checkpointMgr *CheckpointManager, resumed int64) {
+func retryUnfinished(ctx context.Context, src, dst object.ObjectStorage, config *Config, checkpointMgr *CheckpointManager, resumed int64) {
 	objs, nFailed := checkpointMgr.unfinishedObjects()
 	if len(objs) == 0 {
 		return
@@ -390,15 +403,19 @@ func retryUnfinished(src, dst object.ObjectStorage, config *Config, checkpointMg
 
 	tasks := make(chan object.Object, config.Threads)
 	go func() {
+		defer close(tasks)
 		for _, o := range objs {
-			tasks <- o
+			select {
+			case tasks <- o:
+			case <-ctx.Done():
+				return
+			}
 		}
-		close(tasks)
 	}()
 	var wg sync.WaitGroup
 	for range config.Threads {
 		wg.Go(func() {
-			worker(tasks, src, dst, config, checkpointMgr, checkpointMgr)
+			worker(ctx, tasks, src, dst, config, checkpointMgr, checkpointMgr)
 		})
 	}
 	wg.Wait()
@@ -450,7 +467,7 @@ func prepareWorkerCommand(host, address, path string, config *Config) ([]string,
 		return nil, nil, fmt.Errorf("marshal worker config: %s", err)
 	}
 
-	args := []string{"-o", "ServerAliveInterval=15", "-o", "ServerAliveCountMax=4", host, path}
+	args := []string{"-o", "BatchMode=yes", "-o", "ServerAliveInterval=15", "-o", "ServerAliveCountMax=4", host, path}
 	args = append(args, workerArgs...)
 	args = append(args, "--manager", address)
 	if !config.Verbose && !config.Quiet {
@@ -513,6 +530,7 @@ func launchWorker(address string, config *Config, wg *sync.WaitGroup) {
 			defer clear(payload)
 			logger.Debugf("launch worker command args: [ssh, %q]", strings.Join(args, ", "))
 			cmd = exec.Command("ssh", args...)
+			isolateWorkerProcess(cmd)
 			cmd.Stdin = bytes.NewReader(payload)
 			stderr, err := cmd.StderrPipe()
 			if err != nil {

@@ -19,12 +19,14 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	_ "net/http/pprof"
 	"os"
 	"os/user"
 	"strings"
+	"sync/atomic"
 	"syscall"
 	"testing"
 	"time"
@@ -70,7 +72,7 @@ func TestCluster(t *testing.T) {
 	todo := make(chan object.Object, 100)
 	var conf Config
 	conf.Workers = []string{workerAddr}
-	addr, stop, err := startManager(&conf, todo, nil)
+	addr, stop, err := startManager(ctx, &conf, todo, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -135,8 +137,8 @@ func TestPrepareWorkerCommandRedactsSecretsInArgs(t *testing.T) {
 		t.Fatal(err)
 	}
 	command := strings.Join(args, " ")
-	if !strings.HasPrefix(command, "-o ServerAliveInterval=15 -o ServerAliveCountMax=4 worker.example.com ") {
-		t.Fatalf("worker command should enable ssh keepalive: %s", command)
+	if !strings.HasPrefix(command, "-o BatchMode=yes -o ServerAliveInterval=15 -o ServerAliveCountMax=4 worker.example.com ") {
+		t.Fatalf("worker command should enable batch mode and ssh keepalive: %s", command)
 	}
 	for _, secret := range []string{"test-secret-key", "env-secret-key", "env-session-token"} {
 		if strings.Contains(command, secret) {
@@ -311,7 +313,7 @@ func TestRetryUnfinished(t *testing.T) {
 		handled.IncrInt64(9) // all but lost were handled
 		failed.Increment()
 
-		retryUnfinished(src, dst, config, mgr, 0)
+		retryUnfinished(ctx, src, dst, config, mgr, 0)
 
 		assertDstHasKeys(t, dst, "lost", "fail")
 		if objs, n := mgr.unfinishedObjects(); len(objs) != 0 || n != 0 {
@@ -333,7 +335,7 @@ func TestRetryUnfinished(t *testing.T) {
 		mgr.MarkCompleted("done")
 		mgr.MarkFailed("fail")
 
-		retryUnfinished(src, dst, config, mgr, 0)
+		retryUnfinished(ctx, src, dst, config, mgr, 0)
 
 		for _, key := range []string{"lost", "fail"} {
 			if _, err := dst.Head(ctx, key); err == nil {
@@ -354,7 +356,7 @@ func TestRetryUnfinished(t *testing.T) {
 		handled.IncrInt64(9)
 		failed.Increment()
 
-		retryUnfinished(src, failPutStore{dst}, config, mgr, 0)
+		retryUnfinished(ctx, src, failPutStore{dst}, config, mgr, 0)
 
 		if n := failed.Current(); n != 2 {
 			t.Fatalf("expect 2 failed, got %d", n)
@@ -378,7 +380,7 @@ func TestRetryUnfinished(t *testing.T) {
 		handled.IncrInt64(4)
 		failed.Increment()
 
-		retryUnfinished(src, dst, config, mgr, 6)
+		retryUnfinished(ctx, src, dst, config, mgr, 6)
 
 		if _, err := dst.Head(ctx, "lost"); err == nil {
 			t.Fatalf("lost should not be retried")
@@ -396,7 +398,7 @@ func TestRetryUnfinished(t *testing.T) {
 			mgr.MarkCompleted("done")
 			handled.IncrInt64(4)
 
-			retryUnfinished(src, dst, config, mgr, 0)
+			retryUnfinished(ctx, src, dst, config, mgr, 0)
 
 			if _, err := dst.Head(ctx, "lost"); err == nil {
 				t.Fatalf("lost should not be retried with %s", name)
@@ -411,11 +413,76 @@ func TestRetryUnfinished(t *testing.T) {
 		mgr.MarkCompleted("done")
 		handled.IncrInt64(4)
 
-		retryUnfinished(src, dst, config, mgr, 0)
+		retryUnfinished(ctx, src, dst, config, mgr, 0)
 
 		assertDstHasKeys(t, dst, "lost")
 		if _, err := src.Head(ctx, "lost"); err == nil {
 			t.Fatalf("lost should be deleted from src")
 		}
 	})
+}
+
+func TestClusterCancelFinishesFetchedBatch(t *testing.T) {
+	src, _ := object.CreateStorage("mem", "", "", "", "")
+	dstBase, _ := object.CreateStorage("mem", "", "", "", "")
+	mgrCfg := newTestConfig()
+	mgrCfg.Threads, mgrCfg.Workers, mgrCfg.ManagerAddr = 1, []string{"127.0.0.1"}, "127.0.0.1:0"
+	ckptMgr := NewCheckpointManager(src, dstBase, mgrCfg)
+
+	todo := make(chan object.Object, 20)
+	addJob := func(i int) string {
+		key := fmt.Sprintf("k-%02d", i)
+		putObjects(t, src, key)
+		o, err := src.Head(ctx, key)
+		if err != nil {
+			t.Fatalf("head %s: %v", key, err)
+		}
+		ckptMgr.AddPendingKey("", o)
+		todo <- o
+		return key
+	}
+	// Seed 3 jobs so the first batch blocks fetchJobs on tasks (buffer 1) while k-00 is in flight.
+	fetched := []string{addJob(0), addJob(1), addJob(2)}
+
+	mgrCtx, mgrCancel := context.WithCancel(context.Background())
+	addr, stop, err := startManager(mgrCtx, mgrCfg, todo, ckptMgr)
+	if err != nil {
+		t.Fatalf("startManager: %v", err)
+	}
+	defer stop()
+
+	putStarted, putRelease := make(chan struct{}, 1), make(chan struct{})
+	var puts atomic.Int32
+	dst := &hookPutStore{
+		ObjectStorage: dstBase,
+		onPut: func(string) {
+			if puts.Add(1) == 1 {
+				putStarted <- struct{}{}
+				<-putRelease
+			}
+		},
+	}
+
+	workerCfg := newTestConfig()
+	workerCfg.Threads, workerCfg.Manager = 1, addr
+	errCh := make(chan error, 1)
+	go func() { errCh <- Sync(context.Background(), src, dst, workerCfg) }()
+
+	<-putStarted
+	for i := 3; i < 10; i++ {
+		addJob(i)
+	}
+	mgrCancel()
+	close(putRelease)
+
+	if err := <-errCh; err != nil {
+		t.Fatalf("worker Sync: %v", err)
+	}
+	if n := puts.Load(); n != 3 {
+		t.Fatalf("expected 3 Puts, got %d", n)
+	}
+	assertDstHasKeys(t, dstBase, fetched...)
+	if unfinished, nFailed := ckptMgr.unfinishedObjects(); nFailed != 0 || len(unfinished) != 7 {
+		t.Fatalf("expected 7 unfinished and 0 failed, got %d unfinished, %d failed", len(unfinished), nFailed)
+	}
 }

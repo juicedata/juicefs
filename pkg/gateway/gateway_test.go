@@ -1391,3 +1391,223 @@ func TestMultipartListing(t *testing.T) {
 		}
 	}
 }
+
+func TestSingleBucketReservedPrefixes(t *testing.T) {
+	ctx := context.Background()
+	opts := minio.ObjectOptions{}
+	jfsObj, jfs, bucket := newTestGateway(t, Config{ObjTag: true})
+
+	if err := jfsObj.MakeBucketWithLocation(ctx, minio.MinioMetaBucket, minio.BucketOptions{}); err != nil {
+		t.Fatalf("create meta bucket: %v", err)
+	}
+	iamKey := "config/iam/users/alice/identity.json"
+	iamData := []byte(`{"secretKey":"top-secret"}`)
+	if _, err := jfsObj.PutObject(ctx, minio.MinioMetaBucket, iamKey, newTestPutObjReader(t, bytes.NewReader(iamData), iamData), opts); err != nil {
+		t.Fatalf("put internal iam config: %v", err)
+	}
+
+	uploadID, err := jfsObj.NewMultipartUpload(ctx, bucket, "in-progress.bin", opts)
+	if err != nil {
+		t.Fatalf("start multipart upload: %v", err)
+	}
+	partData := []byte("secret-part")
+	if _, err := jfsObj.PutObjectPart(ctx, bucket, "in-progress.bin", uploadID, 1, newTestPutObjReader(t, bytes.NewReader(partData), partData), opts); err != nil {
+		t.Fatalf("put part: %v", err)
+	}
+	partKey := path.Join(metaBucket, "uploads", uploadID[:subDirPrefix], uploadID, "1")
+
+	allowedKeys := []string{"normal.txt", ".system/ok", ".minio.sys2/ok", "sub/.sys/ok"}
+	for _, key := range allowedKeys {
+		data := []byte("ok-" + key)
+		if _, err := jfsObj.PutObject(ctx, bucket, key, newTestPutObjReader(t, bytes.NewReader(data), data), opts); err != nil {
+			t.Fatalf("put allowed key %q: %v", key, err)
+		}
+	}
+
+	assertDenied := func(t *testing.T, op, key string, err error) {
+		t.Helper()
+		var denied minio.PrefixAccessDenied
+		if !errors.As(err, &denied) {
+			t.Fatalf("%s(%q): got err %v, want PrefixAccessDenied", op, key, err)
+		}
+	}
+
+	reservedKeys := []string{
+		minio.MinioMetaBucket,
+		minio.MinioMetaBucket + "/",
+		minio.MinioMetaBucket + "/" + iamKey,
+		"/" + minio.MinioMetaBucket + "/" + iamKey,
+		"//" + minio.MinioMetaBucket + "/" + iamKey,
+		"./" + minio.MinioMetaBucket + "/" + iamKey,
+		"a/../" + minio.MinioMetaBucket + "/" + iamKey,
+		metaBucket,
+		metaBucket + "/",
+		partKey,
+		"/" + partKey,
+		"//" + partKey,
+		"a/../" + partKey,
+	}
+
+	srcInfo, err := jfsObj.GetObjectInfo(ctx, bucket, "normal.txt", opts)
+	if err != nil {
+		t.Fatalf("stat normal.txt: %v", err)
+	}
+
+	for _, key := range reservedKeys {
+		payload := []byte("evil")
+		_, err = jfsObj.GetObjectInfo(ctx, bucket, key, opts)
+		assertDenied(t, "GetObjectInfo", key, err)
+		_, err = jfsObj.GetObjectNInfo(ctx, bucket, key, nil, nil, 0, opts)
+		assertDenied(t, "GetObjectNInfo", key, err)
+		_, err = jfsObj.PutObject(ctx, bucket, key, newTestPutObjReader(t, bytes.NewReader(payload), payload), opts)
+		assertDenied(t, "PutObject", key, err)
+		_, err = jfsObj.CopyObject(ctx, bucket, key, bucket, "leak.txt", srcInfo, opts, opts)
+		assertDenied(t, "CopyObject(src)", key, err)
+		_, err = jfsObj.CopyObject(ctx, bucket, "normal.txt", bucket, key, srcInfo, opts, opts)
+		assertDenied(t, "CopyObject(dst)", key, err)
+		_, err = jfsObj.DeleteObject(ctx, bucket, key, opts)
+		assertDenied(t, "DeleteObject", key, err)
+		_, err = jfsObj.NewMultipartUpload(ctx, bucket, key, opts)
+		assertDenied(t, "NewMultipartUpload", key, err)
+		_, err = jfsObj.PutObjectPart(ctx, bucket, key, uploadID, 2, newTestPutObjReader(t, bytes.NewReader(payload), payload), opts)
+		assertDenied(t, "PutObjectPart", key, err)
+		_, err = jfsObj.CopyObjectPart(ctx, bucket, key, bucket, "in-progress.bin", uploadID, 2, 0, int64(len(payload)), srcInfo, opts, opts)
+		assertDenied(t, "CopyObjectPart(src)", key, err)
+		_, err = jfsObj.CopyObjectPart(ctx, bucket, "normal.txt", bucket, key, uploadID, 2, 0, int64(len(payload)), srcInfo, opts, opts)
+		assertDenied(t, "CopyObjectPart(dst)", key, err)
+		_, err = jfsObj.CompleteMultipartUpload(ctx, bucket, key, uploadID, nil, opts)
+		assertDenied(t, "CompleteMultipartUpload", key, err)
+		_, err = jfsObj.GetMultipartInfo(ctx, bucket, key, uploadID, opts)
+		assertDenied(t, "GetMultipartInfo", key, err)
+		_, err = jfsObj.ListObjectParts(ctx, bucket, key, uploadID, 0, 10, opts)
+		assertDenied(t, "ListObjectParts", key, err)
+		err = jfsObj.AbortMultipartUpload(ctx, bucket, key, uploadID, opts)
+		assertDenied(t, "AbortMultipartUpload", key, err)
+		_, err = jfsObj.PutObjectTags(ctx, bucket, key, "k=v", opts)
+		assertDenied(t, "PutObjectTags", key, err)
+		_, err = jfsObj.GetObjectTags(ctx, bucket, key, opts)
+		assertDenied(t, "GetObjectTags", key, err)
+		_, err = jfsObj.DeleteObjectTags(ctx, bucket, key, opts)
+		assertDenied(t, "DeleteObjectTags", key, err)
+	}
+
+	// Batch DeleteObjects rejects reserved files and directories while deleting normal keys.
+	deleteBatch := []minio.ObjectToDelete{
+		{ObjectName: "normal.txt"},
+		{ObjectName: minio.MinioMetaBucket + "/" + iamKey},
+		{ObjectName: minio.MinioMetaBucket + "/"},
+		{ObjectName: partKey},
+		{ObjectName: metaBucket + "/"},
+	}
+	_, errs := jfsObj.DeleteObjects(ctx, bucket, deleteBatch, opts)
+	if errs[0] != nil {
+		t.Fatalf("DeleteObjects normal.txt: %v", errs[0])
+	}
+	for i := 1; i < len(errs); i++ {
+		assertDenied(t, "DeleteObjects", deleteBatch[i].ObjectName, errs[i])
+	}
+	assertHeadObject(t, jfsObj, bucket, "normal.txt", false)
+	if _, eno := jfs.Stat(mctx, path.Join("/", minio.MinioMetaBucket, iamKey)); eno != 0 {
+		t.Fatalf("internal iam file should remain intact: %v", eno)
+	}
+	if _, eno := jfs.Stat(mctx, "/"+partKey); eno != 0 {
+		t.Fatalf("multipart part file should remain intact: %v", eno)
+	}
+
+	// Listing and Walk hide .minio.sys and .sys regardless of prefix form,
+	// while still returning lookalike keys that only share a string prefix.
+	listCases := []struct {
+		prefix string
+		want   []string
+	}{
+		{minio.MinioMetaBucket + "/", nil},
+		{minio.MinioMetaBucket + "/config/", nil},
+		{"/" + minio.MinioMetaBucket + "/", nil},
+		{metaBucket + "/", nil},
+		{metaBucket + "/uploads/", nil},
+		{"/" + metaBucket + "/", nil},
+		{minio.MinioMetaBucket, []string{".minio.sys2/ok"}},
+		{metaBucket, []string{".system/ok"}},
+	}
+	for _, tc := range listCases {
+		v1, err := jfsObj.ListObjects(ctx, bucket, tc.prefix, "", "", 100)
+		if err != nil {
+			t.Fatalf("ListObjects(%q): %v", tc.prefix, err)
+		}
+		var gotV1 []string
+		for _, obj := range v1.Objects {
+			gotV1 = append(gotV1, obj.Name)
+		}
+		if !reflect.DeepEqual(gotV1, tc.want) || len(v1.Prefixes) != 0 {
+			t.Fatalf("ListObjects(%q) = (objects=%v, prefixes=%v), want (%v, [])", tc.prefix, gotV1, v1.Prefixes, tc.want)
+		}
+		v2, err := jfsObj.ListObjectsV2(ctx, bucket, tc.prefix, "", "", 100, false, "")
+		if err != nil {
+			t.Fatalf("ListObjectsV2(%q): %v", tc.prefix, err)
+		}
+		var gotV2 []string
+		for _, obj := range v2.Objects {
+			gotV2 = append(gotV2, obj.Name)
+		}
+		if !reflect.DeepEqual(gotV2, tc.want) || len(v2.Prefixes) != 0 {
+			t.Fatalf("ListObjectsV2(%q) = (objects=%v, prefixes=%v), want (%v, [])", tc.prefix, gotV2, v2.Prefixes, tc.want)
+		}
+		ch := make(chan minio.ObjectInfo, 16)
+		if err := jfsObj.Walk(ctx, bucket, tc.prefix, ch, opts); err != nil {
+			t.Fatalf("Walk(%q): %v", tc.prefix, err)
+		}
+		var gotWalk []string
+		for obj := range ch {
+			gotWalk = append(gotWalk, obj.Name)
+		}
+		if !reflect.DeepEqual(gotWalk, tc.want) {
+			t.Fatalf("Walk(%q) = %v, want %v", tc.prefix, gotWalk, tc.want)
+		}
+	}
+	listDir := jfsObj.listDirFactory()
+	for _, dir := range []string{"//" + minio.MinioMetaBucket + "/", "a/../" + metaBucket + "/"} {
+		if empty, entries, _ := listDir(bucket, dir, ""); !empty || len(entries) != 0 {
+			t.Fatalf("listDir(%q) = (empty=%v, entries=%v), want empty", dir, empty, entries)
+		}
+	}
+
+	rootList, err := jfsObj.ListObjects(ctx, bucket, "", "", "", 100)
+	if err != nil {
+		t.Fatalf("ListObjects root: %v", err)
+	}
+	var gotNames []string
+	for _, obj := range rootList.Objects {
+		gotNames = append(gotNames, obj.Name)
+	}
+	wantNames := []string{".minio.sys2/ok", ".system/ok", "sub/.sys/ok"}
+	if !reflect.DeepEqual(gotNames, wantNames) {
+		t.Fatalf("ListObjects root = %v, want %v", gotNames, wantNames)
+	}
+
+	// Internal MinioMetaBucket access remains unaffected.
+	if _, err := jfsObj.GetObjectInfo(ctx, minio.MinioMetaBucket, iamKey, opts); err != nil {
+		t.Fatalf("internal GetObjectInfo on %s failed: %v", minio.MinioMetaBucket, err)
+	}
+	internalList, err := jfsObj.ListObjects(ctx, minio.MinioMetaBucket, "config/iam/", "", "", 100)
+	if err != nil || len(internalList.Objects) != 1 || internalList.Objects[0].Name != iamKey {
+		t.Fatalf("internal ListObjects on %s = (%v, %v), want [%s]", minio.MinioMetaBucket, internalList.Objects, err, iamKey)
+	}
+
+	// Multi-bucket mode isolates buckets under /<bucket>/, so these object names remain allowed.
+	mbObj, _, _ := newTestGateway(t, Config{MultiBucket: true})
+	if err := mbObj.MakeBucketWithLocation(ctx, minio.MinioMetaBucket, minio.BucketOptions{}); err != nil {
+		t.Fatalf("multi-bucket create meta bucket: %v", err)
+	}
+	if err := mbObj.MakeBucketWithLocation(ctx, "biz", minio.BucketOptions{}); err != nil {
+		t.Fatalf("multi-bucket create biz: %v", err)
+	}
+	for _, key := range []string{minio.MinioMetaBucket + "/a", metaBucket + "/b"} {
+		data := []byte("biz-data")
+		if _, err := mbObj.PutObject(ctx, "biz", key, newTestPutObjReader(t, bytes.NewReader(data), data), opts); err != nil {
+			t.Fatalf("multi-bucket PutObject(%q): %v", key, err)
+		}
+		if _, err := mbObj.GetObjectInfo(ctx, "biz", key, opts); err != nil {
+			t.Fatalf("multi-bucket GetObjectInfo(%q): %v", key, err)
+		}
+	}
+}

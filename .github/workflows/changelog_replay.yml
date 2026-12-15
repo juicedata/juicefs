@@ -48,6 +48,11 @@ jobs:
         run: sudo .github/scripts/apt_install.sh fuse3 acl
       - name: Build
         uses: ./.github/actions/build
+      - name: Cache TiUP
+        if: matrix.source == 'tikv' || matrix.destination == 'tikv'
+        uses: ./.github/actions/cache-tiup
+        with:
+          meta: tikv
       - name: Test Changelog Replay
         timeout-minutes: 30
         env:
