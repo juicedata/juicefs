@@ -31,6 +31,7 @@ import (
 	"github.com/juicedata/juicefs/pkg/object"
 	"github.com/juicedata/juicefs/pkg/utils"
 	"github.com/juju/ratelimit"
+	"github.com/prometheus/client_golang/prometheus"
 )
 
 // The max number of key per listing request
@@ -45,6 +46,78 @@ const (
 	markCopyPerms                = -3
 	markChecksum                 = -4
 )
+
+type objWithSize struct {
+	object.Object
+	nsize int64
+}
+
+func (o *objWithSize) Size() int64 {
+	return o.nsize
+}
+
+type fileWithSize struct {
+	object.File
+	nsize int64
+}
+
+func (o *fileWithSize) Size() int64 {
+	return o.nsize
+}
+
+type objWithMultipart struct {
+	object.Object
+	checkpoint *multipartUploadState
+}
+
+type fileWithMultipart struct {
+	object.File
+	checkpoint *multipartUploadState
+}
+
+func withSize(o object.Object, nsize int64) object.Object {
+	if f, ok := o.(object.File); ok {
+		return &fileWithSize{f, nsize}
+	}
+	return &objWithSize{o, nsize}
+}
+
+func withMultipart(o object.Object, checkpoint *multipartUploadState) object.Object {
+	if f, ok := o.(object.File); ok {
+		return &fileWithMultipart{f, checkpoint}
+	}
+	return &objWithMultipart{o, checkpoint}
+}
+
+func multipartCheckpoint(o object.Object) *multipartUploadState {
+	switch w := o.(type) {
+	case *objWithMultipart:
+		return w.checkpoint
+	case *fileWithMultipart:
+		return w.checkpoint
+	}
+	return nil
+}
+
+func withoutMultipart(o object.Object) object.Object {
+	switch w := o.(type) {
+	case *objWithMultipart:
+		return w.Object
+	case *fileWithMultipart:
+		return w.File
+	}
+	return o
+}
+
+func withoutSize(o object.Object) object.Object {
+	switch w := o.(type) {
+	case *objWithSize:
+		return w.Object
+	case *fileWithSize:
+		return w.File
+	}
+	return o
+}
 
 var (
 	handled                 *utils.Bar
@@ -504,4 +577,116 @@ func Sync(ctx context.Context, src, dst object.ObjectStorage, config *Config) er
 		delWg.Wait()
 	}
 	return syncExitFunc()
+}
+
+func initSyncMetrics(config *Config) {
+	if config.Registerer != nil {
+		config.Registerer.MustRegister(
+			prometheus.NewCounterFunc(prometheus.CounterOpts{
+				Name: "scanned",
+				Help: "Scanned objects",
+			}, func() float64 {
+				return float64(handled.Total())
+			}),
+			prometheus.NewCounterFunc(prometheus.CounterOpts{
+				Name: "excluded",
+				Help: "Excluded objects",
+			}, func() float64 {
+				return float64(excluded.Current())
+			}),
+			prometheus.NewCounterFunc(prometheus.CounterOpts{
+				Name: "excluded_bytes",
+				Help: "Excluded bytes",
+			}, func() float64 {
+				return float64(excludedBytes.Current())
+			}),
+			prometheus.NewCounterFunc(prometheus.CounterOpts{
+				Name: "extra",
+				Help: "Extra objects",
+			}, func() float64 {
+				return float64(extra.Current())
+			}),
+			prometheus.NewCounterFunc(prometheus.CounterOpts{
+				Name: "extra_bytes",
+				Help: "Extra bytes",
+			}, func() float64 {
+				return float64(extraBytes.Current())
+			}),
+			prometheus.NewCounterFunc(prometheus.CounterOpts{
+				Name: "handled",
+				Help: "Handled objects",
+			}, func() float64 {
+				return float64(handled.Current())
+			}),
+			prometheus.NewGaugeFunc(prometheus.GaugeOpts{
+				Name: "pending",
+				Help: "Pending objects",
+			}, func() float64 {
+				return float64(pending.Current())
+			}),
+			prometheus.NewCounterFunc(prometheus.CounterOpts{
+				Name: "copied",
+				Help: "Copied objects",
+			}, func() float64 {
+				return float64(copied.Current())
+			}),
+			prometheus.NewCounterFunc(prometheus.CounterOpts{
+				Name: "copied_bytes",
+				Help: "Copied bytes",
+			}, func() float64 {
+				return float64(copiedBytes.Current())
+			}),
+			prometheus.NewCounterFunc(prometheus.CounterOpts{
+				Name: "skipped",
+				Help: "Skipped objects",
+			}, func() float64 {
+				return float64(skipped.Current())
+			}),
+			prometheus.NewCounterFunc(prometheus.CounterOpts{
+				Name: "skipped_bytes",
+				Help: "Skipped bytes",
+			}, func() float64 {
+				return float64(skippedBytes.Current())
+			}),
+		)
+		if failed != nil {
+			config.Registerer.MustRegister(prometheus.NewCounterFunc(prometheus.CounterOpts{
+				Name: "failed",
+				Help: "Failed objects",
+			}, func() float64 {
+				return float64(failed.Current())
+			}))
+		}
+		if deleted != nil {
+			config.Registerer.MustRegister(prometheus.NewCounterFunc(prometheus.CounterOpts{
+				Name: "deleted",
+				Help: "Deleted objects",
+			}, func() float64 {
+				return float64(deleted.Current())
+			}))
+		}
+		if checked != nil && checkedBytes != nil {
+			config.Registerer.MustRegister(
+				prometheus.NewCounterFunc(prometheus.CounterOpts{
+					Name: "checked",
+					Help: "Checked objects",
+				}, func() float64 {
+					return float64(checked.Current())
+				}),
+				prometheus.NewCounterFunc(prometheus.CounterOpts{
+					Name: "checked_bytes",
+					Help: "Checked bytes",
+				}, func() float64 {
+					return float64(checkedBytes.Current())
+				}))
+		}
+		if listedPrefix != nil {
+			config.Registerer.MustRegister(prometheus.NewCounterFunc(prometheus.CounterOpts{
+				Name: "listed_prefix",
+				Help: "listed prefix",
+			}, func() float64 {
+				return float64(listedPrefix.Current())
+			}))
+		}
+	}
 }
