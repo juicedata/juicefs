@@ -450,6 +450,22 @@ func (v *VFS) UpdateLength(inode Ino, attr *meta.Attr) {
 	}
 }
 
+// UpdateBufferedMtime reports in attr the mtime that buffered writes of inode will
+// commit, so it is visible before they are flushed.
+func (v *VFS) UpdateBufferedMtime(inode Ino, attr *meta.Attr) {
+	t := v.writer.GetMtime(inode)
+	if t.IsZero() {
+		return
+	}
+	// committing the buffered writes sets mtime to this unconditionally
+	attr.Mtime, attr.Mtimensec = t.Unix(), uint32(t.Nanosecond())
+}
+
+// FlushInode commits the buffered writes of inode, if any.
+func (v *VFS) FlushInode(ctx meta.Context, inode Ino) syscall.Errno {
+	return v.writer.Flush(ctx, inode)
+}
+
 func (v *VFS) Readdir(ctx Context, ino Ino, size uint32, off int, fh uint64, plus bool) (entries []*meta.Entry, readAt time.Time, err syscall.Errno) {
 	defer func() { logit(ctx, "readdir", err, "(%d,%d,%d,%t): (%d)", ino, size, off, plus, len(entries)) }()
 	h := v.findHandle(ino, fh)

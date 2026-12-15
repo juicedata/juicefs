@@ -64,6 +64,7 @@ type DataWriter interface {
 	Open(inode Ino, fleng uint64, tierID uint8) FileWriter
 	Flush(ctx meta.Context, inode Ino) syscall.Errno
 	GetLength(inode Ino) uint64
+	GetMtime(inode Ino) time.Time
 	Truncate(inode Ino, length uint64)
 	UpdateMtime(inode Ino, mtime time.Time)
 	FlushAll() error
@@ -569,6 +570,30 @@ func (w *dataWriter) Flush(ctx meta.Context, inode Ino) syscall.Errno {
 		return f.Flush(ctx)
 	}
 	return 0
+}
+
+// lastModified returns the latest write time of the slices not committed yet.
+func (f *fileWriter) lastModified() (t time.Time) {
+	f.Lock()
+	defer f.Unlock()
+	for _, c := range f.chunks {
+		for _, s := range c.slices {
+			if s.lastMod.After(t) {
+				t = s.lastMod
+			}
+		}
+	}
+	return
+}
+
+// GetMtime returns the mtime that the buffered writes of inode will commit,
+// or the zero time if nothing is buffered.
+func (w *dataWriter) GetMtime(inode Ino) time.Time {
+	f := w.find(inode)
+	if f != nil {
+		return f.lastModified()
+	}
+	return time.Time{}
 }
 
 func (w *dataWriter) GetLength(inode Ino) uint64 {
