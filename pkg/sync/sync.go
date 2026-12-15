@@ -281,7 +281,7 @@ func formatSize(bytes int64) string {
 	return fmt.Sprintf("%.2f %siB", v, units[z])
 }
 
-func listAll(store object.ObjectStorage, prefix, start, end string, followLink, includeStart bool) (<-chan object.Object, error) {
+func listAll(listCtx context.Context, store object.ObjectStorage, prefix, start, end string, followLink, includeStart bool) (<-chan object.Object, error) {
 	startTime := time.Now()
 	logger.Debugf("Iterating objects from %s with prefix %s start %q", store, prefix, start)
 
@@ -290,13 +290,13 @@ func listAll(store object.ObjectStorage, prefix, start, end string, followLink, 
 	// As the result of object storage's List method doesn't include the marker key,
 	// we try List the marker key separately.
 	if includeStart && start != "" && strings.HasPrefix(start, prefix) {
-		if obj, err := store.Head(ctx, start); err == nil {
+		if obj, err := store.Head(listCtx, start); err == nil {
 			logger.Debugf("Found start key: %s from %s in %s", start, store, time.Since(startTime))
 			out <- obj
 		}
 	}
 
-	if ch, err := store.ListAll(ctx, prefix, start, followLink); err == nil {
+	if ch, err := store.ListAll(listCtx, prefix, start, followLink); err == nil {
 		go func() {
 			for obj := range ch {
 				if obj != nil && end != "" && obj.Key() > end {
@@ -314,9 +314,9 @@ func listAll(store object.ObjectStorage, prefix, start, end string, followLink, 
 	marker := start
 	logger.Debugf("Listing objects from %s marker %q", store, marker)
 
-	objs, hasMore, nextToken, err := store.List(ctx, prefix, marker, "", "", maxResults, followLink)
+	objs, hasMore, nextToken, err := store.List(listCtx, prefix, marker, "", "", maxResults, followLink)
 	if errors.Is(err, utils.ErrNotSUP) {
-		return object.ListAllWithDelimiter(ctx, store, prefix, start, end, followLink)
+		return object.ListAllWithDelimiter(listCtx, store, prefix, start, end, followLink)
 	}
 	if err != nil {
 		logger.Errorf("Can't list %s: %s", store, err.Error())
@@ -351,14 +351,14 @@ func listAll(store object.ObjectStorage, prefix, start, end string, followLink, 
 			startTime = time.Now()
 			logger.Debugf("Continue listing objects from %s marker %q", store, marker)
 			var nextToken2 string
-			objs, hasMore, nextToken2, err = store.List(ctx, prefix, marker, nextToken, "", maxResults, followLink)
+			objs, hasMore, nextToken2, err = store.List(listCtx, prefix, marker, nextToken, "", maxResults, followLink)
 			count := 0
 			for err != nil && count < 3 {
 				logger.Warnf("Fail to list: %s, retry again", err.Error())
 				// slow down
 				time.Sleep(time.Millisecond * 100)
 
-				objs, hasMore, nextToken2, err = store.List(ctx, prefix, marker, nextToken, "", maxResults, followLink)
+				objs, hasMore, nextToken2, err = store.List(listCtx, prefix, marker, nextToken, "", maxResults, followLink)
 				count++
 			}
 			logger.Debugf("Found %d object from %s in %s", len(objs), store, time.Since(startTime))
@@ -381,7 +381,7 @@ func listAll(store object.ObjectStorage, prefix, start, end string, followLink, 
 
 // ListAll on all the keys that starts at marker from object storage.
 func ListAll(store object.ObjectStorage, prefix, start, end string, followLink bool) (<-chan object.Object, error) {
-	return listAll(store, prefix, start, end, followLink, true)
+	return listAll(ctx, store, prefix, start, end, followLink, true)
 }
 
 var bufPool = sync.Pool{
@@ -1392,6 +1392,13 @@ var dstDelayDelMu sync.Mutex
 var dstDelayDel []string
 var srcDelayDelMu sync.Mutex
 var srcDelayDel []string
+var skipDeleteDst atomic.Bool
+
+func markSkipDeleteDst() {
+	if skipDeleteDst.CompareAndSwap(false, true) {
+		logger.Warnf("Permission error encountered while listing source, skipping destination deletions")
+	}
+}
 
 func handleExtraObject(tasks chan<- object.Object, dstobj object.Object, config *Config, checkpointMgr *CheckpointManager, prefix string) bool {
 	if checkpointMgr.isCheckpointKey(dstobj.Key()) {
@@ -1400,7 +1407,7 @@ func handleExtraObject(tasks chan<- object.Object, dstobj object.Object, config 
 	if config.Limit == 0 {
 		return true
 	}
-	if !config.DeleteDst || !config.Dirs && dstobj.IsDir() {
+	if !config.DeleteDst || skipDeleteDst.Load() || !config.Dirs && dstobj.IsDir() {
 		logger.Debug("Ignore extra object", dstobj.Key())
 		extra.Increment()
 		extraBytes.IncrInt64(dstobj.Size())
@@ -1435,8 +1442,22 @@ func startSingleProducer(tasks chan<- object.Object, src, dst object.ObjectStora
 		includeStart = false
 	}
 
-	srckeys, err := listAll(src, prefix, startAfter, end, !config.Links, includeStart)
+	srcCtx := ctx
+	if config.DeleteDst {
+		srcCtx = object.WithOnPermissionError(ctx, markSkipDeleteDst)
+	}
+	srckeys, err := listAll(srcCtx, src, prefix, startAfter, end, !config.Links, includeStart)
 	if err != nil {
+		if errors.Is(err, os.ErrPermission) {
+			logger.Warnf("skip %s%s: %s", src, prefix, err)
+			if config.DeleteDst {
+				markSkipDeleteDst()
+			}
+			if checkpointMgr != nil {
+				checkpointMgr.MarkListDone(prefix)
+			}
+			return nil
+		}
 		return fmt.Errorf("list %s: %s", src, err)
 	}
 
@@ -1446,7 +1467,7 @@ func startSingleProducer(tasks chan<- object.Object, src, dst object.ObjectStora
 		close(t)
 		dstkeys = t
 	} else {
-		dstkeys, err = listAll(dst, prefix, startAfter, end, !config.Links, includeStart)
+		dstkeys, err = listAll(ctx, dst, prefix, startAfter, end, !config.Links, includeStart)
 		if err != nil {
 			return fmt.Errorf("list %s: %s", dst, err)
 		}
@@ -2096,6 +2117,17 @@ func startProducer(tasks chan<- object.Object, src, dst object.ObjectStorage, pr
 	srckeys, err := listCommonPrefix(src, prefix, commonPrefix, !config.Links, startAfter, onChildPrefix)
 	if err == utils.ErrNotSUP {
 		return startSingleProducer(tasks, src, dst, prefix, config, checkpointMgr)
+	} else if errors.Is(err, os.ErrPermission) {
+		logger.Warnf("skip %s%s: %s", src, prefix, err)
+		if config.DeleteDst {
+			markSkipDeleteDst()
+		}
+		if checkpointMgr != nil {
+			checkpointMgr.MarkListDone(prefix)
+		}
+		close(commonPrefix)
+		<-done
+		return nil
 	} else if err != nil {
 		return fmt.Errorf("list %s with delimiter: %s", src, err)
 	}
@@ -2133,6 +2165,8 @@ func startProducer(tasks chan<- object.Object, src, dst object.ObjectStorage, pr
 
 // Sync syncs all the keys between to object storage
 func Sync(src, dst object.ObjectStorage, config *Config) error {
+	skipDeleteDst.Store(false)
+
 	var checkpointMgr *CheckpointManager
 	var checkpoint *Checkpoint
 	var uploads multipartUploads
@@ -2338,6 +2372,9 @@ func Sync(src, dst object.ObjectStorage, config *Config) error {
 					return fmt.Errorf("failed to handle %d objects", n+total-handled.Current())
 				}
 			}
+			if skipDeleteDst.Load() {
+				return fmt.Errorf("permission error encountered while listing source, skipped destination deletions")
+			}
 			if checkpointMgr != nil && !config.Dry {
 				if e := try(3, func() error {
 					return checkpointMgr.DeleteCheckpoint()
@@ -2369,6 +2406,8 @@ func Sync(src, dst object.ObjectStorage, config *Config) error {
 				}
 			}()
 		}
+	} else {
+		failed = nil
 	}
 
 	if config.Manager == "" && config.FilesFrom != "" {
@@ -2457,11 +2496,15 @@ func Sync(src, dst object.ObjectStorage, config *Config) error {
 			delayDelFunc(src, srcDelayDel)
 			delWg.Done()
 		}()
-		delWg.Add(1)
-		go func() {
-			delayDelFunc(dst, dstDelayDel)
-			delWg.Done()
-		}()
+		if skipDeleteDst.Load() {
+			incrHandled(len(dstDelayDel))
+		} else {
+			delWg.Add(1)
+			go func() {
+				delayDelFunc(dst, dstDelayDel)
+				delWg.Done()
+			}()
+		}
 		delWg.Wait()
 	}
 	return syncExitFunc()
