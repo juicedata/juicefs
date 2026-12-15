@@ -25,6 +25,8 @@ import (
 	"net/http/httptest"
 	_ "net/http/pprof"
 	"os"
+	"path"
+	"path/filepath"
 	"slices"
 	"strings"
 	"sync/atomic"
@@ -32,7 +34,9 @@ import (
 	"testing"
 	"time"
 
+	"github.com/juicedata/juicefs/pkg/chunk"
 	"github.com/juicedata/juicefs/pkg/meta"
+	"github.com/juicedata/juicefs/pkg/object"
 	"github.com/juicedata/juicefs/pkg/utils"
 	"github.com/juicedata/juicefs/pkg/vfs"
 	"golang.org/x/net/webdav"
@@ -481,5 +485,219 @@ func TestWebdavDirPermissions(t *testing.T) {
 				t.Fatalf("COPY %s copied %s despite EACCES (stat=%s)", tc.dir, tc.child, errno)
 			}
 		})
+	}
+}
+
+func TestWebdavTrashBlocked(t *testing.T) {
+	m := meta.NewClient("memkv://", nil)
+	format := &meta.Format{
+		Name:      "test-webdav-trash",
+		BlockSize: 4096,
+		Capacity:  1 << 30,
+		TrashDays: 1,
+		DirStats:  true,
+	}
+	if err := m.Init(format, true); err != nil {
+		t.Fatalf("init meta: %s", err)
+	}
+	conf := vfs.Config{
+		Meta: meta.DefaultConf(),
+		Chunk: &chunk.Config{
+			BlockSize:   format.BlockSize << 10,
+			MaxUpload:   1,
+			MaxDownload: 200,
+			BufferSize:  100 << 20,
+		},
+		DirEntryTimeout: time.Millisecond * 100,
+		EntryTimeout:    time.Millisecond * 100,
+		AttrTimeout:     time.Millisecond * 100,
+		AccessLog:       filepath.Join(t.TempDir(), "juicefs.access.log"),
+	}
+	objStore, err := object.CreateStorage("mem", "", "", "", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	store := chunk.NewCachedStore(objStore, *conf.Chunk, nil)
+	jfs, err := NewFileSystem(&conf, m, store, nil)
+	if err != nil {
+		t.Fatalf("initialize fs: %s", err)
+	}
+	defer func() { _ = jfs.Close() }()
+
+	rootCtx := meta.NewContext(uint32(os.Getpid()), 0, []uint32{0})
+	secret := "TOP-SECRET-WEBDAV-TRASH"
+	f, eno := jfs.Create(rootCtx, "/secret.txt", 0644, 0)
+	if eno != 0 {
+		t.Fatalf("create /secret.txt: %s", eno)
+	}
+	if _, eno := f.Write(rootCtx, []byte(secret)); eno != 0 {
+		t.Fatalf("write /secret.txt: %s", eno)
+	}
+	if eno := f.Close(rootCtx); eno != 0 {
+		t.Fatalf("close /secret.txt: %s", eno)
+	}
+	if eno := jfs.Delete(rootCtx, "/secret.txt"); eno != 0 {
+		t.Fatalf("delete /secret.txt: %s", eno)
+	}
+
+	// Confirm the deleted file exists in /.trash via direct filesystem access.
+	trashDir, eno := jfs.Open(rootCtx, "/"+meta.TrashName, 0)
+	if eno != 0 {
+		t.Fatalf("open /%s: %s", meta.TrashName, eno)
+	}
+	subDirs, eno := trashDir.Readdir(rootCtx, 100)
+	_ = trashDir.Close(rootCtx)
+	if eno != 0 || len(subDirs) == 0 {
+		t.Fatalf("expected trash subdir after delete, got entries=%d eno=%s", len(subDirs), eno)
+	}
+	trashSubDir := subDirs[0].Name()
+	subHandle, eno := jfs.Open(rootCtx, path.Join("/", meta.TrashName, trashSubDir), 0)
+	if eno != 0 {
+		t.Fatalf("open trash subdir: %s", eno)
+	}
+	trashFiles, eno := subHandle.Readdir(rootCtx, 100)
+	_ = subHandle.Close(rootCtx)
+	if eno != 0 || len(trashFiles) == 0 {
+		t.Fatalf("expected deleted file in trash subdir, got entries=%d eno=%s", len(trashFiles), eno)
+	}
+	trashFilePath := path.Join("/", meta.TrashName, trashSubDir, trashFiles[0].Name())
+
+	dav := &webdavFS{
+		ctx:    rootCtx,
+		fs:     jfs,
+		umask:  0022,
+		config: WebdavConfig{},
+	}
+	ctx := context.Background()
+
+	// Direct webdavFS calls must reject .trash and path normalization variants.
+	deniedPaths := []string{
+		"/" + meta.TrashName,
+		"/" + meta.TrashName + "/",
+		path.Join("/", meta.TrashName, trashSubDir),
+		trashFilePath,
+		"/" + trashFilePath,
+		"/./" + strings.TrimPrefix(trashFilePath, "/"),
+		"/a/../" + strings.TrimPrefix(trashFilePath, "/"),
+		"/" + meta.TrashName + "\n/" + trashSubDir,
+	}
+	for _, p := range deniedPaths {
+		if _, err := dav.Stat(ctx, p); !errors.Is(err, os.ErrPermission) {
+			t.Fatalf("Stat(%q): got %v, want os.ErrPermission", p, err)
+		}
+		if _, err := dav.OpenFile(ctx, p, os.O_RDONLY, 0); !errors.Is(err, os.ErrPermission) {
+			t.Fatalf("OpenFile(%q): got %v, want os.ErrPermission", p, err)
+		}
+		if err := dav.Mkdir(ctx, p, 0755); !errors.Is(err, os.ErrPermission) {
+			t.Fatalf("Mkdir(%q): got %v, want os.ErrPermission", p, err)
+		}
+		if err := dav.RemoveAll(ctx, p); !errors.Is(err, os.ErrPermission) {
+			t.Fatalf("RemoveAll(%q): got %v, want os.ErrPermission", p, err)
+		}
+		if err := dav.Rename(ctx, p, "/escaped.txt"); !errors.Is(err, os.ErrPermission) {
+			t.Fatalf("Rename(src=%q): got %v, want os.ErrPermission", p, err)
+		}
+		if err := dav.Rename(ctx, "/normal.txt", p); !errors.Is(err, os.ErrPermission) {
+			t.Fatalf("Rename(dst=%q): got %v, want os.ErrPermission", p, err)
+		}
+	}
+
+	// Lookalike and nested paths remain allowed.
+	if err := dav.Mkdir(ctx, "/.trash2", 0755); err != nil {
+		t.Fatalf("Mkdir /.trash2: %v", err)
+	}
+	if err := dav.Mkdir(ctx, "/sub", 0755); err != nil {
+		t.Fatalf("Mkdir /sub: %v", err)
+	}
+	if err := dav.Mkdir(ctx, "/sub/"+meta.TrashName, 0755); err != nil {
+		t.Fatalf("Mkdir /sub/%s: %v", meta.TrashName, err)
+	}
+	for _, allowed := range []string{"/.trash2/ok.txt", "/sub/" + meta.TrashName + "/ok.txt"} {
+		wf, err := dav.OpenFile(ctx, allowed, os.O_CREATE|os.O_RDWR, 0644)
+		if err != nil {
+			t.Fatalf("OpenFile(%q): %v", allowed, err)
+		}
+		if _, err := wf.Write([]byte("ok")); err != nil {
+			t.Fatalf("Write(%q): %v", allowed, err)
+		}
+		if err := wf.Close(); err != nil {
+			t.Fatalf("Close(%q): %v", allowed, err)
+		}
+	}
+
+	// End-to-end HTTP WebDAV checks: GET/PROPFIND/PUT/DELETE/MKCOL/COPY/MOVE must deny /.trash.
+	ts := httptest.NewServer(newWebdavHandler(jfs, WebdavConfig{}))
+	defer ts.Close()
+
+	httpCases := []struct {
+		method string
+		target string
+		dest   string
+		body   string
+	}{
+		{http.MethodGet, "/" + meta.TrashName, "", ""},
+		{http.MethodGet, "/" + meta.TrashName + "/", "", ""},
+		{http.MethodGet, trashFilePath, "", ""},
+		{"PROPFIND", "/" + meta.TrashName + "/", "", ""},
+		{"PROPFIND", trashFilePath, "", ""},
+		{http.MethodPut, "/" + meta.TrashName + "/new.txt", "", "evil"},
+		{"MKCOL", "/" + meta.TrashName + "/newdir", "", ""},
+		{http.MethodDelete, trashFilePath, "", ""},
+		{"COPY", trashFilePath, ts.URL + "/stolen.txt", ""},
+		{"MOVE", trashFilePath, ts.URL + "/moved.txt", ""},
+		{"MOVE", "/.trash2/ok.txt", ts.URL + "/" + meta.TrashName + "/moved.txt", ""},
+	}
+	for _, tc := range httpCases {
+		req, err := http.NewRequest(tc.method, ts.URL+tc.target, strings.NewReader(tc.body))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if tc.dest != "" {
+			req.Header.Set("Destination", tc.dest)
+		}
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		body, _ := io.ReadAll(resp.Body)
+		_ = resp.Body.Close()
+		if resp.StatusCode < http.StatusBadRequest {
+			t.Fatalf("%s %s: unexpectedly succeeded with status=%d, body=%s", tc.method, tc.target, resp.StatusCode, string(body))
+		}
+		if strings.Contains(string(body), secret) || strings.Contains(string(body), trashSubDir) {
+			t.Fatalf("%s %s leaked trash content: %s", tc.method, tc.target, string(body))
+		}
+	}
+
+	// Positive controls over HTTP: root listing hides .trash, lookalikes and nested paths stay readable.
+	resp, err := http.Get(ts.URL + "/")
+	if err != nil {
+		t.Fatal(err)
+	}
+	rootBody, _ := io.ReadAll(resp.Body)
+	_ = resp.Body.Close()
+	if strings.Contains(string(rootBody), "/"+meta.TrashName+"/") || strings.Contains(string(rootBody), trashSubDir) {
+		t.Fatalf("GET / leaked trash directory: %s", string(rootBody))
+	}
+	for _, allowed := range []string{"/.trash2/ok.txt", "/sub/" + meta.TrashName + "/ok.txt"} {
+		resp, err := http.Get(ts.URL + allowed)
+		if err != nil {
+			t.Fatal(err)
+		}
+		body, _ := io.ReadAll(resp.Body)
+		_ = resp.Body.Close()
+		if resp.StatusCode != http.StatusOK || string(body) != "ok" {
+			t.Fatalf("GET %s: status=%d body=%q, want 200 \"ok\"", allowed, resp.StatusCode, string(body))
+		}
+	}
+
+	// Neither stolen copies nor moves should exist, and the trash file must remain untouched.
+	for _, p := range []string{"/stolen.txt", "/moved.txt"} {
+		if _, eno := jfs.Stat(rootCtx, p); eno != syscall.ENOENT {
+			t.Fatalf("%s unexpectedly exists after denied WebDAV request: %s", p, eno)
+		}
+	}
+	if _, eno := jfs.Stat(rootCtx, trashFilePath); eno != 0 {
+		t.Fatalf("trash file disappeared after denied requests: %s", eno)
 	}
 }

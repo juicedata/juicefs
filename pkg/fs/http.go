@@ -25,6 +25,7 @@ import (
 	"io"
 	"net/http"
 	"os"
+	"path"
 	"slices"
 	"strings"
 	"syscall"
@@ -92,13 +93,28 @@ type webdavFS struct {
 	config WebdavConfig
 }
 
+func isTrashPath(name string) bool {
+	if meta.TrashName == "" {
+		return false
+	}
+	clean := path.Clean("/" + removeNewLine(name))
+	prefix := "/" + meta.TrashName
+	return clean == prefix || strings.HasPrefix(clean, prefix+"/")
+}
+
 func (hfs *webdavFS) Mkdir(ctx context.Context, name string, perm os.FileMode) error {
+	if isTrashPath(name) {
+		return os.ErrPermission
+	}
 	return econv(hfs.fs.Mkdir(hfs.ctx, name, uint16(perm), hfs.umask))
 }
 
 type propfindKey struct{}
 
 func (hfs *webdavFS) OpenFile(ctx context.Context, name string, flag int, perm os.FileMode) (webdav.File, error) {
+	if isTrashPath(name) {
+		return nil, os.ErrPermission
+	}
 	var mode int
 	switch flag & (os.O_RDONLY | os.O_WRONLY | os.O_RDWR) {
 	case os.O_RDONLY:
@@ -147,14 +163,23 @@ func (hfs *webdavFS) OpenFile(ctx context.Context, name string, flag int, perm o
 }
 
 func (hfs *webdavFS) RemoveAll(ctx context.Context, name string) error {
+	if isTrashPath(name) {
+		return os.ErrPermission
+	}
 	return econv(hfs.fs.Rmr(hfs.ctx, name, false, hfs.config.MaxDeletes))
 }
 
 func (hfs *webdavFS) Rename(ctx context.Context, oldName, newName string) error {
+	if isTrashPath(oldName) || isTrashPath(newName) {
+		return os.ErrPermission
+	}
 	return econv(hfs.fs.Rename(hfs.ctx, oldName, newName, 0))
 }
 
 func (hfs *webdavFS) Stat(ctx context.Context, name string) (os.FileInfo, error) {
+	if isTrashPath(name) {
+		return nil, os.ErrPermission
+	}
 	fi, err := hfs.fs.Stat(hfs.ctx, removeNewLine(name))
 	if fi == nil {
 		return nil, econv(err)

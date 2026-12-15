@@ -1611,3 +1611,224 @@ func TestSingleBucketReservedPrefixes(t *testing.T) {
 		}
 	}
 }
+
+func TestSingleBucketTrashBlocked(t *testing.T) {
+	ctx := context.Background()
+	opts := minio.ObjectOptions{}
+
+	m := meta.NewClient("memkv://", nil)
+	format := &meta.Format{
+		Name:      "test-trash",
+		BlockSize: 4096,
+		Capacity:  1 << 30,
+		TrashDays: 1,
+		DirStats:  true,
+	}
+	if err := m.Init(format, true); err != nil {
+		t.Fatalf("init meta: %s", err)
+	}
+	jfsObj, jfs := newTestGatewayWithMeta(t, m, format, Config{ObjTag: true})
+	bucket := format.Name
+
+	// Upload and delete a secret file so it is actually moved into /.trash/.
+	secret := []byte("TOP-SECRET-DELETED-CONTENT")
+	if _, err := jfsObj.PutObject(ctx, bucket, "secret.txt", newTestPutObjReader(t, bytes.NewReader(secret), secret), opts); err != nil {
+		t.Fatalf("put secret.txt: %v", err)
+	}
+	if _, err := jfsObj.DeleteObject(ctx, bucket, "secret.txt", opts); err != nil {
+		t.Fatalf("delete secret.txt: %v", err)
+	}
+	assertHeadObject(t, jfsObj, bucket, "secret.txt", false)
+
+	// Confirm the deleted file exists in internal /.trash via direct filesystem access.
+	trashDir, eno := jfs.Open(mctx, "/"+meta.TrashName, 0)
+	if eno != 0 {
+		t.Fatalf("open /%s: %s", meta.TrashName, eno)
+	}
+	subDirs, eno := trashDir.Readdir(mctx, 100)
+	_ = trashDir.Close(mctx)
+	if eno != 0 || len(subDirs) == 0 {
+		t.Fatalf("expected trash subdir after delete, got entries=%d eno=%s", len(subDirs), eno)
+	}
+	trashSubDir := subDirs[0].Name()
+	subHandle, eno := jfs.Open(mctx, path.Join("/", meta.TrashName, trashSubDir), 0)
+	if eno != 0 {
+		t.Fatalf("open trash subdir %s: %s", trashSubDir, eno)
+	}
+	trashFiles, eno := subHandle.Readdir(mctx, 100)
+	_ = subHandle.Close(mctx)
+	if eno != 0 || len(trashFiles) == 0 {
+		t.Fatalf("expected deleted file in trash subdir %s, got entries=%d eno=%s", trashSubDir, len(trashFiles), eno)
+	}
+	trashKey := path.Join(meta.TrashName, trashSubDir, trashFiles[0].Name())
+
+	// Normal keys, lookalikes, and nested .trash keys must remain allowed.
+	for _, key := range []string{"normal.txt", ".trash2/ok", "sub/" + meta.TrashName + "/ok"} {
+		data := []byte("ok-" + key)
+		if _, err := jfsObj.PutObject(ctx, bucket, key, newTestPutObjReader(t, bytes.NewReader(data), data), opts); err != nil {
+			t.Fatalf("put allowed key %q: %v", key, err)
+		}
+	}
+
+	uploadID, err := jfsObj.NewMultipartUpload(ctx, bucket, "mp.bin", opts)
+	if err != nil {
+		t.Fatalf("start multipart upload: %v", err)
+	}
+	srcInfo, err := jfsObj.GetObjectInfo(ctx, bucket, "normal.txt", opts)
+	if err != nil {
+		t.Fatalf("stat normal.txt: %v", err)
+	}
+
+	assertDenied := func(t *testing.T, op, key string, err error) {
+		t.Helper()
+		var denied minio.PrefixAccessDenied
+		if !errors.As(err, &denied) {
+			t.Fatalf("%s(%q): got err %v, want PrefixAccessDenied", op, key, err)
+		}
+	}
+
+	trashKeys := []string{
+		meta.TrashName,
+		meta.TrashName + "/",
+		path.Join(meta.TrashName, trashSubDir),
+		path.Join(meta.TrashName, trashSubDir) + "/",
+		trashKey,
+		"/" + trashKey,
+		"//" + trashKey,
+		"./" + trashKey,
+		"a/../" + trashKey,
+	}
+
+	for _, key := range trashKeys {
+		payload := []byte("evil")
+		_, err = jfsObj.GetObjectInfo(ctx, bucket, key, opts)
+		assertDenied(t, "GetObjectInfo", key, err)
+		_, err = jfsObj.GetObjectNInfo(ctx, bucket, key, nil, nil, 0, opts)
+		assertDenied(t, "GetObjectNInfo", key, err)
+		_, err = jfsObj.PutObject(ctx, bucket, key, newTestPutObjReader(t, bytes.NewReader(payload), payload), opts)
+		assertDenied(t, "PutObject", key, err)
+		_, err = jfsObj.CopyObject(ctx, bucket, key, bucket, "leak.txt", srcInfo, opts, opts)
+		assertDenied(t, "CopyObject(src)", key, err)
+		_, err = jfsObj.CopyObject(ctx, bucket, "normal.txt", bucket, key, srcInfo, opts, opts)
+		assertDenied(t, "CopyObject(dst)", key, err)
+		_, err = jfsObj.DeleteObject(ctx, bucket, key, opts)
+		assertDenied(t, "DeleteObject", key, err)
+		_, err = jfsObj.NewMultipartUpload(ctx, bucket, key, opts)
+		assertDenied(t, "NewMultipartUpload", key, err)
+		_, err = jfsObj.PutObjectPart(ctx, bucket, key, uploadID, 1, newTestPutObjReader(t, bytes.NewReader(payload), payload), opts)
+		assertDenied(t, "PutObjectPart", key, err)
+		_, err = jfsObj.CopyObjectPart(ctx, bucket, key, bucket, "mp.bin", uploadID, 1, 0, int64(len(payload)), srcInfo, opts, opts)
+		assertDenied(t, "CopyObjectPart(src)", key, err)
+		_, err = jfsObj.CopyObjectPart(ctx, bucket, "normal.txt", bucket, key, uploadID, 1, 0, int64(len(payload)), srcInfo, opts, opts)
+		assertDenied(t, "CopyObjectPart(dst)", key, err)
+		_, err = jfsObj.CompleteMultipartUpload(ctx, bucket, key, uploadID, nil, opts)
+		assertDenied(t, "CompleteMultipartUpload", key, err)
+		_, err = jfsObj.GetMultipartInfo(ctx, bucket, key, uploadID, opts)
+		assertDenied(t, "GetMultipartInfo", key, err)
+		_, err = jfsObj.ListObjectParts(ctx, bucket, key, uploadID, 0, 10, opts)
+		assertDenied(t, "ListObjectParts", key, err)
+		err = jfsObj.AbortMultipartUpload(ctx, bucket, key, uploadID, opts)
+		assertDenied(t, "AbortMultipartUpload", key, err)
+		_, err = jfsObj.PutObjectTags(ctx, bucket, key, "k=v", opts)
+		assertDenied(t, "PutObjectTags", key, err)
+		_, err = jfsObj.GetObjectTags(ctx, bucket, key, opts)
+		assertDenied(t, "GetObjectTags", key, err)
+		_, err = jfsObj.DeleteObjectTags(ctx, bucket, key, opts)
+		assertDenied(t, "DeleteObjectTags", key, err)
+	}
+
+	// Batch DeleteObjects rejects .trash keys without removing the trash entry.
+	deleteBatch := []minio.ObjectToDelete{
+		{ObjectName: "normal.txt"},
+		{ObjectName: trashKey},
+		{ObjectName: meta.TrashName + "/"},
+	}
+	_, errs := jfsObj.DeleteObjects(ctx, bucket, deleteBatch, opts)
+	if errs[0] != nil {
+		t.Fatalf("DeleteObjects normal.txt: %v", errs[0])
+	}
+	assertDenied(t, "DeleteObjects", trashKey, errs[1])
+	assertDenied(t, "DeleteObjects", meta.TrashName+"/", errs[2])
+	if _, eno := jfs.Stat(mctx, "/"+trashKey); eno != 0 {
+		t.Fatalf("trash file should remain intact: %v", eno)
+	}
+
+	// Listing and Walk hide .trash regardless of prefix form, while preserving lookalikes.
+	listCases := []struct {
+		prefix    string
+		delimiter string
+		want      []string
+	}{
+		{meta.TrashName + "/", "", nil},
+		{meta.TrashName + "/", "/", nil},
+		{path.Join(meta.TrashName, trashSubDir) + "/", "", nil},
+		{"/" + meta.TrashName + "/", "", nil},
+		{trashKey, "", nil},
+		{meta.TrashName, "", []string{".trash2/ok"}},
+	}
+	for _, tc := range listCases {
+		v1, err := jfsObj.ListObjects(ctx, bucket, tc.prefix, "", tc.delimiter, 100)
+		if err != nil {
+			t.Fatalf("ListObjects(%q, %q): %v", tc.prefix, tc.delimiter, err)
+		}
+		var gotV1 []string
+		for _, obj := range v1.Objects {
+			gotV1 = append(gotV1, obj.Name)
+		}
+		if !reflect.DeepEqual(gotV1, tc.want) || len(v1.Prefixes) != 0 {
+			t.Fatalf("ListObjects(%q, %q) = (objects=%v, prefixes=%v), want (%v, [])", tc.prefix, tc.delimiter, gotV1, v1.Prefixes, tc.want)
+		}
+		v2, err := jfsObj.ListObjectsV2(ctx, bucket, tc.prefix, "", tc.delimiter, 100, false, "")
+		if err != nil {
+			t.Fatalf("ListObjectsV2(%q, %q): %v", tc.prefix, tc.delimiter, err)
+		}
+		var gotV2 []string
+		for _, obj := range v2.Objects {
+			gotV2 = append(gotV2, obj.Name)
+		}
+		if !reflect.DeepEqual(gotV2, tc.want) || len(v2.Prefixes) != 0 {
+			t.Fatalf("ListObjectsV2(%q, %q) = (objects=%v, prefixes=%v), want (%v, [])", tc.prefix, tc.delimiter, gotV2, v2.Prefixes, tc.want)
+		}
+		if tc.delimiter == "" {
+			ch := make(chan minio.ObjectInfo, 16)
+			if err := jfsObj.Walk(ctx, bucket, tc.prefix, ch, opts); err != nil {
+				t.Fatalf("Walk(%q): %v", tc.prefix, err)
+			}
+			var gotWalk []string
+			for obj := range ch {
+				gotWalk = append(gotWalk, obj.Name)
+			}
+			if !reflect.DeepEqual(gotWalk, tc.want) {
+				t.Fatalf("Walk(%q) = %v, want %v", tc.prefix, gotWalk, tc.want)
+			}
+		}
+	}
+
+	listDir := jfsObj.listDirFactory()
+	for _, dir := range []string{"//" + meta.TrashName + "/", "a/../" + meta.TrashName + "/"} {
+		if empty, entries, _ := listDir(bucket, dir, ""); !empty || len(entries) != 0 {
+			t.Fatalf("listDir(%q) = (empty=%v, entries=%v), want empty", dir, empty, entries)
+		}
+	}
+
+	// Multi-bucket mode isolates buckets under /<bucket>/, so user object keys
+	// named .trash/... inside a bucket remain allowed while bucket ".trash" is rejected.
+	mbObj, _, _ := newTestGateway(t, Config{MultiBucket: true})
+	if err := mbObj.MakeBucketWithLocation(ctx, minio.MinioMetaBucket, minio.BucketOptions{}); err != nil {
+		t.Fatalf("multi-bucket create meta bucket: %v", err)
+	}
+	if err := mbObj.MakeBucketWithLocation(ctx, "biz", minio.BucketOptions{}); err != nil {
+		t.Fatalf("multi-bucket create biz: %v", err)
+	}
+	if _, err := mbObj.GetObjectInfo(ctx, meta.TrashName, "anything", opts); err == nil {
+		t.Fatalf("multi-bucket access to bucket %q unexpectedly succeeded", meta.TrashName)
+	}
+	userTrashKey := meta.TrashName + "/user-file"
+	data := []byte("biz-trash-data")
+	if _, err := mbObj.PutObject(ctx, "biz", userTrashKey, newTestPutObjReader(t, bytes.NewReader(data), data), opts); err != nil {
+		t.Fatalf("multi-bucket PutObject(%q): %v", userTrashKey, err)
+	}
+	if _, err := mbObj.GetObjectInfo(ctx, "biz", userTrashKey, opts); err != nil {
+		t.Fatalf("multi-bucket GetObjectInfo(%q): %v", userTrashKey, err)
+	}
+}

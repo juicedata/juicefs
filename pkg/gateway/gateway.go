@@ -264,7 +264,10 @@ func (n *jfsObjects) isReservedObject(bucket, object string) bool {
 		return false
 	}
 	clean := path.Clean(sep + object)
-	for _, reserved := range []string{metaBucket, minio.MinioMetaBucket} {
+	for _, reserved := range []string{metaBucket, minio.MinioMetaBucket, meta.TrashName} {
+		if reserved == "" {
+			continue
+		}
 		prefix := sep + reserved
 		if clean == prefix || strings.HasPrefix(clean, prefix+sep) {
 			return true
@@ -384,7 +387,7 @@ func isReservedOrInvalidBucket(bucketEntry string, strict bool) bool {
 	if err := s3utils.CheckValidBucketName(bucketEntry); err != nil {
 		return true
 	}
-	return bucketEntry == metaBucket
+	return bucketEntry == metaBucket || (meta.TrashName != "" && bucketEntry == meta.TrashName)
 }
 
 func (n *jfsObjects) ListBuckets(ctx context.Context) (buckets []minio.BucketInfo, err error) {
@@ -459,7 +462,7 @@ func (n *jfsObjects) listDirFactory() minio.ListDirFunc {
 		}
 		root := path.Clean(n.path(bucket, prefixDir)) == sep
 		for _, fi := range fis {
-			if root && (fi.Name() == metaBucket || fi.Name() == minio.MinioMetaBucket) {
+			if root && (fi.Name() == metaBucket || fi.Name() == minio.MinioMetaBucket || (meta.TrashName != "" && fi.Name() == meta.TrashName)) {
 				continue
 			}
 			if stat, ok := fi.(*fs.FileStat); ok && stat.IsSymlink() {
@@ -504,6 +507,9 @@ func (n *jfsObjects) ListObjects(ctx context.Context, bucket, prefix, marker, de
 		return loi, err
 	}
 	getObjectInfo := func(ctx context.Context, bucket, object string, fi_ any) (obj minio.ObjectInfo, err error) {
+		if n.isReservedObject(bucket, object) {
+			return obj, minio.ObjectNotFound{Bucket: bucket, Object: object}
+		}
 		var eno syscall.Errno
 		var info *minio.ObjectInfo
 		if fi_ == nil {
