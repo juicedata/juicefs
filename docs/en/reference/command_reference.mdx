@@ -648,8 +648,6 @@ Mount a volume. The volume must be formatted in advance.
 
 JuiceFS can be mounted by root or normal user, but due to their privilege differences, cache directory and log path will vary, read below descriptions for more.
 
-On normal unmount, `juicefs mount` exits with status 0 even if the final flush of buffered data or the metadata session cleanup fails. Check the mount log for errors. A failed flush can result in data loss.
-
 #### Synopsis
 
 ```shell
