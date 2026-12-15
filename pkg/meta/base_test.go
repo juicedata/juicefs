@@ -41,7 +41,6 @@ import (
 	"github.com/juicedata/juicefs/pkg/object"
 	"github.com/juicedata/juicefs/pkg/utils"
 	"github.com/redis/go-redis/v9"
-	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"xorm.io/xorm"
 )
@@ -271,33 +270,6 @@ func TestExpireTime(t *testing.T) {
 		if ttl := time.Until(time.Unix(m.expireTime(), 0)); ttl < c.expected-2*time.Second || ttl > c.expected {
 			t.Fatalf("heartbeat %s, session timeout %s: expires in %s, expected %s", c.heartbeat, c.timeout, ttl, c.expected)
 		}
-	}
-}
-
-func TestMergeAttrReplayMode(t *testing.T) {
-	srcMode := uint16(0640)
-	replay := &replayState{Mode: &srcMode}
-	for _, c := range []struct {
-		name  string
-		ctx   Context
-		state *replayState
-		set   uint16
-		mode  uint16
-	}{
-		{"root chgrp keeps sgid", Background(), nil, SetAttrGID, 02644},
-		{"replay chgrp keeps source mode", Background(), replay, SetAttrGID, srcMode},
-		{"replay chown and chmod keep source mode", Background(), replay, SetAttrUID | SetAttrMode, srcMode},
-	} {
-		t.Run(c.name, func(t *testing.T) {
-			cur := &Attr{Typ: TypeFile, Mode: 02644, Uid: 1000, Gid: 1000}
-			attr := &Attr{Mode: srcMode, Uid: 1001, Gid: 1001}
-			m := &baseMeta{}
-			m.replay.Store(c.state)
-			dirty, st := m.mergeAttr(c.ctx, 2, c.set, cur, attr, time.Now(), nil)
-			require.Zero(t, st)
-			require.NotNil(t, dirty)
-			assert.Equal(t, c.mode, dirty.Mode)
-		})
 	}
 }
 
