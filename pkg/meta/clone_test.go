@@ -349,9 +349,9 @@ func testBatchClone(t *testing.T, m Meta) {
 	m.Remove(ctx, RootInode, "batchDst2", false, RmrDefaultThreads, nil)
 }
 
-// testBatchCloneFailure clones two files, the second one is not readable. Redis has cloned the first one
-// in an earlier transaction then, as both have more than 1000 chunks together; the others clone nothing.
-// The usage must match, and removing the cloned file must bring it back.
+// testBatchCloneFailure clones entries of all types, the last one is not readable. Redis has cloned the others
+// in an earlier transaction then, as "a" and "b" have more than 1000 chunks together; the other engines clone
+// nothing. The usage must match, and removing the cloned entries must bring it back.
 func testBatchCloneFailure(t *testing.T, m Meta) {
 	ctx, base := Background(), m.getBase()
 	format := base.getFormat()
@@ -371,17 +371,30 @@ func testBatchCloneFailure(t *testing.T, m Meta) {
 		t.Fatalf("mkdir dst: %s", st)
 	}
 	var entries []*Entry
-	for name, mode := range map[string]uint16{"a": 0644, "b": 0600} {
-		e := &Entry{Name: []byte(name), Attr: &Attr{}}
-		if st := m.Mknod(ctx, src, name, TypeFile, mode, 0, 0, "", &e.Inode, nil); st != 0 {
-			t.Fatalf("mknod %s: %s", name, st)
+	for _, c := range []struct {
+		name string
+		typ  uint8
+		mode uint16
+	}{
+		{"a", TypeFile, 0644},
+		{"fifo", TypeFIFO, 0644},
+		{"socket", TypeSocket, 0644},
+		{"block", TypeBlockDev, 0644},
+		{"char", TypeCharDev, 0644},
+		{"symlink", TypeSymlink, 0644},
+		{"b", TypeFile, 0600},
+	} {
+		e := &Entry{Name: []byte(c.name), Attr: &Attr{}}
+		if st := m.Mknod(ctx, src, c.name, c.typ, c.mode, 0, 0, "a", &e.Inode, e.Attr); st != 0 {
+			t.Fatalf("mknod %s: %s", c.name, st)
 		}
-		if st := m.Truncate(ctx, e.Inode, 0, length, e.Attr, false); st != 0 {
-			t.Fatalf("truncate %s: %s", name, st)
+		if c.typ == TypeFile {
+			if st := m.Truncate(ctx, e.Inode, 0, length, e.Attr, false); st != 0 {
+				t.Fatalf("truncate %s: %s", c.name, st)
+			}
 		}
 		entries = append(entries, e)
 	}
-	sort.Slice(entries, func(i, j int) bool { return string(entries[i].Name) < string(entries[j].Name) })
 	quotas := map[uint32]uint64{DirQuotaType: uint64(quotaDir), UserQuotaType: uid, GroupQuotaType: gid}
 	for qtype, key := range quotas {
 		if _, err := base.en.doSetQuota(ctx, qtype, key, &Quota{MaxSpace: -1, MaxInodes: -1}); err != nil {
@@ -421,18 +434,18 @@ func testBatchCloneFailure(t *testing.T, m Meta) {
 	expect := before
 	var cloned, count uint64
 	if _, ok := m.(*redisMeta); ok {
-		cloned = 1
+		cloned = 6
 		expect.stat.length += length
 		for _, d := range []*dirStat{&expect.stat, &expect.dir, &expect.user, &expect.group, &expect.volume} {
-			d.space += length
-			d.inodes++
+			d.space += length + 5*align4K(0)
+			d.inodes += 6
 		}
 	}
 	if st := base.BatchClone(user, src, dst, entries, 0, 022, &count); st != syscall.EACCES {
 		t.Fatalf("batch clone: got %s, want %s", st, syscall.EACCES)
 	}
 	if count != cloned {
-		t.Errorf("cloned files: got %d, want %d", count, cloned)
+		t.Errorf("cloned entries: got %d, want %d", count, cloned)
 	}
 	if got := getUsage(); got != expect {
 		t.Errorf("usage after the failure:\n got %+v\nwant %+v", got, expect)
