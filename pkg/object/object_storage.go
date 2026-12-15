@@ -24,12 +24,9 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"math/rand"
 	"net/http"
 	"net/url"
 	"os"
-	"path/filepath"
-	"runtime"
 	"strconv"
 	"strings"
 	"sync"
@@ -69,10 +66,6 @@ type File interface {
 	Owner() string
 	Group() string
 	Mode() os.FileMode
-}
-
-type onlyWriter struct {
-	io.Writer
 }
 
 type file struct {
@@ -134,22 +127,6 @@ type FileSystem interface {
 }
 
 var notSupported = utils.ErrNotSUP
-
-// CheckKey returns an error wrapping utils.ErrUnsafeKey if key could escape the root of a storage that maps keys to paths.
-func CheckKey(key string) error {
-	if strings.IndexByte(key, 0) >= 0 {
-		return fmt.Errorf("%w: %q", utils.ErrUnsafeKey, key)
-	}
-	if !strings.Contains(key, "..") {
-		return nil
-	}
-	for _, e := range strings.FieldsFunc(key, func(r rune) bool { return r == '/' || runtime.GOOS == "windows" && r == '\\' }) {
-		if e == ".." {
-			return fmt.Errorf("%w: %q", utils.ErrUnsafeKey, key)
-		}
-	}
-	return nil
-}
 
 type DefaultObjectStorage struct{}
 
@@ -323,10 +300,6 @@ func decodeKey(value string, typ *string) (string, error) {
 		return url.QueryUnescape(value)
 	}
 	return value, nil
-}
-
-func TmpFilePath(parent, name string) string {
-	return filepath.Join(filepath.Dir(parent), ".jfs."+name+".tmp."+strconv.Itoa(rand.Int()))
 }
 
 // encodeCopySource escapes a copy-source header without encoding path separators.
