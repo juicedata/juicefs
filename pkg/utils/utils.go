@@ -282,40 +282,36 @@ func Duration(s string) time.Duration {
 	if s == "" {
 		return 0
 	}
-	v, err := strconv.ParseFloat(s, 64)
-	if err == nil {
-		us := math.Round(v * 1e6)
-		if ns := us * float64(time.Microsecond); !(ns >= -1<<63 && ns < 1<<63) {
-			logger.Warnf("Invalid duration value: %s, setting it to 0", s)
-			return 0
+	// ok is false for NaN, ±Inf and values outside the int64 nanosecond range
+	toDur := func(v, unit float64) (time.Duration, bool) {
+		ns := math.Round(v * unit)
+		return time.Duration(ns), ns >= math.MinInt64 && ns < math.MaxInt64
+	}
+	if v, err := strconv.ParseFloat(s, 64); err == nil {
+		if d, ok := toDur(v, 1e9); ok {
+			return d
 		}
-		return time.Microsecond * time.Duration(us)
-	}
-
-	err = nil
-	var d, dayDur time.Duration
-	p := strings.Index(s, "d")
-	if p >= 0 {
-		v, err = strconv.ParseFloat(s[:p], 64)
-		if err == nil {
-			dayNs := math.Round(v * float64(24*time.Hour))
-			if !(dayNs >= -1<<63 && dayNs < 1<<63) {
-				err = fmt.Errorf("duration out of range: %s", s[:p])
-			} else {
-				dayDur = time.Duration(dayNs)
-			}
-		}
-	}
-	if err == nil && s[p+1:] != "" {
-		d, err = time.ParseDuration(s[p+1:])
-	}
-	if err == nil && ((d > 0 && dayDur > math.MaxInt64-d) || (d < 0 && dayDur < math.MinInt64-d)) {
-		err = fmt.Errorf("duration overflow: %s", s)
-	}
-
-	if err != nil {
 		logger.Warnf("Invalid duration value: %s, setting it to 0", s)
 		return 0
 	}
-	return d + dayDur
+
+	var err error
+	var d, days time.Duration
+	ok := true
+	p := strings.Index(s, "d")
+	if p >= 0 {
+		var v float64
+		if v, err = strconv.ParseFloat(s[:p], 64); err == nil {
+			days, ok = toDur(v, float64(24*time.Hour))
+		}
+	}
+	if err == nil && ok && s[p+1:] != "" {
+		d, err = time.ParseDuration(s[p+1:])
+	}
+	sum := days + d
+	if err != nil || !ok || (d > 0 && sum < days) || (d < 0 && sum > days) {
+		logger.Warnf("Invalid duration value: %s, setting it to 0", s)
+		return 0
+	}
+	return sum
 }

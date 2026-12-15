@@ -258,8 +258,8 @@ func TestDuration(t *testing.T) {
 		{"", 0},
 		{"60", time.Minute},
 		{"0.5", 500 * time.Millisecond},
-		{"0.0000006", time.Microsecond},
-		{"-0.0000006", -time.Microsecond},
+		{"0.0000006", 600 * time.Nanosecond},
+		{"-0.0000006", -600 * time.Nanosecond},
 		{"2h", 2 * time.Hour},
 		{"1d", 24 * time.Hour},
 		{"1.5d", 36 * time.Hour},
@@ -284,6 +284,8 @@ func TestDuration(t *testing.T) {
 		{"-106752d", 0},
 		{"106751d24h", 0},
 		{"-106751d-24h", 0},
+		{"9223372036.854775807", 0},
+		{"-9223372036.854776", math.MinInt64},
 	}
 	for _, tc := range cases {
 		if got := Duration(tc.input); got != tc.want {
