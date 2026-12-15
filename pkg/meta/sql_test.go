@@ -792,13 +792,43 @@ func TestPostgreSQLClientBackupStats(t *testing.T) {
 			if err := m.Reset(); err != nil {
 				t.Fatal(err)
 			}
-			live, _ := prepareSQLDumpBacklog(t, m, tt.pending)
-			value := make([]byte, 32<<10)
-			_, _ = rand.New(rand.NewSource(1)).Read(value)
-			if st := m.SetXattr(Background(), live, "user.large", value, XattrCreateOrReplace); st != 0 {
+			if err := m.Init(testFormat(), true); err != nil {
+				t.Fatal(err)
+			}
+			var live Ino
+			if st := m.Mknod(Background(), RootInode, "live", TypeFile, 0644, 0, 0, "", &live, nil); st != 0 {
 				t.Fatal(st)
 			}
-			for _, name := range []string{"node", "delfile", "chunk", "chunk_ref", "edge", "symlink", "xattr", "acl"} {
+			if st := m.Write(Background(), live, 0, 0, Slice{Id: 1, Size: 4096, Len: 4096}, time.Now()); st != 0 {
+				t.Fatal(st)
+			}
+			// A valid chunk history large enough to exercise PostgreSQL TOAST.
+			rng := rand.New(rand.NewSource(1))
+			var value []byte
+			for i := 0; i < 2048; i++ {
+				value = append(value, marshalSlice(uint32(rng.Intn(ChunkSize-4096)), 1, 4096, 0, 4096)...)
+			}
+			if err := m.txn(func(s *xorm.Session) error {
+				if _, err := s.Where("inode = ?", live).Cols("slices").Update(&chunk{Slices: value}); err != nil {
+					return err
+				}
+				if _, err := s.ID(1).Cols("refs").Update(&sliceRef{Refs: 2048}); err != nil {
+					return err
+				}
+				for i := 0; i < tt.pending; i++ {
+					inode := Ino(10000 + i)
+					id := uint64(i + 2)
+					if _, err := s.Insert(&delfile{Inode: inode, Length: 4096, Expire: 1},
+						&chunk{Inode: inode, Slices: marshalSlice(0, id, 4096, 0, 4096)},
+						&sliceRef{Id: id, Size: 4096, Refs: 1}); err != nil {
+						return err
+					}
+				}
+				return nil
+			}); err != nil {
+				t.Fatal(err)
+			}
+			for _, name := range []string{"node", "delfile", "chunk", "chunk_ref"} {
 				if _, err := m.db.Exec("ANALYZE " + m.db.Quote(m.tablePrefix+name)); err != nil {
 					t.Fatal(err)
 				}
@@ -807,10 +837,25 @@ func TestPostgreSQLClientBackupStats(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			if stats.Inodes != 3 || stats.PendingFiles != uint64(tt.pending) || stats.MaxTableRows < uint64(tt.pending+2) || stats.DataBytes < uint64(len(value)) {
+			if stats.Inodes != 2 || stats.PendingFiles != uint64(tt.pending) || stats.MaxTableRows != uint64(tt.pending+1) {
 				t.Fatalf("unexpected workload estimate: %+v", stats)
 			}
-			if _, err := m.db.Exec("DROP TABLE " + m.db.Quote(m.tablePrefix+"acl")); err != nil {
+			var heapBytes, toastBytes uint64
+			for _, name := range []string{"node", "delfile", "chunk", "chunk_ref"} {
+				var size struct{ HeapBytes, ToastBytes uint64 }
+				query := "SELECT pg_relation_size(oid) AS heap_bytes, " +
+					"CASE WHEN reltoastrelid = 0 THEN 0 ELSE pg_relation_size(reltoastrelid) END AS toast_bytes " +
+					"FROM pg_catalog.pg_class WHERE oid = to_regclass(?)"
+				if ok, err := m.db.SQL(query, m.db.Quote(m.tablePrefix+name)).Get(&size); err != nil || !ok {
+					t.Fatalf("read table sizes for %s: found=%v, err=%v", name, ok, err)
+				}
+				heapBytes += size.HeapBytes
+				toastBytes += size.ToastBytes
+			}
+			if toastBytes == 0 || stats.DataBytes < heapBytes+toastBytes {
+				t.Fatalf("missing TOAST data: stats=%+v, heap=%d, toast=%d", stats, heapBytes, toastBytes)
+			}
+			if _, err := m.db.Exec("DROP TABLE " + m.db.Quote(m.tablePrefix+"chunk_ref")); err != nil {
 				t.Fatal(err)
 			}
 			if _, err := m.GetBackupStats(Background()); err == nil {
@@ -818,27 +863,6 @@ func TestPostgreSQLClientBackupStats(t *testing.T) {
 			}
 		})
 	}
-}
-
-func TestPostgreSQLClientDumpPendingFiles(t *testing.T) {
-	if os.Getenv("SKIP_NON_CORE") == "true" {
-		t.Skip("skip non-core test")
-	}
-	client, err := newSQLMeta("postgres", "localhost:5432/test?sslmode=disable", testConfig())
-	if err != nil {
-		t.Fatal(err)
-	}
-	m := client.(*dbMeta)
-	t.Cleanup(func() {
-		if err := m.Reset(); err != nil {
-			t.Error(err)
-		}
-		_ = m.Shutdown()
-	})
-	if err := m.Reset(); err != nil {
-		t.Fatal(err)
-	}
-	testSQLDumpPendingFiles(t, m, 1500)
 }
 
 func TestPostgreSQLClient(t *testing.T) { //skip mutate

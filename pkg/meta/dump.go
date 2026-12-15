@@ -18,7 +18,6 @@ package meta
 
 import (
 	"bufio"
-	"bytes"
 	"errors"
 	"fmt"
 	"io"
@@ -353,39 +352,14 @@ func (dm *DumpedMeta) validate() error {
 }
 
 func (dm *DumpedMeta) writeJsonWithOutTree(w io.Writer) (*bufio.Writer, error) {
-	return dm.writeJsonWithOutTreeAndDelFiles(w, nil)
-}
-
-func (dm *DumpedMeta) writeJsonWithOutTreeAndDelFiles(w io.Writer, writeDelFiles func(*bufio.Writer) error) (*bufio.Writer, error) {
 	if dm.FSTree != nil || dm.Trash != nil {
 		return nil, fmt.Errorf("invalid dumped meta")
 	}
-	header := *dm
-	if writeDelFiles != nil {
-		header.DelFiles = nil
-	}
-	data, err := json.MarshalIndent(&header, "", jsonIndent)
+	data, err := json.MarshalIndent(dm, "", jsonIndent)
 	if err != nil {
 		return nil, err
 	}
 	bw := bufio.NewWriterSize(w, jsonWriteSize)
-	if writeDelFiles != nil {
-		// Keep the field order while streaming this potentially large array.
-		before, after, _ := bytes.Cut(data, []byte(`"DelFiles": null`))
-		if _, err = bw.Write(before); err != nil {
-			return nil, err
-		}
-		if _, err = bw.WriteString(`"DelFiles": [`); err != nil {
-			return nil, err
-		}
-		if err = writeDelFiles(bw); err != nil {
-			return nil, err
-		}
-		if _, err = bw.WriteString("]"); err != nil {
-			return nil, err
-		}
-		data = after
-	}
 	if _, err = bw.Write(append(data[:len(data)-2], ',')); err != nil { // delete \n}
 		return nil, err
 	}

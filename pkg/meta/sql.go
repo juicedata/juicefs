@@ -5111,7 +5111,7 @@ func (m *dbMeta) GetBackupStats(ctx Context) (*BackupStats, error) {
 	defer ctx.Cancel()
 	// Resolve the actual relations through the connection's search_path, including
 	// custom table prefixes. Only catalog statistics and file sizes are read.
-	tables := []string{"node", "delfile", "chunk", "chunk_ref", "edge", "symlink", "xattr", "acl"}
+	tables := []string{"node", "delfile", "chunk", "chunk_ref"}
 	args := make([]interface{}, len(tables))
 	for i, name := range tables {
 		args[i] = m.db.Quote(m.tablePrefix + name)
@@ -5202,12 +5202,8 @@ func (m *dbMeta) makeSnap(ses *xorm.Session, bar *utils.Bar) error {
 
 	if err := ses.Table(&chunk{}).Iterate(new(chunk), func(idx int, bean interface{}) error {
 		c := bean.(*chunk)
+		snap.chunk[fmt.Sprintf("%d-%d", c.Inode, c.Indx)] = c
 		bar.Increment()
-		// The nodes are already loaded in this snapshot. Do not retain chunks
-		// awaiting cleanup, without adding a join to the chunk-table scan.
-		if _, exists := snap.node[c.Inode]; exists {
-			snap.chunk[fmt.Sprintf("%d-%d", c.Inode, c.Indx)] = c
-		}
 		return nil
 	}); err != nil {
 		return err
@@ -5241,9 +5237,8 @@ func (m *dbMeta) DumpMeta(w io.Writer, root Ino, threads int, keepSecret, fast, 
 	progress := utils.NewProgress(false)
 	defer progress.Done()
 	var tree, trash *DumpedEntry
-	var streamErr error
 	root = m.checkRoot(root)
-	err = m.roTxn(Background(), func(s *xorm.Session) (err error) {
+	return m.roTxn(Background(), func(s *xorm.Session) error {
 		var lastChangelog int64
 		var changeLogs []*DumpedChangeLog
 		if m.getFormat().ChangeLog {
@@ -5305,8 +5300,17 @@ func (m *dbMeta) DumpMeta(w io.Writer, root Ino, threads int, keepSecret, fast, 
 		}
 		tree.Name = "FSTree"
 
+		var drows []delfile
+		// the statement remembers the table of last Iterator
+		if err := s.Table(&delfile{}).Find(&drows); err != nil {
+			return err
+		}
+		dels := make([]*DumpedDelFile, 0, len(drows))
+		for _, row := range drows {
+			dels = append(dels, &DumpedDelFile{row.Inode, row.Length, row.Expire})
+		}
 		var crows []counter
-		if err = s.Table(&counter{}).Find(&crows); err != nil {
+		if err = s.Find(&crows); err != nil {
 			return err
 		}
 		counters := &DumpedCounters{}
@@ -5386,6 +5390,7 @@ func (m *dbMeta) DumpMeta(w io.Writer, root Ino, threads int, keepSecret, fast, 
 			Setting:     m.GetFormat(),
 			Counters:    counters,
 			Sustained:   sessions,
+			DelFiles:    dels,
 			ChangeLog:   changeLogs,
 			Quotas:      dirQuotas,
 			UserQuotas:  userQuotas,
@@ -5408,39 +5413,7 @@ func (m *dbMeta) DumpMeta(w io.Writer, root Ino, threads int, keepSecret, fast, 
 			dm.Setting.SessionToken = "removed"
 			logger.Warnf("Session token is removed for the sake of safety")
 		}
-		// Once output starts, do not retry the transaction into the same writer.
-		defer func() {
-			if err != nil {
-				streamErr = err
-				err = syscall.EIO
-			}
-		}()
-		bw, err := dm.writeJsonWithOutTreeAndDelFiles(w, func(bw *bufio.Writer) error {
-			prefix := jsonIndent + jsonIndent
-			var count int
-			err := s.Table(&delfile{}).Iterate(new(delfile), func(idx int, bean interface{}) error {
-				if idx > 0 {
-					if _, err := bw.WriteString(","); err != nil {
-						return err
-					}
-				}
-				row := bean.(*delfile)
-				data, err := json.MarshalIndent(&DumpedDelFile{row.Inode, row.Length, row.Expire}, prefix, jsonIndent)
-				if err != nil {
-					return err
-				}
-				if _, err = bw.WriteString("\n" + prefix); err != nil {
-					return err
-				}
-				_, err = bw.Write(data)
-				count++
-				return err
-			})
-			if err == nil && count > 0 {
-				_, err = bw.WriteString("\n" + jsonIndent)
-			}
-			return err
-		})
+		bw, err := dm.writeJsonWithOutTree(w)
 		if err != nil {
 			return err
 		}
@@ -5493,10 +5466,6 @@ func (m *dbMeta) DumpMeta(w io.Writer, root Ino, threads int, keepSecret, fast, 
 		}
 		return bw.Flush()
 	})
-	if streamErr != nil {
-		return streamErr
-	}
-	return err
 }
 
 func (m *dbMeta) loadEntry(e *DumpedEntry, chs []chan interface{}, aclMaxId *uint32) {
