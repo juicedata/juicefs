@@ -1068,6 +1068,57 @@ func TestDeleteObjects(t *testing.T) {
 		}
 	})
 
+	for _, engine := range []string{"memkv", "sqlite3", "badger"} {
+		t.Run("keep directory quota/"+engine, func(t *testing.T) {
+			m := meta.NewClient(engine+"://"+filepath.Join(t.TempDir(), "meta"), nil)
+			defer m.Shutdown()
+			format := &meta.Format{Name: "test", BlockSize: 4096, DirStats: true}
+			if err := m.Init(format, true); err != nil {
+				t.Fatal(err)
+			}
+			jfsObj, jfs := newTestGatewayWithMeta(t, m, format, Config{})
+			defer jfs.Close()
+			ctx := context.Background()
+			opts := minio.ObjectOptions{}
+			put := func(key string) {
+				t.Helper()
+				r := newTestPutObjReader(t, bytes.NewReader(nil), nil)
+				if _, err := jfsObj.PutObject(ctx, format.Name, key, r, opts); err != nil {
+					t.Fatalf("put %s: %s", key, err)
+				}
+			}
+			put("limited/file")
+			put("plain/file")
+			before, eno := jfs.Stat(mctx, "/limited")
+			if eno != 0 {
+				t.Fatal(eno)
+			}
+			if _, eno := jfs.HandleQuota(mctx, "/limited", meta.QuotaSet, 1<<20, 10, false, false, false); eno != 0 {
+				t.Fatalf("set quota: %s", eno)
+			}
+
+			objects := []minio.ObjectToDelete{{ObjectName: "limited/file"}, {ObjectName: "plain/file"}}
+			_, errs := jfsObj.DeleteObjects(ctx, format.Name, objects, opts)
+			for i, err := range errs {
+				if err != nil {
+					t.Fatalf("delete %s: %s", objects[i].ObjectName, err)
+				}
+				assertHeadObject(t, jfsObj, format.Name, objects[i].ObjectName, false)
+			}
+			if _, eno := jfs.Stat(mctx, "/plain"); eno != syscall.ENOENT {
+				t.Fatalf("stat /plain: got %s, want ENOENT", eno)
+			}
+			if after, eno := jfs.Stat(mctx, "/limited"); eno != 0 || after.Inode() != before.Inode() {
+				t.Errorf("expected /limited to keep inode %d, stat: %v, %s", before.Inode(), after, eno)
+			}
+			put("limited/file")
+			qs, eno := jfs.HandleQuota(mctx, "/limited", meta.QuotaGet, 0, 0, false, false, false)
+			if q := qs["/limited"]; eno != 0 || q == nil || q.MaxSpace != 1<<20 || q.MaxInodes != 10 {
+				t.Fatalf("quota after recreating object: %+v, %s", q, eno)
+			}
+		})
+	}
+
 	t.Run("keep sibling bucket sharing name prefix", func(t *testing.T) {
 		jfsObj, jfs, _ := newTestGateway(t, Config{MultiBucket: true})
 		// two buckets whose names share a string prefix ("jmrq" vs "jmrqfoo")

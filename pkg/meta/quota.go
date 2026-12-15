@@ -605,6 +605,13 @@ func (m *baseMeta) doFlushQuotas() {
 
 }
 
+// HasDirQuota checks the directory's own quota directly because the cache may be stale.
+func HasDirQuota(ctx Context, m Meta, inode Ino) (bool, error) {
+	base := m.getBase()
+	q, err := base.en.doGetQuota(ctx, DirQuotaType, uint64(base.checkRoot(inode)))
+	return q != nil, err
+}
+
 func (m *baseMeta) HandleQuota(ctx Context, cmd uint8, qkey string, qtype uint32, quotas map[string]*Quota, strict, repair bool, create bool) error {
 	var inode Ino
 	var dpath string

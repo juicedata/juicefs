@@ -6233,6 +6233,12 @@ func testQuota(t *testing.T, m Meta) {
 		if st := m.Mkdir(ctx, RootInode, "d", 0755, 0, 0, &inode, nil); st != 0 {
 			t.Fatalf("Mkdir d: %s", st)
 		}
+		hasQuota, err := HasDirQuota(ctx, m, RootInode)
+		require.NoError(t, err)
+		assert.True(t, hasQuota, "the subdir root has a quota")
+		hasQuota, err = HasDirQuota(ctx, m, inode)
+		require.NoError(t, err)
+		assert.False(t, hasQuota, "d has no quota of its own")
 		if st := m.Create(ctx, inode, "f", 0644, 0, 0, nil, nil); st != 0 {
 			t.Fatalf("Create d/f: %s", st)
 		}
