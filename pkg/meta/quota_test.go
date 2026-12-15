@@ -20,7 +20,6 @@
 package meta
 
 import (
-	"context"
 	"fmt"
 	"sync"
 	"syscall"
@@ -299,1718 +298,459 @@ func testQuota(t *testing.T, m Meta) {
 	})
 }
 
-// TestQuotaEdgeCases
-func TestQuotaEdgeCases(t *testing.T) {
-	m := &baseMeta{}
-
-	m.userQuotas = make(map[uint64]*Quota)
-	m.groupQuotas = make(map[uint64]*Quota)
-	m.quotaMu = sync.RWMutex{}
-
-	m.setFormat(&Format{
-		UserGroupQuota: true,
-	})
-
-	fileOwnerUid := uint32(1001)
-	fileOwnerGid := uint32(2001)
-	operatorUid := uint32(1002)
-	operatorGid := uint32(2002)
-
-	t.Log("Testing inodes-only quota limit...")
-	m.userQuotas[uint64(fileOwnerUid)] = &Quota{MaxSpace: 0, MaxInodes: 3}
-	m.groupQuotas[uint64(fileOwnerGid)] = &Quota{MaxSpace: 0, MaxInodes: 5}
-
-	operatorCtx := &testContext{Context: context.Background(), uid: operatorUid, gid: operatorGid}
-
-	if err := m.checkQuota(operatorCtx, 10*1024*1024, 0, fileOwnerUid, fileOwnerGid); err != 0 {
-		t.Fatalf("checkQuota should pass for large space usage (no space limit), got: %s", err)
-	}
-
-	if err := m.checkQuota(operatorCtx, 0, 4, fileOwnerUid, fileOwnerGid); err != syscall.EDQUOT {
-		t.Fatalf("checkQuota should fail with EDQUOT when exceeding inodes limit, got: %s", err)
-	}
-
-	t.Log("Testing space-only quota limit...")
-	m.userQuotas[uint64(fileOwnerUid)] = &Quota{MaxSpace: 1024 * 1024, MaxInodes: 0}
-	m.groupQuotas[uint64(fileOwnerGid)] = &Quota{MaxSpace: 2 * 1024 * 1024, MaxInodes: 0}
-
-	if err := m.checkQuota(operatorCtx, 0, 100, fileOwnerUid, fileOwnerGid); err != 0 {
-		t.Fatalf("checkQuota should pass for large inodes usage (no inodes limit), got: %s", err)
-	}
-
-	if err := m.checkQuota(operatorCtx, 2*1024*1024, 0, fileOwnerUid, fileOwnerGid); err != syscall.EDQUOT {
-		t.Fatalf("checkQuota should fail with EDQUOT when exceeding space limit, got: %s", err)
-	}
-
-	t.Log("Testing mixed quota limits...")
-	m.userQuotas[uint64(fileOwnerUid)] = &Quota{MaxSpace: 0, MaxInodes: 2}
-	m.groupQuotas[uint64(fileOwnerGid)] = &Quota{MaxSpace: 1024 * 1024, MaxInodes: 0}
-
-	if err := m.checkQuota(operatorCtx, 512*1024, 3, fileOwnerUid, fileOwnerGid); err != syscall.EDQUOT {
-		t.Fatalf("checkQuota should fail with EDQUOT when exceeding user inodes limit, got: %s", err)
-	}
-
-	if err := m.checkQuota(operatorCtx, 2*1024*1024, 1, fileOwnerUid, fileOwnerGid); err != syscall.EDQUOT {
-		t.Fatalf("checkQuota should fail with EDQUOT when exceeding group space limit, got: %s", err)
-	}
-
-	if err := m.checkQuota(operatorCtx, 512*1024, 1, fileOwnerUid, fileOwnerGid); err != 0 {
-		t.Fatalf("checkQuota should pass when within both limits, got: %s", err)
-	}
-}
-
-// TestCheckQuotaFileOwner
-func TestCheckQuotaFileOwner(t *testing.T) {
-	m := &baseMeta{}
-
-	m.userQuotas = make(map[uint64]*Quota)
-	m.groupQuotas = make(map[uint64]*Quota)
-	m.quotaMu = sync.RWMutex{}
-
-	m.setFormat(&Format{
-		UserGroupQuota: true,
-	})
-
-	fileOwnerUid := uint32(1001)
-	fileOwnerGid := uint32(2001)
-	operatorUid := uint32(1002)
-	operatorGid := uint32(2002)
-
-	m.userQuotas[uint64(fileOwnerUid)] = &Quota{MaxSpace: 1 << 20, MaxInodes: 5}
-	m.groupQuotas[uint64(fileOwnerGid)] = &Quota{MaxSpace: 2 << 20, MaxInodes: 10}
-
-	operatorCtx := &testContext{Context: context.Background(), uid: operatorUid, gid: operatorGid}
-
-	if err := m.checkQuota(operatorCtx, 1024, 1, fileOwnerUid, fileOwnerGid); err != 0 {
-		t.Fatalf("checkQuota should pass for file owner's quota, got: %s", err)
-	}
-
-	if err := m.checkQuota(operatorCtx, 2<<20, 1, fileOwnerUid, fileOwnerGid); err != syscall.EDQUOT {
-		t.Fatalf("checkQuota should fail with EDQUOT when exceeding file owner's user quota, got: %s", err)
-	}
-
-	if err := m.checkQuota(operatorCtx, 1024, 15, fileOwnerUid, fileOwnerGid); err != syscall.EDQUOT {
-		t.Fatalf("checkQuota should fail with EDQUOT when exceeding file owner's group quota, got: %s", err)
-	}
-
-	m.userQuotas[uint64(fileOwnerUid)] = &Quota{MaxSpace: 0, MaxInodes: 0}
-	if err := m.checkQuota(operatorCtx, 1, 1, fileOwnerUid, fileOwnerGid); err != 0 {
-		t.Fatalf("checkQuota should pass when quota is zero (unlimited), got: %s", err)
-	}
-
-	delete(m.userQuotas, uint64(fileOwnerUid))
-	delete(m.groupQuotas, uint64(fileOwnerGid))
-	if err := m.checkQuota(operatorCtx, 1024, 1, fileOwnerUid, fileOwnerGid); err != 0 {
-		t.Fatalf("checkQuota should pass when no quota limits, got: %s", err)
-	}
-}
-
-// testCheckQuotaFileOwnerSimple
-func testCheckQuotaFileOwnerSimple(t *testing.T, m Meta) {
-	ctx := Background()
-	parent := RootInode
-
-	fileOwnerUid := uint32(1001)
-	fileOwnerGid := uint32(1001)
-	operatorUid := uint32(1002)
-	operatorGid := uint32(1002)
-
-	format := m.getBase().getFormat()
-	format.UserGroupQuota = true
-
-	if err := m.HandleQuota(ctx, QuotaSet, fmt.Sprintf("%d", fileOwnerUid), UserQuotaType, map[string]*Quota{fmt.Sprintf("%d", fileOwnerUid): {MaxSpace: 4096, MaxInodes: 5}}, false, false, false); err != nil {
-		t.Fatalf("HandleQuota set user quota: %s", err)
-	}
-	m.getBase().loadQuotas()
-
-	var fileInode Ino
-	var attr Attr
-	if st := m.Create(ctx, parent, "testfile", 0644, 0, 0, &fileInode, &attr); st != 0 {
-		t.Fatalf("Create testfile: %s", st)
-	}
-	if st := m.SetAttr(ctx, fileInode, SetAttrUID|SetAttrGID, 0, &Attr{Uid: fileOwnerUid, Gid: fileOwnerGid}); st != 0 {
-		t.Fatalf("SetAttr UID and GID: %s", st)
-	}
-
-	var sliceId uint64
-	if st := m.NewSlice(ctx, &sliceId); st != 0 {
-		t.Fatalf("NewSlice: %s", st)
-	}
-	slice := Slice{Id: sliceId, Size: 4096, Len: 4096}
-	operatorCtx := &testContext{Context: context.Background(), uid: operatorUid, gid: operatorGid}
-
-	if st := m.Write(operatorCtx, fileInode, 0, 0, slice, time.Now()); st != 0 {
-		t.Fatalf("First write should succeed: %s", st)
-	}
-
-	var sliceId2 uint64
-	if st := m.NewSlice(ctx, &sliceId2); st != 0 {
-		t.Fatalf("NewSlice for second write: %s", st)
-	}
-	slice2 := Slice{Id: sliceId2, Size: 4096, Len: 4096}
-	if st := m.Write(operatorCtx, fileInode, 1, 0, slice2, time.Now()); st != syscall.EDQUOT {
-		t.Fatalf("Second write should fail with EDQUOT, got: %s", st)
-	}
-
-	m.CloseSession()
-}
-
-// testQuotaEdgeCases
-func testQuotaEdgeCases(t *testing.T, m Meta) {
-	ctx := Background()
-
-	fileOwnerUid := uint32(1001)
-	fileOwnerGid := uint32(1001)
-	operatorUid := uint32(1002)
-	operatorGid := uint32(2002)
-
-	format := m.getBase().getFormat()
-	format.UserGroupQuota = true
-
-	t.Log("Testing inodes-only quota limit...")
-	if err := m.HandleQuota(ctx, QuotaSet, fmt.Sprintf("%d", fileOwnerUid), UserQuotaType, map[string]*Quota{fmt.Sprintf("%d", fileOwnerUid): {MaxSpace: 0, MaxInodes: 2}}, false, false, false); err != nil {
-		t.Fatalf("HandleQuota set inodes-only quota: %s", err)
-	}
-	m.getBase().loadQuotas()
-
-	operatorCtx := &testContext{Context: context.Background(), uid: operatorUid, gid: operatorGid}
-
-	if err := m.getBase().checkQuota(operatorCtx, 10*1024*1024, 0, fileOwnerUid, fileOwnerGid); err != 0 {
-		t.Fatalf("checkQuota should pass for large space usage (no space limit), got: %s", err)
-	}
-
-	if err := m.getBase().checkQuota(operatorCtx, 0, 3, fileOwnerUid, fileOwnerGid); err != syscall.EDQUOT {
-		t.Fatalf("checkQuota should fail with EDQUOT when exceeding inodes limit, got: %s", err)
-	}
-
-	t.Log("Testing space-only quota limit...")
-	if err := m.HandleQuota(ctx, QuotaSet, fmt.Sprintf("%d", fileOwnerUid), UserQuotaType, map[string]*Quota{fmt.Sprintf("%d", fileOwnerUid): {MaxSpace: 1024 * 1024, MaxInodes: 0}}, false, false, false); err != nil {
-		t.Fatalf("HandleQuota set space-only quota: %s", err)
-	}
-	m.getBase().loadQuotas()
-
-	if err := m.getBase().checkQuota(operatorCtx, 0, 100, fileOwnerUid, fileOwnerGid); err != 0 {
-		t.Fatalf("checkQuota should pass for large inodes usage (no inodes limit), got: %s", err)
-	}
-
-	if err := m.getBase().checkQuota(operatorCtx, 2*1024*1024, 0, fileOwnerUid, fileOwnerGid); err != syscall.EDQUOT {
-		t.Fatalf("checkQuota should fail with EDQUOT when exceeding space limit, got: %s", err)
-	}
-}
-
-// testQuotaEdgeCasesComplex
-func testQuotaEdgeCasesComplex(t *testing.T, m Meta) {
-	ctx := Background()
-	parent := RootInode
-
-	fileOwnerUid := uint32(1001)
-	fileOwnerGid := uint32(1001)
-	operatorUid := uint32(1002)
-	operatorGid := uint32(1002)
-
-	format := m.getBase().getFormat()
-	format.UserGroupQuota = true
-
-	t.Log("Testing inodes-only quota limit...")
-	if err := m.HandleQuota(ctx, QuotaSet, fmt.Sprintf("%d", fileOwnerUid), UserQuotaType, map[string]*Quota{fmt.Sprintf("%d", fileOwnerUid): {MaxSpace: 0, MaxInodes: 2}}, false, false, false); err != nil {
-		t.Fatalf("HandleQuota set inodes-only quota: %s", err)
-	}
-	m.getBase().loadQuotas()
-
-	var fileInode Ino
-	var attr Attr
-	if st := m.Create(ctx, parent, "testfile_inodes", 0644, 0, 0, &fileInode, &attr); st != 0 {
-		t.Fatalf("Create testfile_inodes: %s", st)
-	}
-	if st := m.SetAttr(ctx, fileInode, SetAttrUID|SetAttrGID, 0, &Attr{Uid: fileOwnerUid, Gid: fileOwnerGid}); st != 0 {
-		t.Fatalf("SetAttr UID and GID: %s", st)
-	}
-
-	operatorCtx := &testContext{Context: context.Background(), uid: operatorUid, gid: operatorGid}
-	for i := 0; i < 5; i++ {
-		var sliceId uint64
-		if st := m.NewSlice(ctx, &sliceId); st != 0 {
-			t.Fatalf("NewSlice %d: %s", i, st)
-		}
-		slice := Slice{Id: sliceId, Size: 1024 * 1024, Len: 1024 * 1024}
-		if st := m.Write(operatorCtx, fileInode, uint32(i), uint32(i*1024*1024), slice, time.Now()); st != 0 {
-			t.Fatalf("Write %d should succeed (no space limit), got: %s", i, st)
-		}
-	}
-
-	var newFileInode Ino
-	if st := m.Create(ctx, parent, "testfile_inodes2", 0644, 0, 0, &newFileInode, &attr); st != syscall.EDQUOT {
-		t.Fatalf("Create should fail with EDQUOT (inodes limit exceeded), got: %s", st)
-	}
-
-	t.Log("Testing space-only quota limit...")
-	if err := m.HandleQuota(ctx, QuotaSet, fmt.Sprintf("%d", fileOwnerUid), UserQuotaType, map[string]*Quota{fmt.Sprintf("%d", fileOwnerUid): {MaxSpace: 1024 * 1024, MaxInodes: 0}}, false, false, false); err != nil {
-		t.Fatalf("HandleQuota set space-only quota: %s", err)
-	}
-	m.getBase().loadQuotas()
-
-	if st := m.Create(ctx, parent, "testfile_space", 0644, 0, 0, &fileInode, &attr); st != 0 {
-		t.Fatalf("Create testfile_space: %s", st)
-	}
-	if st := m.SetAttr(ctx, fileInode, SetAttrUID|SetAttrGID, 0, &Attr{Uid: fileOwnerUid, Gid: fileOwnerGid}); st != 0 {
-		t.Fatalf("SetAttr UID and GID: %s", st)
-	}
-
-	for i := 0; i < 10; i++ {
-		var newFileInode Ino
-		if st := m.Create(ctx, parent, fmt.Sprintf("testfile_space_%d", i), 0644, 0, 0, &newFileInode, &attr); st != 0 {
-			t.Fatalf("Create file %d should succeed (no inodes limit), got: %s", i, st)
-		}
-		if st := m.SetAttr(ctx, newFileInode, SetAttrUID|SetAttrGID, 0, &Attr{Uid: fileOwnerUid, Gid: fileOwnerGid}); st != 0 {
-			t.Fatalf("SetAttr UID and GID for file %d: %s", i, st)
-		}
-	}
-
-	var sliceId uint64
-	if st := m.NewSlice(ctx, &sliceId); st != 0 {
-		t.Fatalf("NewSlice for space test: %s", st)
-	}
-	slice := Slice{Id: sliceId, Size: 2 * 1024 * 1024, Len: 2 * 1024 * 1024}
-	if st := m.Write(operatorCtx, fileInode, 0, 0, slice, time.Now()); st != syscall.EDQUOT {
-		t.Fatalf("Write should fail with EDQUOT (space limit exceeded), got: %s", st)
-	}
-}
-
-func testCheckQuotaFileOwner(t *testing.T, m Meta) {
-	if err := m.NewSession(true); err != nil {
-		t.Fatalf("New session: %s", err)
-	}
-	defer m.CloseSession()
-	ctx := Background()
-	var parent Ino
-	var attr Attr
-
-	if st := m.Mkdir(ctx, RootInode, "checkquota", 0755, 0, 0, &parent, &attr); st != 0 {
-		t.Fatalf("Mkdir checkquota: %s", st)
-	}
-
-	fileOwnerUid := uint32(1001)
-	fileOwnerGid := uint32(2001)
-	operatorUid := uint32(1002)
-	operatorGid := uint32(2002)
-
-	t.Run("FileOwnerQuotaCheck", func(t *testing.T) {
-		if err := m.HandleQuota(ctx, QuotaSet, fmt.Sprintf("%d", fileOwnerUid), UserQuotaType, map[string]*Quota{fmt.Sprintf("%d", fileOwnerUid): {MaxSpace: 1 << 20, MaxInodes: 5}}, false, false, false); err != nil {
-			t.Fatalf("HandleQuota set user quota for file owner uid %d: %s", fileOwnerUid, err)
-		}
-		if err := m.HandleQuota(ctx, QuotaSet, fmt.Sprintf("%d", fileOwnerGid), GroupQuotaType, map[string]*Quota{fmt.Sprintf("%d", fileOwnerGid): {MaxSpace: 2 << 20, MaxInodes: 10}}, false, false, false); err != nil {
-			t.Fatalf("HandleQuota set group quota for file owner gid %d: %s", fileOwnerGid, err)
-		}
-		m.getBase().loadQuotas()
-
-		var fileInode Ino
-		if st := m.Create(ctx, parent, "ownerfile", 0644, 0, 0, &fileInode, &attr); st != 0 {
-			t.Fatalf("Create ownerfile: %s", st)
-		}
-		if st := m.SetAttr(ctx, fileInode, SetAttrUID|SetAttrGID, 0, &Attr{Uid: fileOwnerUid, Gid: fileOwnerGid}); st != 0 {
-			t.Fatalf("SetAttr UID and GID for ownerfile: %s", st)
-		}
-
-		var checkAttr Attr
-		if st := m.GetAttr(ctx, fileInode, &checkAttr); st != 0 {
-			t.Fatalf("GetAttr for ownerfile: %s", st)
-		}
-		if checkAttr.Uid != fileOwnerUid || checkAttr.Gid != fileOwnerGid {
-			t.Fatalf("File owner not set correctly: expected uid=%d gid=%d, got uid=%d gid=%d",
-				fileOwnerUid, fileOwnerGid, checkAttr.Uid, checkAttr.Gid)
-		}
-
-		var sliceId uint64
-		if st := m.NewSlice(ctx, &sliceId); st != 0 {
-			t.Fatalf("NewSlice: %s", st)
-		}
-		testSlice := Slice{Id: sliceId, Size: 1024, Len: 1024}
-
-		operatorCtx := &testContext{Context: context.Background(), uid: operatorUid, gid: operatorGid}
-		if st := m.Write(operatorCtx, fileInode, 0, 0, testSlice, time.Now()); st != 0 {
-			t.Fatalf("Write to ownerfile by different user: %s", st)
-		}
-
-		qs := make(map[string]*Quota)
-		if err := m.HandleQuota(ctx, QuotaGet, fmt.Sprintf("%d", fileOwnerUid), UserQuotaType, qs, false, false, false); err != nil {
-			t.Fatalf("HandleQuota get user quota: %s", err)
-		}
-		if q := qs[fmt.Sprintf("%d", fileOwnerUid)]; q.UsedSpace < 1024 {
-			t.Fatalf("User quota used space should be >= 1024, got %d", q.UsedSpace)
-		}
-
-		qs = make(map[string]*Quota)
-		if err := m.HandleQuota(ctx, QuotaGet, fmt.Sprintf("%d", fileOwnerGid), GroupQuotaType, qs, false, false, false); err != nil {
-			t.Fatalf("HandleQuota get group quota: %s", err)
-		}
-		if q := qs[fmt.Sprintf("%d", fileOwnerGid)]; q.UsedSpace < 1024 {
-			t.Fatalf("Group quota used space should be >= 1024, got %d", q.UsedSpace)
-		}
-	})
-
-	t.Run("QuotaExceededByFileOwner", func(t *testing.T) {
-		if err := m.HandleQuota(ctx, QuotaSet, fmt.Sprintf("%d", fileOwnerUid), UserQuotaType, map[string]*Quota{fmt.Sprintf("%d", fileOwnerUid): {MaxSpace: 1024, MaxInodes: 2}}, false, false, false); err != nil {
-			t.Fatalf("HandleQuota set strict user quota: %s", err)
-		}
-		m.getBase().loadQuotas()
-
-		var newFileInode Ino
-		if st := m.Create(ctx, parent, "strictfile", 0644, 0, 0, &newFileInode, &attr); st != 0 {
-			t.Fatalf("Create strictfile: %s", st)
-		}
-		if st := m.SetAttr(ctx, newFileInode, SetAttrUID|SetAttrGID, 0, &Attr{Uid: fileOwnerUid, Gid: fileOwnerGid}); st != 0 {
-			t.Fatalf("SetAttr UID and GID for strictfile: %s", st)
-		}
-
-		var smallSliceId uint64
-		if st := m.NewSlice(ctx, &smallSliceId); st != 0 {
-			t.Fatalf("NewSlice for small data: %s", st)
-		}
-		smallSlice := Slice{Id: smallSliceId, Size: 512, Len: 512}
-		operatorCtx := &testContext{Context: context.Background(), uid: operatorUid, gid: operatorGid}
-		if st := m.Write(operatorCtx, newFileInode, 0, 0, smallSlice, time.Now()); st != 0 {
-			t.Fatalf("Write small data: %s", st)
-		}
-
-		var largeSliceId uint64
-		if st := m.NewSlice(ctx, &largeSliceId); st != 0 {
-			t.Fatalf("NewSlice for large data: %s", st)
-		}
-		largeSlice := Slice{Id: largeSliceId, Size: 1024, Len: 1024}
-		if st := m.Write(operatorCtx, newFileInode, 0, 512, largeSlice, time.Now()); st != syscall.EDQUOT {
-			t.Fatalf("Write should fail with EDQUOT when exceeding file owner's quota, got: %s", st)
-		}
-	})
-
-	t.Run("TruncateQuotaCheck", func(t *testing.T) {
-		if err := m.HandleQuota(ctx, QuotaSet, fmt.Sprintf("%d", fileOwnerUid), UserQuotaType, map[string]*Quota{fmt.Sprintf("%d", fileOwnerUid): {MaxSpace: 1 << 20, MaxInodes: 10}}, false, false, false); err != nil {
-			t.Fatalf("HandleQuota reset user quota: %s", err)
-		}
-		m.getBase().loadQuotas()
-
-		var truncFileInode Ino
-		if st := m.Create(ctx, parent, "truncfile", 0644, 0, 0, &truncFileInode, &attr); st != 0 {
-			t.Fatalf("Create truncfile: %s", st)
-		}
-		if st := m.SetAttr(ctx, truncFileInode, SetAttrUID|SetAttrGID, 0, &Attr{Uid: fileOwnerUid, Gid: fileOwnerGid}); st != 0 {
-			t.Fatalf("SetAttr UID and GID for truncfile: %s", st)
-		}
-
-		var initialSliceId uint64
-		if st := m.NewSlice(ctx, &initialSliceId); st != 0 {
-			t.Fatalf("NewSlice for initial data: %s", st)
-		}
-		initialSlice := Slice{Id: initialSliceId, Size: 512, Len: 512}
-		operatorCtx := &testContext{Context: context.Background(), uid: operatorUid, gid: operatorGid}
-		if st := m.Write(operatorCtx, truncFileInode, 0, 0, initialSlice, time.Now()); st != 0 {
-			t.Fatalf("Initial write to truncfile: %s", st)
-		}
-
-		fileOwnerCtx := &testContext{Context: context.Background(), uid: fileOwnerUid, gid: fileOwnerGid}
-		if st := m.Truncate(fileOwnerCtx, truncFileInode, 0, 1024, &attr, false); st != 0 {
-			t.Fatalf("Truncate truncfile by file owner: %s", st)
-		}
-
-		if attr.Length != 1024 {
-			t.Fatalf("Truncate failed: expected length 1024, got %d", attr.Length)
-		}
-	})
-
-	t.Run("MknodQuotaCheck", func(t *testing.T) {
-		if err := m.HandleQuota(ctx, QuotaSet, fmt.Sprintf("%d", fileOwnerUid), UserQuotaType, map[string]*Quota{fmt.Sprintf("%d", fileOwnerUid): {MaxSpace: 1 << 20, MaxInodes: 10}}, false, false, false); err != nil {
-			t.Fatalf("HandleQuota reset user quota: %s", err)
-		}
-		m.getBase().loadQuotas()
-
-		operatorCtx := &testContext{Context: context.Background(), uid: operatorUid, gid: operatorGid}
-		var deviceInode Ino
-		if st := m.Mknod(operatorCtx, parent, "device", TypeFile, 0644, 0, 0, "", &deviceInode, &attr); st != 0 {
-			t.Fatalf("Mknod device by operator: %s", st)
-		}
-
-		if attr.Uid != operatorUid || attr.Gid != operatorGid {
-			t.Fatalf("Mknod file owner should be operator: expected uid=%d gid=%d, got uid=%d gid=%d",
-				operatorUid, operatorGid, attr.Uid, attr.Gid)
-		}
-
-		m.Unlink(ctx, parent, "device")
-	})
-
-	t.Run("CloneQuotaCheck", func(t *testing.T) {
-		if err := m.HandleQuota(ctx, QuotaSet, fmt.Sprintf("%d", fileOwnerUid), UserQuotaType, map[string]*Quota{fmt.Sprintf("%d", fileOwnerUid): {MaxSpace: 1 << 20, MaxInodes: 10}}, false, false, false); err != nil {
-			t.Fatalf("HandleQuota reset user quota: %s", err)
-		}
-		m.getBase().loadQuotas()
-
-		var srcInode Ino
-		if st := m.Create(ctx, parent, "srcfile", 0644, 0, 0, &srcInode, &attr); st != 0 {
-			t.Fatalf("Create srcfile: %s", st)
-		}
-		if st := m.SetAttr(ctx, srcInode, SetAttrUID|SetAttrGID, 0, &Attr{Uid: fileOwnerUid, Gid: fileOwnerGid}); st != 0 {
-			t.Fatalf("SetAttr UID and GID for srcfile: %s", st)
-		}
-
-		operatorCtx := &testContext{Context: context.Background(), uid: operatorUid, gid: operatorGid}
-		var count, total uint64
-		if st := m.Clone(operatorCtx, parent, srcInode, parent, "clonefile", 0, 0, 4, &count, &total); st != 0 {
-			t.Fatalf("Clone srcfile by operator: %s", st)
-		}
-
-		var cloneInode Ino
-		var cloneAttr Attr
-		if st := m.Lookup(ctx, parent, "clonefile", &cloneInode, &cloneAttr, false); st != 0 {
-			t.Fatalf("Lookup clonefile: %s", st)
-		}
-		if cloneAttr.Uid != operatorUid || cloneAttr.Gid != operatorGid {
-			t.Fatalf("Clone file owner should be operator: expected uid=%d gid=%d, got uid=%d gid=%d",
-				operatorUid, operatorGid, cloneAttr.Uid, cloneAttr.Gid)
-		}
-
-		m.Unlink(ctx, parent, "srcfile")
-		m.Unlink(ctx, parent, "clonefile")
-	})
-
-	t.Run("CrossUserOperations", func(t *testing.T) {
-		if err := m.HandleQuota(ctx, QuotaSet, fmt.Sprintf("%d", fileOwnerUid), UserQuotaType, map[string]*Quota{fmt.Sprintf("%d", fileOwnerUid): {MaxSpace: 1 << 20, MaxInodes: 10}}, false, false, false); err != nil {
-			t.Fatalf("HandleQuota set file owner quota: %s", err)
-		}
-		if err := m.HandleQuota(ctx, QuotaSet, fmt.Sprintf("%d", operatorUid), UserQuotaType, map[string]*Quota{fmt.Sprintf("%d", operatorUid): {MaxSpace: 512, MaxInodes: 2}}, false, false, false); err != nil {
-			t.Fatalf("HandleQuota set operator quota: %s", err)
-		}
-		m.getBase().loadQuotas()
-
-		var crossFileInode Ino
-		if st := m.Create(ctx, parent, "crossfile", 0644, 0, 0, &crossFileInode, &attr); st != 0 {
-			t.Fatalf("Create crossfile: %s", st)
-		}
-		if st := m.SetAttr(ctx, crossFileInode, SetAttrUID|SetAttrGID, 0, &Attr{Uid: fileOwnerUid, Gid: fileOwnerGid}); st != 0 {
-			t.Fatalf("SetAttr UID and GID for crossfile: %s", st)
-		}
-
-		var crossSliceId uint64
-		if st := m.NewSlice(ctx, &crossSliceId); st != 0 {
-			t.Fatalf("NewSlice for cross data: %s", st)
-		}
-		crossSlice := Slice{Id: crossSliceId, Size: 1024, Len: 1024}
-		operatorCtx := &testContext{Context: context.Background(), uid: operatorUid, gid: operatorGid}
-		if st := m.Write(operatorCtx, crossFileInode, 0, 0, crossSlice, time.Now()); st != 0 {
-			t.Fatalf("Write to crossfile by operator: %s", st)
-		}
-
-		qs := make(map[string]*Quota)
-		if err := m.HandleQuota(ctx, QuotaGet, fmt.Sprintf("%d", fileOwnerUid), UserQuotaType, qs, false, false, false); err != nil {
-			t.Fatalf("HandleQuota get file owner quota: %s", err)
-		}
-		if q := qs[fmt.Sprintf("%d", fileOwnerUid)]; q.UsedSpace < 1024 {
-			t.Fatalf("File owner quota should be used: expected >= 1024, got %d", q.UsedSpace)
-		}
-
-		qs = make(map[string]*Quota)
-		if err := m.HandleQuota(ctx, QuotaGet, fmt.Sprintf("%d", operatorUid), UserQuotaType, qs, false, false, false); err != nil {
-			t.Fatalf("HandleQuota get operator quota: %s", err)
-		}
-		if q := qs[fmt.Sprintf("%d", operatorUid)]; q.UsedSpace > 0 {
-			t.Fatalf("Operator quota should not be used for file owner's file: got %d", q.UsedSpace)
-		}
-
-		m.Unlink(ctx, parent, "crossfile")
-	})
-
-	t.Run("EdgeCases", func(t *testing.T) {
-		if err := m.HandleQuota(ctx, QuotaSet, fmt.Sprintf("%d", fileOwnerUid), UserQuotaType, map[string]*Quota{fmt.Sprintf("%d", fileOwnerUid): {MaxSpace: 0, MaxInodes: 0}}, false, false, false); err != nil {
-			t.Fatalf("HandleQuota set zero quota: %s", err)
-		}
-		m.getBase().loadQuotas()
-
-		var edgeFileInode Ino
-		if st := m.Create(ctx, parent, "edgefile", 0644, 0, 0, &edgeFileInode, &attr); st != 0 {
-			t.Fatalf("Create edgefile: %s", st)
-		}
-		if st := m.SetAttr(ctx, edgeFileInode, SetAttrUID|SetAttrGID, 0, &Attr{Uid: fileOwnerUid, Gid: fileOwnerGid}); st != 0 {
-			t.Fatalf("SetAttr UID and GID for edgefile: %s", st)
-		}
-
-		var edgeSliceId uint64
-		if st := m.NewSlice(ctx, &edgeSliceId); st != 0 {
-			t.Fatalf("NewSlice for edge data: %s", st)
-		}
-		edgeSlice := Slice{Id: edgeSliceId, Size: 1, Len: 1}
-		operatorCtx := &testContext{Context: context.Background(), uid: operatorUid, gid: operatorGid}
-		if st := m.Write(operatorCtx, edgeFileInode, 0, 0, edgeSlice, time.Now()); st != syscall.EDQUOT {
-			t.Fatalf("Write should fail with EDQUOT when quota is zero, got: %s", st)
-		}
-
-		m.Unlink(ctx, parent, "edgefile")
-	})
-
-	m.Unlink(ctx, parent, "ownerfile")
-	m.Unlink(ctx, parent, "strictfile")
-	m.Unlink(ctx, parent, "truncfile")
-}
-
-// testContext
-type testContext struct {
-	context.Context
-	uid uint32
-	gid uint32
-}
-
-func (c *testContext) Uid() uint32                        { return c.uid }
-func (c *testContext) Gid() uint32                        { return c.gid }
-func (c *testContext) Gids() []uint32                     { return []uint32{c.gid} }
-func (c *testContext) Pid() uint32                        { return 0 }
-func (c *testContext) WithValue(k, v interface{}) Context { return c }
-func (c *testContext) Cancel()                            {}
-func (c *testContext) Canceled() bool                     { return false }
-func (c *testContext) CheckPermission() bool              { return true }
-
-func cleanupQuotaTest(ctx Context, m Meta, parent Ino, uid, gid uint32) {
-	for i := 0; i < 3; i++ {
-		filename := fmt.Sprintf("testfile%d", i)
-		m.Unlink(ctx, parent, filename)
-	}
-	for i := 0; i < 2; i++ {
-		filename := fmt.Sprintf("writefile%d", i)
-		m.Unlink(ctx, parent, filename)
-	}
-	for i := 0; i < 4; i++ {
-		filename := fmt.Sprintf("groupfile%d", i)
-		m.Unlink(ctx, parent, filename)
-	}
-
-	m.Unlink(ctx, parent, "userfile")
-	m.Unlink(ctx, parent, "groupfile")
-	m.Unlink(ctx, parent, "hardlink")
-	m.Rmdir(ctx, RootInode, "ugquota")
-
-	m.HandleQuota(ctx, QuotaDel, fmt.Sprintf("%d", uid), UserQuotaType, nil, false, false, false)
-	m.HandleQuota(ctx, QuotaDel, fmt.Sprintf("%d", gid), GroupQuotaType, nil, false, false, false)
-	m.HandleQuota(ctx, QuotaDel, "/path1", DirQuotaType, nil, false, false, false)
-	m.HandleQuota(ctx, QuotaDel, "/path2", DirQuotaType, nil, false, false, false)
-	for i := 0; i < 5; i++ {
-		testUid := uint32(3000 + i)
-		m.HandleQuota(ctx, QuotaDel, fmt.Sprintf("%d", testUid), UserQuotaType, nil, false, false, false)
-	}
-}
-
-func testBasicQuotaOperations(t *testing.T, m Meta, ctx Context, uid, gid uint32) {
-	if err := m.HandleQuota(ctx, QuotaSet, fmt.Sprintf("%d", uid), UserQuotaType, map[string]*Quota{fmt.Sprintf("%d", uid): {MaxSpace: 1 << 30, MaxInodes: 10}}, false, false, false); err != nil {
-		t.Fatalf("HandleQuota set user quota for uid %d: %s", uid, err)
-	}
-	m.getBase().loadQuotas()
-
-	if err := m.HandleQuota(ctx, QuotaSet, fmt.Sprintf("%d", gid), GroupQuotaType, map[string]*Quota{fmt.Sprintf("%d", gid): {MaxSpace: 2 << 30, MaxInodes: 20}}, false, false, false); err != nil {
-		t.Fatalf("HandleQuota set group quota for gid %d: %s", gid, err)
-	}
-	m.getBase().loadQuotas()
-
-	qs := make(map[string]*Quota)
-	if err := m.HandleQuota(ctx, QuotaGet, fmt.Sprintf("%d", uid), UserQuotaType, qs, false, false, false); err != nil {
-		t.Fatalf("HandleQuota get user quota for uid %d: %s", uid, err)
-	} else if q := qs[fmt.Sprintf("%d", uid)]; q.MaxSpace != 1<<30 || q.MaxInodes != 10 {
-		t.Fatalf("HandleQuota get user quota for uid %d: bad result %+v", uid, q)
-	}
-
-	qs = make(map[string]*Quota)
-	if err := m.HandleQuota(ctx, QuotaGet, fmt.Sprintf("%d", gid), GroupQuotaType, qs, false, false, false); err != nil {
-		t.Fatalf("HandleQuota get group quota for gid %d: %s", gid, err)
-	} else if q := qs[fmt.Sprintf("%d", gid)]; q.MaxSpace != 2<<30 || q.MaxInodes != 20 {
-		t.Fatalf("HandleQuota get group quota for gid %d: bad result %+v", gid, q)
-	}
-
-	qs = make(map[string]*Quota)
-	if err := m.HandleQuota(ctx, QuotaCheck, "", UserQuotaType, qs, false, false, false); err != nil {
-		t.Fatalf("HandleQuota check: %s", err)
-	}
-	if q := qs[fmt.Sprintf("uid:%d", uid)]; q == nil || q.MaxInodes != 10 {
-		t.Fatalf("HandleQuota check user quota for uid %d: %+v", uid, q)
-	}
-	if q := qs[fmt.Sprintf("gid:%d", gid)]; q == nil || q.MaxInodes != 20 {
-		t.Fatalf("HandleQuota check group quota for gid %d: %+v", gid, q)
-	}
-
-	t.Run("CheckSingleID", func(t *testing.T) {
-		for _, tt := range []struct {
-			qtype uint32
-			id    uint32
-			key   string
-		}{
-			{UserQuotaType, uid, fmt.Sprintf("uid:%d", uid)},
-			{GroupQuotaType, gid, fmt.Sprintf("gid:%d", gid)},
-		} {
-			result := make(map[string]*Quota)
-			require.NoError(t, m.HandleQuota(ctx, QuotaCheck, fmt.Sprint(tt.id), tt.qtype, result, false, false, false))
-			require.Equal(t, map[string]*Quota{tt.key: qs[tt.key]}, result)
-		}
-
-		groupQuota := qs[fmt.Sprintf("gid:%d", gid)]
-		engine := m.getBase().en
-		t.Cleanup(func() {
-			_, err := engine.doSetQuota(ctx, GroupQuotaType, uint64(gid), groupQuota)
-			assert.NoError(t, err)
-		})
-		_, err := engine.doSetQuota(ctx, GroupQuotaType, uint64(gid), &Quota{
-			MaxSpace: -1, MaxInodes: -1, UsedSpace: -1, UsedInodes: groupQuota.UsedInodes + 1,
-		})
-		require.NoError(t, err)
-
-		require.NoError(t, m.HandleQuota(ctx, QuotaCheck, fmt.Sprint(uid), UserQuotaType, make(map[string]*Quota), false, false, false))
-		require.Error(t, m.HandleQuota(ctx, QuotaCheck, fmt.Sprint(gid), GroupQuotaType, make(map[string]*Quota), false, false, false))
-	})
-
-	qs = make(map[string]*Quota)
-	if err := m.HandleQuota(ctx, QuotaList, "", AllQuotaType, qs, false, false, false); err != nil {
-		t.Fatalf("HandleQuota list: %s", err)
-	} else {
-		if len(qs) < 2 {
-			t.Fatalf("HandleQuota list bad result: expected at least 2, got %d", len(qs))
-		}
-	}
-
-	if err := m.HandleQuota(ctx, QuotaDel, fmt.Sprintf("%d", uid), UserQuotaType, nil, false, false, false); err != nil {
-		t.Fatalf("HandleQuota del user quota for uid %d: %s", uid, err)
-	}
-
-	if err := m.HandleQuota(ctx, QuotaDel, fmt.Sprintf("%d", gid), GroupQuotaType, nil, false, false, false); err != nil {
-		t.Fatalf("HandleQuota del group quota for gid %d: %s", gid, err)
-	}
-
-	qs = make(map[string]*Quota)
-	if err := m.HandleQuota(ctx, QuotaList, "", AllQuotaType, qs, false, false, false); err != nil {
-		t.Fatalf("HandleQuota list after deletion: %s", err)
-	}
-
-	m.getBase().loadQuotas()
-}
-
-func testQuotaFileOperations(t *testing.T, m Meta, ctx Context, parent Ino, uid, gid uint32) {
-	var userInode Ino
-	var attr Attr
-	if st := m.Create(ctx, parent, "userfile", 0644, 0, 0, &userInode, &attr); st != 0 {
-		t.Fatalf("Create ugquota/userfile: %s", st)
-	}
-	if st := m.SetAttr(ctx, userInode, SetAttrUID|SetAttrGID, 0, &Attr{Uid: uid, Gid: gid}); st != 0 {
-		t.Fatalf("SetAttr UID and GID for userfile: %s", st)
-	}
-
-	var checkAttr Attr
-	if st := m.GetAttr(ctx, userInode, &checkAttr); st != 0 {
-		t.Fatalf("GetAttr for userfile: %s", st)
-	}
-	if checkAttr.Uid != uid {
-		t.Fatalf("SetAttr UID failed: expected %d, got %d", uid, checkAttr.Uid)
-	}
-	if checkAttr.Gid != gid {
-		t.Fatalf("SetAttr GID failed: expected %d, got %d", gid, checkAttr.Gid)
-	}
-
-	var groupInode Ino
-	if st := m.Create(ctx, parent, "groupfile", 0644, 0, 0, &groupInode, &attr); st != 0 {
-		t.Fatalf("Create ugquota/groupfile: %s", st)
-	}
-	if st := m.SetAttr(ctx, groupInode, SetAttrUID|SetAttrGID, 0, &Attr{Uid: uid, Gid: gid}); st != 0 {
-		t.Fatalf("SetAttr UID and GID for groupfile: %s", st)
-	}
-
-	m.FlushSession()
-	time.Sleep(time.Second * 2)
-
-	if err := m.HandleQuota(ctx, QuotaDel, fmt.Sprintf("%d", uid), UserQuotaType, nil, false, false, false); err != nil {
-		t.Logf("HandleQuota delete user quota (may not exist): %s", err)
-	}
-	if err := m.HandleQuota(ctx, QuotaSet, fmt.Sprintf("%d", uid), UserQuotaType, map[string]*Quota{fmt.Sprintf("%d", uid): {MaxSpace: 1 << 30, MaxInodes: 10}}, false, false, false); err != nil {
-		t.Fatalf("HandleQuota set user quota for uid %d: %s", uid, err)
-	}
-
-	qs := make(map[string]*Quota)
-	if err := m.HandleQuota(ctx, QuotaGet, fmt.Sprintf("%d", uid), UserQuotaType, qs, false, false, false); err != nil {
-		t.Fatalf("HandleQuota get user quota after file creation: %s", err)
-	} else if q := qs[fmt.Sprintf("%d", uid)]; q.UsedInodes < 1 {
-		t.Fatalf("HandleQuota get user quota: used inodes should be >= 1, got %d", q.UsedInodes)
-	}
-
-	if err := m.HandleQuota(ctx, QuotaDel, fmt.Sprintf("%d", gid), GroupQuotaType, nil, false, false, false); err != nil {
-		t.Logf("HandleQuota delete group quota (may not exist): %s", err)
-	}
-	if err := m.HandleQuota(ctx, QuotaSet, fmt.Sprintf("%d", gid), GroupQuotaType, map[string]*Quota{fmt.Sprintf("%d", gid): {MaxSpace: 2 << 30, MaxInodes: 20}}, false, false, false); err != nil {
-		t.Fatalf("HandleQuota set group quota for gid %d: %s", gid, err)
-	}
-
-	qs = make(map[string]*Quota)
-	if err := m.HandleQuota(ctx, QuotaGet, fmt.Sprintf("%d", uid), UserQuotaType, qs, false, false, false); err != nil {
-		t.Fatalf("HandleQuota get user quota after file creation: %s", err)
-	} else if q := qs[fmt.Sprintf("%d", uid)]; q.UsedInodes < 1 {
-		t.Fatalf("HandleQuota get user quota: used inodes should be >= 1, got %d", q.UsedInodes)
-	}
-
-	qs = make(map[string]*Quota)
-	if err := m.HandleQuota(ctx, QuotaGet, fmt.Sprintf("%d", gid), GroupQuotaType, qs, false, false, false); err != nil {
-		t.Fatalf("HandleQuota get group quota after file creation: %s", err)
-	} else if q := qs[fmt.Sprintf("%d", gid)]; q.UsedInodes < 1 {
-		t.Fatalf("HandleQuota get group quota: used inodes should be >= 1, got %d", q.UsedInodes)
-	}
-
-	m.getBase().doFlushQuotas()
-}
-
-func testQuotaErrorCases(t *testing.T, m Meta, ctx Context, uid, gid uint32) {
-	qs := make(map[string]*Quota)
-	if err := m.HandleQuota(ctx, 99, "", 0, qs, false, false, false); err == nil {
-		t.Fatalf("HandleQuota should fail for invalid command")
-	}
-
-	if err := m.HandleQuota(ctx, QuotaSet, fmt.Sprintf("%d", uid), UserQuotaType, map[string]*Quota{fmt.Sprintf("%d", uid): {MaxSpace: 0, MaxInodes: 10}}, false, false, false); err != nil {
-		t.Fatalf("HandleQuota set user quota with MaxSpace=0: %s", err)
-	}
-
-	if err := m.HandleQuota(ctx, QuotaSet, fmt.Sprintf("%d", gid), GroupQuotaType, map[string]*Quota{fmt.Sprintf("%d", gid): {MaxSpace: 1 << 30, MaxInodes: 0}}, false, false, false); err != nil {
-		t.Fatalf("HandleQuota set group quota with MaxInodes=0: %s", err)
-	}
-
-	if err := m.HandleQuota(ctx, QuotaSet, fmt.Sprintf("%d", uid), UserQuotaType, map[string]*Quota{fmt.Sprintf("%d", uid): {MaxSpace: 1 << 62, MaxInodes: 1 << 30}}, false, false, false); err != nil {
-		t.Fatalf("HandleQuota set user quota with large values: %s", err)
-	}
-
-	if err := m.HandleQuota(ctx, QuotaDel, fmt.Sprintf("%d", 9999), UserQuotaType, nil, false, false, false); err != nil {
-		t.Fatalf("HandleQuota del non-existent user quota should not fail: %s", err)
-	}
-
-	qs = make(map[string]*Quota)
-	if err := m.HandleQuota(ctx, QuotaGet, fmt.Sprintf("%d", 9999), UserQuotaType, qs, false, false, false); err != nil {
-		t.Fatalf("HandleQuota get non-existent user quota should not fail: %s", err)
-	}
-}
-
-func testQuotaConcurrentOperations(t *testing.T, m Meta, ctx Context) {
-	var wg sync.WaitGroup
-
-	for i := 0; i < 5; i++ {
-		wg.Add(1)
-		go func(id int) {
-			defer wg.Done()
-			testUid := uint32(3000 + id)
-			err := m.HandleQuota(ctx, QuotaSet, fmt.Sprintf("%d", testUid), UserQuotaType, map[string]*Quota{fmt.Sprintf("%d", testUid): {MaxSpace: 1 << 20, MaxInodes: 5}}, false, false, false)
-			if err != nil {
-				t.Errorf("Concurrent HandleQuota set user quota for uid %d: %s", testUid, err)
+func TestCheckQuota(t *testing.T) {
+	const uid, gid = 1001, 2001
+	operator := NewContext(0, 1002, []uint32{2002})
+	for _, tc := range []struct {
+		name          string
+		user, group   *Quota
+		space, inodes int64
+		want          syscall.Errno
+	}{
+		{"no quota", nil, nil, 1024, 1, 0},
+		{"zero limits", &Quota{}, &Quota{}, 1024, 1, 0},
+		{"inodes only", &Quota{MaxInodes: 3}, &Quota{MaxInodes: 5}, 10 << 20, 0, 0},
+		{"space only", &Quota{MaxSpace: 1 << 20}, &Quota{MaxSpace: 2 << 20}, 0, 100, 0},
+		{"owner inodes", &Quota{MaxInodes: 3}, &Quota{MaxInodes: 5}, 0, 4, syscall.EDQUOT},
+		{"owner space", &Quota{MaxSpace: 1 << 20}, &Quota{MaxSpace: 2 << 20}, 2 << 20, 1, syscall.EDQUOT},
+		{"group inodes", &Quota{MaxInodes: 20}, &Quota{MaxInodes: 10}, 1024, 15, syscall.EDQUOT},
+		{"mixed limits below boundary", &Quota{MaxInodes: 2}, &Quota{MaxSpace: 1 << 20}, 512 << 10, 1, 0},
+		{"mixed limits at boundary", &Quota{MaxInodes: 2}, &Quota{MaxSpace: 1 << 20}, 1 << 20, 2, 0},
+		{"mixed limits over user", &Quota{MaxInodes: 2}, &Quota{MaxSpace: 1 << 20}, 512 << 10, 3, syscall.EDQUOT},
+		{"mixed limits over group", &Quota{MaxInodes: 2}, &Quota{MaxSpace: 1 << 20}, 2 << 20, 1, syscall.EDQUOT},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			m := &baseMeta{}
+			m.setFormat(&Format{UserGroupQuota: true})
+			if tc.user != nil {
+				m.userQuotas = map[uint64]*Quota{uid: tc.user}
 			}
-		}(i)
-	}
-	wg.Wait()
-
-	for i := 0; i < 5; i++ {
-		wg.Add(1)
-		go func(id int) {
-			defer wg.Done()
-			testUid := uint32(3000 + id)
-			qs := make(map[string]*Quota)
-			err := m.HandleQuota(ctx, QuotaGet, fmt.Sprintf("%d", testUid), UserQuotaType, qs, false, false, false)
-			if err != nil {
-				t.Errorf("Concurrent HandleQuota get user quota for uid %d: %s", testUid, err)
+			if tc.group != nil {
+				m.groupQuotas = map[uint64]*Quota{gid: tc.group}
 			}
-		}(i)
+			require.Equal(t, tc.want, m.checkQuota(operator, tc.space, tc.inodes, uid, gid))
+		})
 	}
-	wg.Wait()
 }
 
-func testQuotaMixedTypes(t *testing.T, m Meta, ctx Context, uid, gid uint32) {
-	var attr Attr
+func setTestQuota(t *testing.T, m Meta, qtype uint32, key string, limit Quota) {
+	t.Helper()
+	ctx := Background()
+	require.NoError(t, m.HandleQuota(ctx, QuotaSet, key, qtype, map[string]*Quota{key: &limit}, false, false, false))
+	t.Cleanup(func() {
+		assert.NoError(t, m.HandleQuota(ctx, QuotaDel, key, qtype, nil, false, false, false))
+	})
+}
 
-	var path1Inode Ino
-	if st := m.Mkdir(ctx, RootInode, "path1", 0755, 0, 0, &path1Inode, &attr); st != 0 {
-		t.Fatalf("Mkdir path1: %s", st)
-	}
-
-	var path2Inode Ino
-	if st := m.Mkdir(ctx, RootInode, "path2", 0755, 0, 0, &path2Inode, &attr); st != 0 {
-		t.Fatalf("Mkdir path2: %s", st)
-	}
-
-	if err := m.HandleQuota(ctx, QuotaSet, "/path1", DirQuotaType, map[string]*Quota{"/path1": {MaxSpace: 100 << 20, MaxInodes: 20}}, false, false, false); err != nil {
-		t.Fatalf("HandleQuota set path quota for /path1: %s", err)
-	}
-
-	if err := m.HandleQuota(ctx, QuotaSet, "/path2", DirQuotaType, map[string]*Quota{"/path2": {MaxSpace: 200 << 20, MaxInodes: 30}}, false, false, false); err != nil {
-		t.Fatalf("HandleQuota set path quota for /path2: %s", err)
-	}
-
+func getTestQuota(t *testing.T, m Meta, qtype uint32, key string) *Quota {
+	t.Helper()
 	qs := make(map[string]*Quota)
-	if err := m.HandleQuota(ctx, QuotaList, "", AllQuotaType, qs, false, false, false); err != nil {
-		t.Fatalf("HandleQuota list mixed quota types: %s", err)
-	}
-	if len(qs) < 4 {
-		t.Fatalf("HandleQuota list mixed quota types: expected at least 4, got %d", len(qs))
-	}
+	require.NoError(t, m.HandleQuota(Background(), QuotaGet, key, qtype, qs, false, false, false))
+	require.NotNil(t, qs[key], "quota %d/%s", qtype, key)
+	return qs[key]
 }
 
-func testQuotaUsageStatistics(t *testing.T, m Meta, ctx Context, parent Ino, uid, gid uint32) {
-	var attr Attr
-
-	for i := 0; i < 3; i++ {
-		filename := fmt.Sprintf("testfile%d", i)
-		var testInode Ino
-		if st := m.Create(ctx, parent, filename, 0644, 0, 0, &testInode, &attr); st != 0 {
-			t.Fatalf("Create %s: %s", filename, st)
-		}
-		if st := m.SetAttr(ctx, testInode, SetAttrUID|SetAttrGID, 0, &Attr{Uid: uid, Gid: gid}); st != 0 {
-			t.Fatalf("SetAttr UID and GID for %s: %s", filename, st)
-		}
-	}
-
-	for i := 0; i < 4; i++ {
-		filename := fmt.Sprintf("groupfile%d", i)
-		var groupTestInode Ino
-		if st := m.Create(ctx, parent, filename, 0644, 0, 0, &groupTestInode, &attr); st != 0 {
-			t.Fatalf("Create %s: %s", filename, st)
-		}
-		if st := m.SetAttr(ctx, groupTestInode, SetAttrUID|SetAttrGID, 0, &Attr{Uid: uid, Gid: gid}); st != 0 {
-			t.Fatalf("SetAttr UID and GID for %s: %s", filename, st)
-		}
-	}
-
-	// Set parent directory attributes to be included in quotas
-	if st := m.SetAttr(ctx, parent, SetAttrUID|SetAttrGID, 0, &Attr{Uid: uid, Gid: gid}); st != 0 {
-		t.Fatalf("SetAttr UID and GID for parent directory: %s", st)
-	}
-
-	if err := m.HandleQuota(ctx, QuotaDel, fmt.Sprintf("%d", uid), UserQuotaType, nil, false, false, false); err != nil {
-		t.Logf("HandleQuota delete user quota (may not exist): %s", err)
-	}
-	if err := m.HandleQuota(ctx, QuotaSet, fmt.Sprintf("%d", uid), UserQuotaType, map[string]*Quota{fmt.Sprintf("%d", uid): {MaxSpace: 1 << 30, MaxInodes: 10}}, false, false, false); err != nil {
-		t.Fatalf("HandleQuota set user quota for uid %d: %s", uid, err)
-	}
-
-	if err := m.HandleQuota(ctx, QuotaDel, fmt.Sprintf("%d", gid), GroupQuotaType, nil, false, false, false); err != nil {
-		t.Logf("HandleQuota delete group quota (may not exist): %s", err)
-	}
-	if err := m.HandleQuota(ctx, QuotaSet, fmt.Sprintf("%d", gid), GroupQuotaType, map[string]*Quota{fmt.Sprintf("%d", gid): {MaxSpace: 2 << 30, MaxInodes: 20}}, false, false, false); err != nil {
-		t.Fatalf("HandleQuota set group quota for gid %d: %s", gid, err)
-	}
+func checkQuotaUsage(t *testing.T, m Meta, uid, gid uint32, space, inodes int64) {
+	t.Helper()
 	m.getBase().doFlushQuotas()
-
-	qs := make(map[string]*Quota)
-	if err := m.HandleQuota(ctx, QuotaGet, fmt.Sprintf("%d", uid), UserQuotaType, qs, false, false, false); err != nil {
-		t.Fatalf("HandleQuota get user quota for usage verification: %s", err)
-	} else if q := qs[fmt.Sprintf("%d", uid)]; q.UsedInodes < 4 {
-		t.Fatalf("HandleQuota user quota usage: expected >= 4 inodes, got %d", q.UsedInodes)
-	}
-
-	qs = make(map[string]*Quota)
-	if err := m.HandleQuota(ctx, QuotaGet, fmt.Sprintf("%d", gid), GroupQuotaType, qs, false, false, false); err != nil {
-		t.Fatalf("HandleQuota get group quota for usage verification: %s", err)
-	} else if q := qs[fmt.Sprintf("%d", gid)]; q.UsedInodes < 5 {
-		t.Fatalf("HandleQuota group quota usage: expected >= 5 inodes, got %d", q.UsedInodes)
+	for _, q := range []struct {
+		kind uint32
+		id   uint32
+	}{{UserQuotaType, uid}, {GroupQuotaType, gid}} {
+		got := getTestQuota(t, m, q.kind, fmt.Sprint(q.id))
+		assert.Equal(t, space, got.UsedSpace, "space for quota %d/%d", q.kind, q.id)
+		assert.Equal(t, inodes, got.UsedInodes, "inodes for quota %d/%d", q.kind, q.id)
 	}
 }
 
 func testUserGroupQuota(t *testing.T, m Meta) {
-	if err := m.NewSession(true); err != nil {
-		t.Fatalf("New session: %s", err)
-	}
+	require.NoError(t, m.NewSession(true))
 	defer m.CloseSession()
 	ctx := Background()
-	var parent Ino
-	var attr Attr
+	const uid, gid uint32 = 10001, 20001
+	uidKey, gidKey := fmt.Sprint(uid), fmt.Sprint(gid)
+	owner := NewContext(0, uid, []uint32{gid})
+	limit := Quota{MaxSpace: 100 << 20, MaxInodes: 100}
 
-	if st := m.Mkdir(ctx, RootInode, "ugquota", 0755, 0, 0, &parent, &attr); st != 0 {
-		t.Fatalf("Mkdir ugquota: %s", st)
-	}
-
-	uid := uint32(1001)
-	gid := uint32(2001)
-
-	t.Run("BasicQuotaOperations", func(t *testing.T) {
-		const name = "same-quota-id"
-		var inode Ino
-		var attr Attr
-		if st := m.Mknod(ctx, parent, name, TypeFile, 0644, 0, 0, "", &inode, &attr); st != 0 {
-			t.Fatalf("Mknod %s: %s", name, st)
-		}
+	// Each subtest owns its directory. In particular, Create as the owner
+	// needs a writable parent and inherits its group on macOS.
+	newDir := func(t *testing.T, name string) Ino {
+		t.Helper()
+		var dir Ino
+		require.Zero(t, m.Mkdir(ctx, RootInode, name, 0755, 0, 0, &dir, nil))
 		t.Cleanup(func() {
-			if st := m.Unlink(ctx, parent, name, true); st != 0 {
-				t.Errorf("Unlink %s: %s", name, st)
-			}
+			assert.Zero(t, m.Remove(ctx, RootInode, name, true, RmrDefaultThreads, nil))
 			m.FlushSession()
 		})
-		if st := m.SetAttr(ctx, inode, SetAttrUID|SetAttrGID, 0, &Attr{Uid: uid, Gid: uid}); st != 0 {
-			t.Fatalf("SetAttr UID and GID for %s: %s", name, st)
-		}
-		m.FlushSession()
-		testBasicQuotaOperations(t, m, ctx, uid, uid)
+		return dir
+	}
+
+	// Regression for #7079. The first QuotaSet must scan unlinked open
+	// files that predate user/group quotas, so run this before enabling them.
+	t.Run("SustainedInodeBeforeQuotaEnabled", func(t *testing.T) {
+		require.False(t, m.GetFormat().UserGroupQuota)
+		parent := newDir(t, "pre-quota")
+		var ino Ino
+		require.Zero(t, m.Create(ctx, parent, "f", 0644, 0, 0, &ino, nil))
+		require.Zero(t, m.SetAttr(ctx, ino, SetAttrUID|SetAttrGID, 0, &Attr{Uid: uid, Gid: gid}))
+		require.Zero(t, m.Unlink(ctx, parent, "f", true))
+
+		setTestQuota(t, m, UserQuotaType, uidKey, limit)
+		setTestQuota(t, m, GroupQuotaType, gidKey, limit)
+		m.getBase().loadQuotas()
+		checkQuotaUsage(t, m, uid, gid, align4K(0), 1)
+		require.Zero(t, m.Close(ctx, ino))
+		checkQuotaUsage(t, m, uid, gid, 0, 0)
 	})
 
-	t.Run("QuotaFileOperations", func(t *testing.T) {
-		testQuotaFileOperations(t, m, ctx, parent, uid, gid)
+	t.Run("BasicQuotaOperations", func(t *testing.T) {
+		parent := newDir(t, "basic-quota")
+		var inode Ino
+		require.Zero(t, m.Mknod(ctx, parent, "same-quota-id", TypeFile, 0644, 0, 0, "", &inode, nil))
+		require.Zero(t, m.SetAttr(ctx, inode, SetAttrUID|SetAttrGID, 0, &Attr{Uid: uid, Gid: uid}))
+		m.FlushSession()
+		testBasicQuotaOperations(t, m, ctx, uid)
 	})
+
+	for _, tc := range []struct {
+		name     string
+		files    int
+		chownDir bool
+	}{
+		{"QuotaFileOperations", 2, false},
+		{"QuotaUsageStatistics", 7, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			parent := newDir(t, tc.name)
+			for i := 0; i < tc.files; i++ {
+				var ino Ino
+				require.Zero(t, m.Mknod(ctx, parent, fmt.Sprintf("file%d", i), TypeFile, 0644, 0, 0, "", &ino, nil))
+				require.Zero(t, m.SetAttr(ctx, ino, SetAttrUID|SetAttrGID, 0, &Attr{Uid: uid, Gid: gid}))
+				var attr Attr
+				require.Zero(t, m.GetAttr(ctx, ino, &attr))
+				require.Equal(t, uid, attr.Uid)
+				require.Equal(t, gid, attr.Gid)
+			}
+			want := int64(tc.files)
+			if tc.chownDir {
+				require.Zero(t, m.SetAttr(ctx, parent, SetAttrUID|SetAttrGID, 0, &Attr{Uid: uid, Gid: gid}))
+				want++
+			}
+			// Applying limits to existing files must preserve their usage.
+			m.FlushSession()
+			require.NoError(t, m.HandleQuota(ctx, QuotaDel, uidKey, UserQuotaType, nil, false, false, false))
+			require.NoError(t, m.HandleQuota(ctx, QuotaDel, gidKey, GroupQuotaType, nil, false, false, false))
+			setTestQuota(t, m, UserQuotaType, uidKey, limit)
+			setTestQuota(t, m, GroupQuotaType, gidKey, limit)
+			m.getBase().loadQuotas()
+			checkQuotaUsage(t, m, uid, gid, want*align4K(0), want)
+		})
+	}
 
 	t.Run("QuotaErrorCases", func(t *testing.T) {
-		testQuotaErrorCases(t, m, ctx, uid, gid)
+		qs := make(map[string]*Quota)
+		require.ErrorIs(t, m.HandleQuota(ctx, 99, "", DirQuotaType, qs, false, false, false), syscall.EINVAL)
+		setTestQuota(t, m, UserQuotaType, uidKey, Quota{MaxInodes: 10})
+		setTestQuota(t, m, GroupQuotaType, gidKey, Quota{MaxSpace: 1 << 30})
+		large := &Quota{MaxSpace: 1 << 62, MaxInodes: 1 << 30}
+		require.NoError(t, m.HandleQuota(ctx, QuotaSet, uidKey, UserQuotaType, map[string]*Quota{uidKey: large}, false, false, false))
+		require.Equal(t, large.MaxSpace, getTestQuota(t, m, UserQuotaType, uidKey).MaxSpace)
+		require.NoError(t, m.HandleQuota(ctx, QuotaDel, "9999", UserQuotaType, nil, false, false, false))
+		require.NoError(t, m.HandleQuota(ctx, QuotaGet, "9999", UserQuotaType, qs, false, false, false))
 	})
 
 	t.Run("QuotaConcurrentOperations", func(t *testing.T) {
-		testQuotaConcurrentOperations(t, m, ctx)
+		// Enable quota accounting before the concurrent updates, even with -run.
+		setTestQuota(t, m, UserQuotaType, uidKey, limit)
+		var wg sync.WaitGroup
+		for i := 0; i < 5; i++ {
+			key := fmt.Sprint(3000 + i)
+			t.Cleanup(func() {
+				assert.NoError(t, m.HandleQuota(ctx, QuotaDel, key, UserQuotaType, nil, false, false, false))
+			})
+			wg.Go(func() {
+				qs := map[string]*Quota{key: {MaxSpace: 1 << 20, MaxInodes: int64(i + 1)}}
+				assert.NoError(t, m.HandleQuota(ctx, QuotaSet, key, UserQuotaType, qs, false, false, false))
+			})
+		}
+		wg.Wait()
+		for i := 0; i < 5; i++ {
+			wg.Go(func() {
+				key := fmt.Sprint(3000 + i)
+				qs := make(map[string]*Quota)
+				assert.NoError(t, m.HandleQuota(ctx, QuotaGet, key, UserQuotaType, qs, false, false, false))
+				if assert.NotNil(t, qs[key]) {
+					assert.Equal(t, int64(i+1), qs[key].MaxInodes)
+				}
+			})
+		}
+		wg.Wait()
 	})
 
 	t.Run("QuotaMixedTypes", func(t *testing.T) {
-		testQuotaMixedTypes(t, m, ctx, uid, gid)
-	})
-
-	t.Run("QuotaUsageStatistics", func(t *testing.T) {
-		testQuotaUsageStatistics(t, m, ctx, parent, uid, gid)
+		newDir(t, "path1")
+		newDir(t, "path2")
+		want := map[string]Quota{
+			"/path1":        {MaxSpace: 100 << 20, MaxInodes: 20},
+			"/path2":        {MaxSpace: 200 << 20, MaxInodes: 30},
+			"uid:" + uidKey: {MaxSpace: 1 << 30, MaxInodes: 10},
+			"gid:" + gidKey: {MaxSpace: 2 << 30, MaxInodes: 40},
+		}
+		setTestQuota(t, m, DirQuotaType, "/path1", want["/path1"])
+		setTestQuota(t, m, DirQuotaType, "/path2", want["/path2"])
+		setTestQuota(t, m, UserQuotaType, uidKey, want["uid:"+uidKey])
+		setTestQuota(t, m, GroupQuotaType, gidKey, want["gid:"+gidKey])
+		qs := make(map[string]*Quota)
+		require.NoError(t, m.HandleQuota(ctx, QuotaList, "", AllQuotaType, qs, false, false, false))
+		for key, q := range want {
+			require.NotNil(t, qs[key], "missing quota %s", key)
+			assert.Equal(t, q.MaxInodes, qs[key].MaxInodes, "inodes for %s", key)
+			assert.Equal(t, q.MaxSpace, qs[key].MaxSpace, "space for %s", key)
+		}
 	})
 
 	t.Run("CheckQuotaFileOwner", func(t *testing.T) {
-		testCheckQuotaFileOwnerSimple(t, m)
+		parent := newDir(t, "owner-quota")
+		operator := NewContext(0, 10002, []uint32{20002})
+		setTestQuota(t, m, UserQuotaType, uidKey, Quota{MaxSpace: 8192})
+		setTestQuota(t, m, GroupQuotaType, gidKey, limit)
+		setTestQuota(t, m, UserQuotaType, fmt.Sprint(operator.Uid()), Quota{MaxSpace: 1})
+		setTestQuota(t, m, GroupQuotaType, fmt.Sprint(operator.Gid()), Quota{MaxSpace: 1})
+		m.getBase().loadQuotas()
+
+		var ino Ino
+		require.Zero(t, m.Create(ctx, parent, "f", 0666, 0, 0, &ino, nil))
+		defer m.Close(ctx, ino)
+		require.Zero(t, m.SetAttr(ctx, ino, SetAttrUID|SetAttrGID, 0, &Attr{Uid: uid, Gid: gid}))
+		var id uint64
+		require.Zero(t, m.NewSlice(ctx, &id))
+		s := Slice{Id: id, Size: 4096, Len: 4096}
+		require.Zero(t, m.Write(operator, ino, 0, 4096, s, time.Now()))
+		checkQuotaUsage(t, m, uid, gid, 8192, 1)
+		require.Equal(t, syscall.EDQUOT, m.Write(operator, ino, 1, 0, s, time.Now()))
+		require.Zero(t, m.Truncate(operator, ino, 0, 4096, nil, false))
+		checkQuotaUsage(t, m, uid, gid, 4096, 1)
+		require.Zero(t, m.Truncate(operator, ino, 0, 8192, nil, false))
+		require.Equal(t, syscall.EDQUOT, m.Truncate(operator, ino, 0, 8193, nil, false))
+		checkQuotaUsage(t, m, uid, gid, 8192, 1)
+		checkQuotaUsage(t, m, operator.Uid(), operator.Gid(), 0, 0)
 	})
 
 	t.Run("QuotaEdgeCases", func(t *testing.T) {
-		testQuotaEdgeCases(t, m)
+		operator := NewContext(0, 10002, []uint32{20002})
+		setTestQuota(t, m, UserQuotaType, uidKey, Quota{MaxInodes: 2})
+		base := m.getBase()
+		base.loadQuotas()
+		require.Zero(t, base.checkQuota(operator, 10<<20, 0, uid, gid))
+		require.Equal(t, syscall.EDQUOT, base.checkQuota(operator, 0, 3, uid, gid))
+
+		// Updating the limit must clear the old inode limit in the cache.
+		qs := map[string]*Quota{uidKey: {MaxSpace: 1 << 20}}
+		require.NoError(t, m.HandleQuota(ctx, QuotaSet, uidKey, UserQuotaType, qs, false, false, false))
+		base.loadQuotas()
+		require.Zero(t, base.checkQuota(operator, 0, 100, uid, gid))
+		require.Equal(t, syscall.EDQUOT, base.checkQuota(operator, 2<<20, 0, uid, gid))
 	})
 
 	t.Run("HardlinkQuota", func(t *testing.T) {
-		testHardlinkQuota(t, m, ctx, parent, uid, gid)
+		parent := newDir(t, "hardlink-quota")
+		const path = "/hardlink-quota"
+		setTestQuota(t, m, UserQuotaType, uidKey, limit)
+		setTestQuota(t, m, GroupQuotaType, gidKey, limit)
+		setTestQuota(t, m, DirQuotaType, path, Quota{MaxSpace: 200 << 20, MaxInodes: 200})
+		m.getBase().loadQuotas()
+		var ino Ino
+		require.Zero(t, m.Mknod(ctx, parent, "f", TypeFile, 0644, 0, 0, "", &ino, nil))
+		require.Zero(t, m.SetAttr(ctx, ino, SetAttrUID|SetAttrGID, 0, &Attr{Uid: uid, Gid: gid}))
+		var id uint64
+		require.Zero(t, m.NewSlice(ctx, &id))
+		const size = 8192
+		require.Zero(t, m.Write(ctx, ino, 0, 0, Slice{Id: id, Size: size, Len: size}, time.Now()))
+
+		// Directory quotas count names, user and group quotas count inodes.
+		check := func(links int64) {
+			t.Helper()
+			checkQuotaUsage(t, m, uid, gid, size, 1)
+			q := getTestQuota(t, m, DirQuotaType, path)
+			assert.Equal(t, links, q.UsedInodes)
+			assert.Equal(t, links*size, q.UsedSpace)
+		}
+		check(1)
+		require.Zero(t, m.Link(ctx, ino, parent, "link", nil))
+		check(2)
+		require.Zero(t, m.Unlink(ctx, parent, "link", true))
+		check(1)
 	})
 
 	t.Run("BatchUnlinkWithUserGroupQuota", func(t *testing.T) {
-		testBatchUnlinkWithUserGroupQuota(t, m, ctx, parent, uid, gid)
+		parent := newDir(t, "batch-unlink-quota")
+		setTestQuota(t, m, UserQuotaType, uidKey, limit)
+		setTestQuota(t, m, GroupQuotaType, gidKey, limit)
+		m.getBase().loadQuotas()
+		require.Zero(t, m.SetAttr(ctx, parent, SetAttrUID|SetAttrGID, 0, &Attr{Uid: uid, Gid: gid}))
+		testBatchUnlinkWithUserGroupQuota(t, m, owner, parent)
 	})
 
 	t.Run("SustainedInodeQuotaDecrement", func(t *testing.T) {
-		testSustainedInodeQuotaDecrement(t, m, ctx, parent, uid, gid)
+		parent := newDir(t, "sustained-quota")
+		setTestQuota(t, m, UserQuotaType, uidKey, limit)
+		setTestQuota(t, m, GroupQuotaType, gidKey, limit)
+		m.getBase().loadQuotas()
+		require.Zero(t, m.SetAttr(ctx, parent, SetAttrUID|SetAttrGID, 0, &Attr{Uid: uid, Gid: gid}))
+		checkQuotaUsage(t, m, uid, gid, align4K(0), 1)
+		var ino Ino
+		require.Zero(t, m.Create(owner, parent, "f", 0644, 0, 0, &ino, nil))
+		checkQuotaUsage(t, m, uid, gid, 2*align4K(0), 2)
+		require.Zero(t, m.Unlink(ctx, parent, "f", true))
+		checkQuotaUsage(t, m, uid, gid, 2*align4K(0), 2)
+		require.Zero(t, m.Close(ctx, ino))
+		checkQuotaUsage(t, m, uid, gid, align4K(0), 1)
+	})
+}
+
+func testBatchUnlinkWithUserGroupQuota(t *testing.T, m Meta, ctx Context, parent Ino) {
+	// The parent itself accounts for one inode and one block.
+	check := func(t *testing.T, space, inodes int64) {
+		t.Helper()
+		checkQuotaUsage(t, m, ctx.Uid(), ctx.Gid(), align4K(0)+space, 1+inodes)
+	}
+	unlink := func(t *testing.T, names []string) {
+		t.Helper()
+		var entries []*Entry
+		for _, name := range names {
+			entry := &Entry{Name: []byte(name), Attr: &Attr{}}
+			require.Zero(t, m.Lookup(ctx, parent, name, &entry.Inode, entry.Attr, true))
+			entries = append(entries, entry)
+		}
+		var count uint64
+		require.Zero(t, m.BatchUnlink(ctx, parent, entries, &count, false))
+		require.Equal(t, uint64(len(names)), count)
+		for _, name := range names {
+			var ino Ino
+			require.Equal(t, syscall.ENOENT, m.Lookup(ctx, parent, name, &ino, &Attr{}, false), "lookup %s", name)
+		}
+	}
+
+	t.Run("OpenFiles", func(t *testing.T) {
+		names := []string{"a", "b", "c"}
+		var files []Ino
+		for _, name := range names {
+			var ino Ino
+			require.Zero(t, m.Create(ctx, parent, name, 0644, 0, 0, &ino, nil))
+			var id uint64
+			require.Zero(t, m.NewSlice(ctx, &id))
+			require.Zero(t, m.Write(ctx, ino, 0, 0, Slice{Id: id, Size: 4096, Len: 4096}, time.Now()))
+			files = append(files, ino)
+		}
+		check(t, 3*4096, 3)
+		unlink(t, names)
+		check(t, 3*4096, 3)
+		for _, ino := range files {
+			require.Zero(t, m.Close(ctx, ino))
+		}
+		check(t, 0, 0)
 	})
 
-	t.Run("SustainedInodeBeforeQuotaEnabled", func(t *testing.T) {
-		testSustainedInodeBeforeQuotaEnabled(t, m, ctx, parent, uid, gid)
+	for _, tc := range []struct {
+		name  string
+		links []string
+		size  uint32
+	}{
+		{"SingleHardlink", []string{"link"}, 8192},
+		{"MultipleHardlinks", []string{"link1", "link2", "link3"}, 12288},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var ino Ino
+			require.Zero(t, m.Mknod(ctx, parent, "original", TypeFile, 0644, 0, 0, "", &ino, nil))
+			var id uint64
+			require.Zero(t, m.NewSlice(ctx, &id))
+			require.Zero(t, m.Write(ctx, ino, 0, 0, Slice{Id: id, Size: tc.size, Len: tc.size}, time.Now()))
+			for _, name := range tc.links {
+				require.Zero(t, m.Link(ctx, ino, parent, name, nil))
+			}
+			var attr Attr
+			require.Zero(t, m.GetAttr(ctx, ino, &attr))
+			require.Equal(t, uint32(len(tc.links)+1), attr.Nlink)
+			check(t, int64(tc.size), 1)
+			unlink(t, tc.links)
+			check(t, int64(tc.size), 1)
+			var got Ino
+			require.Zero(t, m.Lookup(ctx, parent, "original", &got, &attr, true))
+			require.Equal(t, ino, got)
+			require.Equal(t, uint32(1), attr.Nlink)
+			require.Zero(t, m.Unlink(ctx, parent, "original", true))
+			check(t, 0, 0)
+		})
+	}
+
+	t.Run("Symlinks", func(t *testing.T) {
+		names := []string{"s1", "s2", "s3"}
+		for _, name := range names {
+			require.Zero(t, m.Symlink(ctx, parent, name, "/target/"+name, nil, nil))
+		}
+		check(t, 3*align4K(0), 3)
+		unlink(t, names)
+		check(t, 0, 0)
+	})
+}
+
+func testBasicQuotaOperations(t *testing.T, m Meta, ctx Context, id uint32) {
+	key := fmt.Sprint(id)
+	userKey, groupKey := "uid:"+key, "gid:"+key
+	for _, tc := range []struct {
+		kind  uint32
+		limit Quota
+	}{
+		{UserQuotaType, Quota{MaxSpace: 1 << 30, MaxInodes: 10}},
+		{GroupQuotaType, Quota{MaxSpace: 2 << 30, MaxInodes: 20}},
+	} {
+		quotas := map[string]*Quota{key: &tc.limit}
+		require.NoError(t, m.HandleQuota(ctx, QuotaSet, key, tc.kind, quotas, false, false, false))
+		got := getTestQuota(t, m, tc.kind, key)
+		require.Equal(t, tc.limit.MaxSpace, got.MaxSpace)
+		require.Equal(t, tc.limit.MaxInodes, got.MaxInodes)
+	}
+	m.getBase().loadQuotas()
+
+	qs := make(map[string]*Quota)
+	require.NoError(t, m.HandleQuota(ctx, QuotaCheck, "", UserQuotaType, qs, false, false, false))
+	require.NotNil(t, qs[userKey])
+	require.NotNil(t, qs[groupKey])
+	require.Equal(t, int64(10), qs[userKey].MaxInodes)
+	require.Equal(t, int64(20), qs[groupKey].MaxInodes)
+
+	t.Run("CheckSingleID", func(t *testing.T) {
+		for kind, name := range map[uint32]string{UserQuotaType: userKey, GroupQuotaType: groupKey} {
+			result := make(map[string]*Quota)
+			require.NoError(t, m.HandleQuota(ctx, QuotaCheck, key, kind, result, false, false, false))
+			require.Equal(t, map[string]*Quota{name: qs[name]}, result)
+		}
+
+		// Corrupt only the group usage. A user check for the same ID must still succeed.
+		groupQuota := qs[groupKey]
+		engine := m.getBase().en
+		t.Cleanup(func() {
+			_, err := engine.doSetQuota(ctx, GroupQuotaType, uint64(id), groupQuota)
+			assert.NoError(t, err)
+		})
+		_, err := engine.doSetQuota(ctx, GroupQuotaType, uint64(id), &Quota{
+			MaxSpace: -1, MaxInodes: -1, UsedSpace: -1, UsedInodes: groupQuota.UsedInodes + 1,
+		})
+		require.NoError(t, err)
+		require.NoError(t, m.HandleQuota(ctx, QuotaCheck, key, UserQuotaType, make(map[string]*Quota), false, false, false))
+		require.Error(t, m.HandleQuota(ctx, QuotaCheck, key, GroupQuotaType, make(map[string]*Quota), false, false, false))
 	})
 
-	cleanupQuotaTest(ctx, m, parent, uid, gid)
-
-}
-
-func testHardlinkQuota(t *testing.T, m Meta, ctx Context, parent Ino, uid, gid uint32) {
-	if err := m.HandleQuota(ctx, QuotaSet, fmt.Sprintf("%d", uid), UserQuotaType, map[string]*Quota{fmt.Sprintf("%d", uid): {MaxSpace: 100 << 20, MaxInodes: 100}}, false, false, false); err != nil {
-		t.Fatalf("Set user quota: %s", err)
+	listed := make(map[string]*Quota)
+	require.NoError(t, m.HandleQuota(ctx, QuotaList, "", AllQuotaType, listed, false, false, false))
+	require.Contains(t, listed, userKey)
+	require.Contains(t, listed, groupKey)
+	for _, kind := range []uint32{UserQuotaType, GroupQuotaType} {
+		require.NoError(t, m.HandleQuota(ctx, QuotaDel, key, kind, nil, false, false, false))
 	}
-	if err := m.HandleQuota(ctx, QuotaSet, fmt.Sprintf("%d", gid), GroupQuotaType, map[string]*Quota{fmt.Sprintf("%d", gid): {MaxSpace: 100 << 20, MaxInodes: 100}}, false, false, false); err != nil {
-		t.Fatalf("Set group quota: %s", err)
-	}
-
-	var parentPath string
-	if parent == RootInode {
-		parentPath = "/"
-	} else {
-		parentPath = "/ugquota"
-	}
-
-	if err := m.HandleQuota(ctx, QuotaSet, parentPath, DirQuotaType, map[string]*Quota{parentPath: {MaxSpace: 200 << 20, MaxInodes: 200}}, false, false, false); err != nil {
-		t.Fatalf("Set directory quota for %s: %s", parentPath, err)
-	}
-
+	clear(listed)
+	require.NoError(t, m.HandleQuota(ctx, QuotaList, "", AllQuotaType, listed, false, false, false))
+	require.NotContains(t, listed, userKey)
+	require.NotContains(t, listed, groupKey)
 	m.getBase().loadQuotas()
-
-	var originalFile Ino
-	var attr Attr
-	fileSize := uint64(8192) // 8KB 文件
-	if st := m.Create(ctx, parent, "test_original_file", 0644, 0, 0, &originalFile, &attr); st != 0 {
-		t.Fatalf("Create original file: %s", st)
-	}
-	if st := m.SetAttr(ctx, originalFile, SetAttrUID|SetAttrGID, 0, &Attr{Uid: uid, Gid: gid}); st != 0 {
-		t.Fatalf("SetAttr UID and GID for original file: %s", st)
-	}
-
-	var sliceId uint64
-	if st := m.NewSlice(ctx, &sliceId); st != 0 {
-		t.Fatalf("NewSlice: %s", st)
-	}
-	slice := Slice{Id: sliceId, Size: uint32(fileSize), Len: uint32(fileSize)}
-	if st := m.Write(ctx, originalFile, 0, 0, slice, time.Now()); st != 0 {
-		t.Fatalf("Write data to original file: %s", st)
-	}
-
-	m.getBase().doFlushQuotas()
-
-	qs := make(map[string]*Quota)
-	if err := m.HandleQuota(ctx, QuotaGet, fmt.Sprintf("%d", uid), UserQuotaType, qs, false, false, false); err != nil {
-		t.Fatalf("Get user group quota after file creation: %s", err)
-	}
-	ugQuotaAfterFile := qs[fmt.Sprintf("%d", uid)]
-	if ugQuotaAfterFile == nil {
-		t.Fatalf("User group quota not found after file creation")
-	}
-
-	dirQs := make(map[string]*Quota)
-	if err := m.HandleQuota(ctx, QuotaGet, parentPath, DirQuotaType, dirQs, false, false, false); err != nil {
-		t.Fatalf("Get directory quota after file creation: %s", err)
-	}
-	dirQuotaAfterFile := dirQs[parentPath]
-	if dirQuotaAfterFile == nil {
-		t.Fatalf("Directory quota not found after file creation")
-	}
-
-	if st := m.Link(ctx, originalFile, parent, "test_hardlink_file", &attr); st != 0 {
-		t.Fatalf("Create hardlink: %s", st)
-	}
-
-	m.getBase().doFlushQuotas()
-
-	qs = make(map[string]*Quota)
-	if err := m.HandleQuota(ctx, QuotaGet, fmt.Sprintf("%d", uid), UserQuotaType, qs, false, false, false); err != nil {
-		t.Fatalf("Get user group quota after hardlink creation: %s", err)
-	}
-	ugQuotaAfterHardlink := qs[fmt.Sprintf("%d", uid)]
-	if ugQuotaAfterHardlink == nil {
-		t.Fatalf("User group quota not found after hardlink creation")
-	}
-
-	dirQs = make(map[string]*Quota)
-	if err := m.HandleQuota(ctx, QuotaGet, parentPath, DirQuotaType, dirQs, false, false, false); err != nil {
-		t.Fatalf("Get directory quota after hardlink creation: %s", err)
-	}
-	dirQuotaAfterHardlink := dirQs[parentPath]
-	if dirQuotaAfterHardlink == nil {
-		t.Fatalf("Directory quota not found after hardlink creation")
-	}
-	// After the new strategy, creating a hardlink does not increase user/group quota
-	// because hardlink only creates a new directory entry, not a new file
-	expectedSpaceIncrease := int64(0)
-	expectedInodeIncrease := int64(0)
-
-	actualSpaceIncrease := ugQuotaAfterHardlink.UsedSpace - ugQuotaAfterFile.UsedSpace
-	actualInodeIncrease := ugQuotaAfterHardlink.UsedInodes - ugQuotaAfterFile.UsedInodes
-
-	if actualSpaceIncrease != expectedSpaceIncrease {
-		t.Fatalf("UG quota space increase mismatch: expected %d, got %d", expectedSpaceIncrease, actualSpaceIncrease)
-	}
-	if actualInodeIncrease != expectedInodeIncrease {
-		t.Fatalf("UG quota inode increase mismatch: expected %d, got %d", expectedInodeIncrease, actualInodeIncrease)
-	}
-
-	dirExpectedSpaceIncrease := int64(8192)
-	dirExpectedInodeIncrease := int64(1)
-
-	dirActualSpaceIncrease := dirQuotaAfterHardlink.UsedSpace - dirQuotaAfterFile.UsedSpace
-	dirActualInodeIncrease := dirQuotaAfterHardlink.UsedInodes - dirQuotaAfterFile.UsedInodes
-
-	if dirActualSpaceIncrease != dirExpectedSpaceIncrease {
-		t.Fatalf("Directory quota space increase mismatch: expected %d, got %d", dirExpectedSpaceIncrease, dirActualSpaceIncrease)
-	}
-	if dirActualInodeIncrease != dirExpectedInodeIncrease {
-		t.Fatalf("Directory quota inode increase mismatch: expected %d, got %d", dirExpectedInodeIncrease, dirActualInodeIncrease)
-	}
-
-	if st := m.Unlink(ctx, parent, "test_hardlink_file", true); st != 0 {
-		t.Fatalf("Unlink hardlink: %s", st)
-	}
-
-	m.getBase().doFlushQuotas()
-
-	qs = make(map[string]*Quota)
-	if err := m.HandleQuota(ctx, QuotaGet, fmt.Sprintf("%d", uid), UserQuotaType, qs, false, false, false); err != nil {
-		t.Fatalf("Get user group quota after hardlink deletion: %s", err)
-	}
-	ugQuotaAfterUnlink := qs[fmt.Sprintf("%d", uid)]
-	if ugQuotaAfterUnlink == nil {
-		t.Fatalf("User group quota not found after hardlink deletion")
-	}
-
-	dirQs = make(map[string]*Quota)
-	if err := m.HandleQuota(ctx, QuotaGet, parentPath, DirQuotaType, dirQs, false, false, false); err != nil {
-		t.Fatalf("Get directory quota after hardlink deletion: %s", err)
-	}
-	dirQuotaAfterUnlink := dirQs[parentPath]
-	if dirQuotaAfterUnlink == nil {
-		t.Fatalf("Directory quota not found after hardlink deletion")
-	}
-
-	// After the new strategy, deleting a hardlink does not decrease user/group quota
-	// because hardlink only deletes a directory entry, not the actual file
-	expectedSpaceDecrease := int64(0)
-	expectedInodeDecrease := int64(0)
-
-	actualSpaceDecrease := ugQuotaAfterHardlink.UsedSpace - ugQuotaAfterUnlink.UsedSpace
-	actualInodeDecrease := ugQuotaAfterHardlink.UsedInodes - ugQuotaAfterUnlink.UsedInodes
-
-	if actualSpaceDecrease != expectedSpaceDecrease {
-		t.Fatalf("UG quota space decrease mismatch: expected %d, got %d", expectedSpaceDecrease, actualSpaceDecrease)
-	}
-	if actualInodeDecrease != expectedInodeDecrease {
-		t.Fatalf("UG quota inode decrease mismatch: expected %d, got %d", expectedInodeDecrease, actualInodeDecrease)
-	}
-
-	dirExpectedSpaceDecrease := int64(8192)
-	dirExpectedInodeDecrease := int64(1)
-
-	dirActualSpaceDecrease := dirQuotaAfterHardlink.UsedSpace - dirQuotaAfterUnlink.UsedSpace
-	dirActualInodeDecrease := dirQuotaAfterHardlink.UsedInodes - dirQuotaAfterUnlink.UsedInodes
-
-	if dirActualSpaceDecrease != dirExpectedSpaceDecrease {
-		t.Fatalf("Directory quota space decrease mismatch: expected %d, got %d", dirExpectedSpaceDecrease, dirActualSpaceDecrease)
-	}
-	if dirActualInodeDecrease != dirExpectedInodeDecrease {
-		t.Fatalf("Directory quota inode decrease mismatch: expected %d, got %d", dirExpectedInodeDecrease, dirActualInodeDecrease)
-	}
-
-	m.Unlink(ctx, parent, "test_original_file")
-	m.HandleQuota(ctx, QuotaDel, fmt.Sprintf("%d", uid), UserQuotaType, nil, false, false, false)
-	m.HandleQuota(ctx, QuotaDel, fmt.Sprintf("%d", gid), GroupQuotaType, nil, false, false, false)
-	m.HandleQuota(ctx, QuotaDel, parentPath, DirQuotaType, nil, false, false, false)
-}
-
-func testSustainedInodeQuotaDecrement(t *testing.T, m Meta, ctx Context, parent Ino, uid, gid uint32) {
-	format := m.getBase().getFormat()
-	format.UserGroupQuota = true
-	uidKey := fmt.Sprintf("%d", uid)
-	gidKey := fmt.Sprintf("%d", gid)
-	if err := m.HandleQuota(ctx, QuotaSet, uidKey, UserQuotaType, map[string]*Quota{uidKey: {MaxSpace: 100 << 20, MaxInodes: 100}}, false, false, false); err != nil {
-		t.Fatalf("Set user quota: %s", err)
-	}
-	if err := m.HandleQuota(ctx, QuotaSet, gidKey, GroupQuotaType, map[string]*Quota{gidKey: {MaxSpace: 100 << 20, MaxInodes: 100}}, false, false, false); err != nil {
-		t.Fatalf("Set group quota: %s", err)
-	}
-	m.getBase().loadQuotas()
-
-	getUsedInodes := func(qtype uint32, key string) int64 {
-		m.getBase().doFlushQuotas()
-		qs := make(map[string]*Quota)
-		if err := m.HandleQuota(ctx, QuotaGet, key, qtype, qs, false, false, false); err != nil {
-			t.Fatalf("Get quota %d/%s: %s", qtype, key, err)
-		}
-		q := qs[key]
-		if q == nil {
-			t.Fatalf("quota %d/%s not found", qtype, key)
-		}
-		return q.UsedInodes
-	}
-
-	uidBefore := getUsedInodes(UserQuotaType, uidKey)
-	gidBefore := getUsedInodes(GroupQuotaType, gidKey)
-
-	ownerCtx := &testContext{Context: context.Background(), uid: uid, gid: gid}
-	var inode Ino
-	var attr Attr
-	if st := m.Create(ownerCtx, parent, "sustained_inode_quota_file", 0644, 0, 0, &inode, &attr); st != 0 {
-		t.Fatalf("Create sustained file: %s", st)
-	}
-
-	uidAfterCreate := getUsedInodes(UserQuotaType, uidKey)
-	gidAfterCreate := getUsedInodes(GroupQuotaType, gidKey)
-	if uidAfterCreate != uidBefore+1 {
-		t.Fatalf("user quota inode should increase by 1 after create: before=%d after=%d", uidBefore, uidAfterCreate)
-	}
-	if gidAfterCreate != gidBefore+1 {
-		t.Fatalf("group quota inode should increase by 1 after create: before=%d after=%d", gidBefore, gidAfterCreate)
-	}
-
-	if st := m.Unlink(ctx, parent, "sustained_inode_quota_file", true); st != 0 {
-		t.Fatalf("Unlink sustained file: %s", st)
-	}
-
-	uidAfterUnlink := getUsedInodes(UserQuotaType, uidKey)
-	gidAfterUnlink := getUsedInodes(GroupQuotaType, gidKey)
-	if uidAfterUnlink != uidBefore+1 {
-		t.Fatalf("user quota inode should remain increased after unlink (sustained): before=%d after_unlink=%d", uidBefore, uidAfterUnlink)
-	}
-	if gidAfterUnlink != gidBefore+1 {
-		t.Fatalf("group quota inode should remain increased after unlink (sustained): before=%d after_unlink=%d", gidBefore, gidAfterUnlink)
-	}
-
-	if st := m.Close(ctx, inode); st != 0 {
-		t.Fatalf("Close sustained file: %s", st)
-	}
-
-	uidAfterDelete := getUsedInodes(UserQuotaType, uidKey)
-	gidAfterDelete := getUsedInodes(GroupQuotaType, gidKey)
-	if uidAfterDelete != uidBefore {
-		t.Fatalf("user quota inode should return to baseline after sustained delete: before=%d after=%d", uidBefore, uidAfterDelete)
-	}
-	if gidAfterDelete != gidBefore {
-		t.Fatalf("group quota inode should return to baseline after sustained delete: before=%d after=%d", gidBefore, gidAfterDelete)
-	}
-
-	m.HandleQuota(ctx, QuotaDel, uidKey, UserQuotaType, nil, false, false, false)
-	m.HandleQuota(ctx, QuotaDel, gidKey, GroupQuotaType, nil, false, false, false)
-}
-
-// testSustainedInodeBeforeQuotaEnabled is a regression test for #7079.
-// A sustained inode created before UserGroupQuota is enabled must be counted by
-// the initial scan, otherwise Close may drive usage negative.
-func testSustainedInodeBeforeQuotaEnabled(t *testing.T, m Meta, ctx Context, parent Ino, uid, gid uint32) {
-	quotaUID := uint32(3001)
-	quotaGID := uint32(4001)
-	uidKey := fmt.Sprintf("%d", quotaUID)
-	gidKey := fmt.Sprintf("%d", quotaGID)
-	const emptyFileSpace = int64(1 << 12) // align4K(0)
-
-	format := m.getBase().getFormat()
-	format.UserGroupQuota = false
-	m.getBase().quotaMu.Lock()
-	m.getBase().userQuotas = make(map[uint64]*Quota)
-	m.getBase().groupQuotas = make(map[uint64]*Quota)
-	m.getBase().quotaMu.Unlock()
-
-	var inode Ino
-	var attr Attr
-	if st := m.Create(ctx, parent, "pre_quota_sustained_file", 0644, 0, 0, &inode, &attr); st != 0 {
-		t.Fatalf("Create pre_quota_sustained_file: %s", st)
-	}
-	if st := m.SetAttr(ctx, inode, SetAttrUID|SetAttrGID, 0, &Attr{Uid: quotaUID, Gid: quotaGID}); st != 0 {
-		t.Fatalf("SetAttr pre_quota_sustained_file owner: %s", st)
-	}
-
-	if st := m.Unlink(ctx, parent, "pre_quota_sustained_file", true); st != 0 {
-		t.Fatalf("Unlink pre_quota_sustained_file: %s", st)
-	}
-
-	if err := m.HandleQuota(ctx, QuotaSet, uidKey, UserQuotaType, map[string]*Quota{uidKey: {MaxSpace: 100 << 20, MaxInodes: 100}}, false, false, false); err != nil {
-		t.Fatalf("Set user quota: %s", err)
-	}
-	if err := m.HandleQuota(ctx, QuotaSet, gidKey, GroupQuotaType, map[string]*Quota{gidKey: {MaxSpace: 100 << 20, MaxInodes: 100}}, false, false, false); err != nil {
-		t.Fatalf("Set group quota: %s", err)
-	}
-	m.getBase().loadQuotas()
-
-	getUsage := func(qtype uint32, key string) (int64, int64) {
-		m.getBase().doFlushQuotas()
-		qs := make(map[string]*Quota)
-		if err := m.HandleQuota(ctx, QuotaGet, key, qtype, qs, false, false, false); err != nil {
-			t.Fatalf("Get quota %d/%s: %s", qtype, key, err)
-		}
-		q := qs[key]
-		if q == nil {
-			t.Fatalf("quota %d/%s not found", qtype, key)
-		}
-		return q.UsedInodes, q.UsedSpace
-	}
-
-	// Scan result should include the one sustained inode.
-	if inodes, space := getUsage(UserQuotaType, uidKey); inodes != 1 || space != emptyFileSpace {
-		t.Fatalf("user quota after scan should be 1 inode / %d bytes: got UsedInodes=%d UsedSpace=%d", emptyFileSpace, inodes, space)
-	}
-	if inodes, space := getUsage(GroupQuotaType, gidKey); inodes != 1 || space != emptyFileSpace {
-		t.Fatalf("group quota after scan should be 1 inode / %d bytes: got UsedInodes=%d UsedSpace=%d", emptyFileSpace, inodes, space)
-	}
-
-	if st := m.Close(ctx, inode); st != 0 {
-		t.Fatalf("Close pre_quota_sustained_file: %s", st)
-	}
-
-	if inodes, space := getUsage(UserQuotaType, uidKey); inodes != 0 || space != 0 {
-		t.Fatalf("user quota after close should be empty: got UsedInodes=%d UsedSpace=%d, want 0/0", inodes, space)
-	}
-	if inodes, space := getUsage(GroupQuotaType, gidKey); inodes != 0 || space != 0 {
-		t.Fatalf("group quota after close should be empty: got UsedInodes=%d UsedSpace=%d, want 0/0", inodes, space)
-	}
-
-	m.HandleQuota(ctx, QuotaDel, uidKey, UserQuotaType, nil, false, false, false)
-	m.HandleQuota(ctx, QuotaDel, gidKey, GroupQuotaType, nil, false, false, false)
-}
-
-func testBatchUnlinkWithUserGroupQuota(t *testing.T, m Meta, ctx Context, parent Ino, uid, gid uint32) {
-	if err := m.HandleQuota(ctx, QuotaSet, fmt.Sprintf("%d", uid), UserQuotaType, map[string]*Quota{fmt.Sprintf("%d", uid): {MaxSpace: 100 << 20, MaxInodes: 100}}, false, false, false); err != nil {
-		t.Fatalf("Set user quota: %s", err)
-	}
-	if err := m.HandleQuota(ctx, QuotaSet, fmt.Sprintf("%d", gid), GroupQuotaType, map[string]*Quota{fmt.Sprintf("%d", gid): {MaxSpace: 100 << 20, MaxInodes: 100}}, false, false, false); err != nil {
-		t.Fatalf("Set group quota: %s", err)
-	}
-	m.getBase().loadQuotas()
-
-	var fileInodes []Ino
-	var fileAttrs []Attr
-	fileNames := []string{"batch_file1", "batch_file2", "batch_file3"}
-	fileSize := uint64(4096) // 4KB per file
-
-	for _, fileName := range fileNames {
-		var inode Ino
-		var attr Attr
-		if st := m.Create(ctx, parent, fileName, 0644, 0, 0, &inode, &attr); st != 0 {
-			t.Fatalf("Create %s: %s", fileName, st)
-		}
-		if st := m.SetAttr(ctx, inode, SetAttrUID|SetAttrGID, 0, &Attr{Uid: uid, Gid: gid}); st != 0 {
-			t.Fatalf("SetAttr UID and GID for %s: %s", fileName, st)
-		}
-		var sliceId uint64
-		if st := m.NewSlice(ctx, &sliceId); st != 0 {
-			t.Fatalf("NewSlice for %s: %s", fileName, st)
-		}
-		slice := Slice{Id: sliceId, Size: uint32(fileSize), Len: uint32(fileSize)}
-		if st := m.Write(ctx, inode, 0, 0, slice, time.Now()); st != 0 {
-			t.Fatalf("Write data to %s: %s", fileName, st)
-		}
-		fileInodes = append(fileInodes, inode)
-		fileAttrs = append(fileAttrs, attr)
-	}
-
-	m.getBase().doFlushQuotas()
-
-	qs := make(map[string]*Quota)
-	if err := m.HandleQuota(ctx, QuotaGet, fmt.Sprintf("%d", uid), UserQuotaType, qs, false, false, false); err != nil {
-		t.Fatalf("Get user group quota before batch unlink: %s", err)
-	}
-	ugQuotaBefore := qs[fmt.Sprintf("%d", uid)]
-	if ugQuotaBefore == nil {
-		t.Fatalf("User group quota not found before batch unlink")
-	}
-
-	var entries []*Entry
-	for i, fileName := range fileNames {
-		var attr Attr
-		if st := m.GetAttr(ctx, fileInodes[i], &attr); st != 0 {
-			t.Fatalf("GetAttr for %s: %s", fileName, st)
-		}
-		entries = append(entries, &Entry{
-			Inode: fileInodes[i],
-			Name:  []byte(fileName),
-			Attr:  &attr,
-		})
-	}
-
-	var count uint64
-	if st := m.getBase().BatchUnlink(ctx, parent, entries, &count, false); st != 0 {
-		t.Fatalf("BatchUnlink failed: %s", st)
-	}
-
-	if count != uint64(len(fileNames)) {
-		t.Fatalf("BatchUnlink count mismatch: expected %d, got %d", len(fileNames), count)
-	}
-
-	m.getBase().doFlushQuotas()
-
-	qs = make(map[string]*Quota)
-	if err := m.HandleQuota(ctx, QuotaGet, fmt.Sprintf("%d", uid), UserQuotaType, qs, false, false, false); err != nil {
-		t.Fatalf("Get user group quota after batch unlink: %s", err)
-	}
-	ugQuotaAfter := qs[fmt.Sprintf("%d", uid)]
-	if ugQuotaAfter == nil {
-		t.Fatalf("User group quota not found after batch unlink")
-	}
-
-	// After the new strategy, files moved to trash do not decrease user/group quota
-	// Only files permanently deleted from trash decrease quota
-	expectedInodeDecrease := int64(0)
-	actualInodeDecrease := ugQuotaBefore.UsedInodes - ugQuotaAfter.UsedInodes
-
-	if actualInodeDecrease != expectedInodeDecrease {
-		t.Fatalf("User group quota inode decrease mismatch: expected %d, got %d", expectedInodeDecrease, actualInodeDecrease)
-	}
-
-	expectedSpaceDecrease := int64(0)
-	actualSpaceDecrease := ugQuotaBefore.UsedSpace - ugQuotaAfter.UsedSpace
-
-	if actualSpaceDecrease != expectedSpaceDecrease {
-		t.Fatalf("User group quota space decrease mismatch: expected %d, got %d", expectedSpaceDecrease, actualSpaceDecrease)
-	}
-
-	var originalInode Ino
-	var originalAttr Attr
-	hardlinkFileSize := uint64(8192) // 8KB
-	hardlinkFileName := "hardlink_original"
-	if st := m.Create(ctx, parent, hardlinkFileName, 0644, 0, 0, &originalInode, &originalAttr); st != 0 {
-		t.Fatalf("Create original file for hardlink test: %s", st)
-	}
-	if st := m.SetAttr(ctx, originalInode, SetAttrUID|SetAttrGID, 0, &Attr{Uid: uid, Gid: gid}); st != 0 {
-		t.Fatalf("SetAttr UID and GID for original file: %s", st)
-	}
-	var sliceId uint64
-	if st := m.NewSlice(ctx, &sliceId); st != 0 {
-		t.Fatalf("NewSlice for original file: %s", st)
-	}
-	slice := Slice{Id: sliceId, Size: uint32(hardlinkFileSize), Len: uint32(hardlinkFileSize)}
-	if st := m.Write(ctx, originalInode, 0, 0, slice, time.Now()); st != 0 {
-		t.Fatalf("Write data to original file: %s", st)
-	}
-
-	hardlinkFileName2 := "hardlink_link"
-	if st := m.Link(ctx, originalInode, parent, hardlinkFileName2, &originalAttr); st != 0 {
-		t.Fatalf("Create hardlink: %s", st)
-	}
-
-	m.getBase().doFlushQuotas()
-
-	qs = make(map[string]*Quota)
-	if err := m.HandleQuota(ctx, QuotaGet, fmt.Sprintf("%d", uid), UserQuotaType, qs, false, false, false); err != nil {
-		t.Fatalf("Get user group quota before hardlink unlink: %s", err)
-	}
-	ugQuotaBeforeHardlink := qs[fmt.Sprintf("%d", uid)]
-	if ugQuotaBeforeHardlink == nil {
-		t.Fatalf("User group quota not found before hardlink unlink")
-	}
-
-	var hardlinkAttr Attr
-	var hardlinkInode Ino
-	if st := m.Lookup(ctx, parent, hardlinkFileName2, &hardlinkInode, &hardlinkAttr, false); st != 0 {
-		t.Fatalf("Lookup hardlink file: %s", st)
-	}
-	if hardlinkInode != originalInode {
-		t.Fatalf("Hardlink inode mismatch: expected %d, got %d", originalInode, hardlinkInode)
-	}
-	if hardlinkAttr.Nlink < 2 {
-		t.Fatalf("Expected Nlink >= 2 for hardlink, got %d", hardlinkAttr.Nlink)
-	}
-
-	var hardlinkEntry Attr
-	if st := m.GetAttr(ctx, hardlinkInode, &hardlinkEntry); st != 0 {
-		t.Fatalf("GetAttr for hardlink: %s", st)
-	}
-	hardlinkEntries := []*Entry{
-		{
-			Inode: hardlinkInode,
-			Name:  []byte(hardlinkFileName2),
-			Attr:  &hardlinkEntry,
-		},
-	}
-
-	count = 0
-	if st := m.getBase().BatchUnlink(ctx, parent, hardlinkEntries, &count, false); st != 0 {
-		t.Fatalf("BatchUnlink hardlink failed: %s", st)
-	}
-
-	if count != 1 {
-		t.Fatalf("BatchUnlink hardlink count mismatch: expected 1, got %d", count)
-	}
-
-	m.getBase().doFlushQuotas()
-
-	qs = make(map[string]*Quota)
-	if err := m.HandleQuota(ctx, QuotaGet, fmt.Sprintf("%d", uid), UserQuotaType, qs, false, false, false); err != nil {
-		t.Fatalf("Get user group quota after hardlink unlink: %s", err)
-	}
-	ugQuotaAfterHardlink := qs[fmt.Sprintf("%d", uid)]
-	if ugQuotaAfterHardlink == nil {
-		t.Fatalf("User group quota not found after hardlink unlink")
-	}
-
-	// After the new strategy, hardlinks moved to trash do not decrease user/group quota
-	expectedHardlinkInodeDecrease := int64(0)
-	expectedHardlinkSpaceDecrease := int64(0)
-
-	actualHardlinkInodeDecrease := ugQuotaBeforeHardlink.UsedInodes - ugQuotaAfterHardlink.UsedInodes
-	actualHardlinkSpaceDecrease := ugQuotaBeforeHardlink.UsedSpace - ugQuotaAfterHardlink.UsedSpace
-
-	if actualHardlinkInodeDecrease != expectedHardlinkInodeDecrease {
-		t.Fatalf("Hardlink unlink: user group quota inode decrease mismatch: expected %d, got %d", expectedHardlinkInodeDecrease, actualHardlinkInodeDecrease)
-	}
-	if actualHardlinkSpaceDecrease != expectedHardlinkSpaceDecrease {
-		t.Fatalf("Hardlink unlink: user group quota space decrease mismatch: expected %d, got %d (should be 0 for hardlink deletion)", expectedHardlinkSpaceDecrease, actualHardlinkSpaceDecrease)
-	}
-
-	var checkAttr Attr
-	if st := m.GetAttr(ctx, originalInode, &checkAttr); st != 0 {
-		t.Fatalf("Original file should still exist after hardlink deletion: %s", st)
-	}
-	if checkAttr.Nlink != hardlinkAttr.Nlink-1 {
-		t.Fatalf("Original file Nlink should decrease by 1: expected %d, got %d", hardlinkAttr.Nlink-1, checkAttr.Nlink)
-	}
-
-	m.Unlink(ctx, parent, hardlinkFileName)
-
-	// Test: Batch unlink multiple hardlinks pointing to the same inode in one call
-	var multiHardlinkOriginal Ino
-	var multiHardlinkOriginalAttr Attr
-	multiHardlinkFileSize := uint64(12288) // 12KB
-	multiHardlinkOriginalName := "multi_hardlink_original"
-	if st := m.Create(ctx, parent, multiHardlinkOriginalName, 0644, 0, 0, &multiHardlinkOriginal, &multiHardlinkOriginalAttr); st != 0 {
-		t.Fatalf("Create original file for multi-hardlink test: %s", st)
-	}
-	if st := m.SetAttr(ctx, multiHardlinkOriginal, SetAttrUID|SetAttrGID, 0, &Attr{Uid: uid, Gid: gid}); st != 0 {
-		t.Fatalf("SetAttr UID and GID for multi-hardlink original file: %s", st)
-	}
-	var multiHardlinkSliceId uint64
-	if st := m.NewSlice(ctx, &multiHardlinkSliceId); st != 0 {
-		t.Fatalf("NewSlice for multi-hardlink original file: %s", st)
-	}
-	multiHardlinkSlice := Slice{Id: multiHardlinkSliceId, Size: uint32(multiHardlinkFileSize), Len: uint32(multiHardlinkFileSize)}
-	if st := m.Write(ctx, multiHardlinkOriginal, 0, 0, multiHardlinkSlice, time.Now()); st != 0 {
-		t.Fatalf("Write data to multi-hardlink original file: %s", st)
-	}
-
-	hardlinkNames := []string{"multi_hardlink1", "multi_hardlink2", "multi_hardlink3"}
-	for _, linkName := range hardlinkNames {
-		if st := m.Link(ctx, multiHardlinkOriginal, parent, linkName, &multiHardlinkOriginalAttr); st != 0 {
-			t.Fatalf("Create hardlink %s: %s", linkName, st)
-		}
-	}
-
-	m.getBase().doFlushQuotas()
-
-	qs = make(map[string]*Quota)
-	if err := m.HandleQuota(ctx, QuotaGet, fmt.Sprintf("%d", uid), UserQuotaType, qs, false, false, false); err != nil {
-		t.Fatalf("Get user group quota before multi-hardlink batch unlink: %s", err)
-	}
-	ugQuotaBeforeMultiHardlink := qs[fmt.Sprintf("%d", uid)]
-	if ugQuotaBeforeMultiHardlink == nil {
-		t.Fatalf("User group quota not found before multi-hardlink batch unlink")
-	}
-
-	var initialAttr Attr
-	if st := m.GetAttr(ctx, multiHardlinkOriginal, &initialAttr); st != 0 {
-		t.Fatalf("GetAttr for multi-hardlink original file: %s", st)
-	}
-	initialNlink := initialAttr.Nlink
-	expectedFinalNlink := initialNlink - uint32(len(hardlinkNames))
-	if initialNlink < uint32(len(hardlinkNames)+1) {
-		t.Fatalf("Expected Nlink >= %d, got %d", len(hardlinkNames)+1, initialNlink)
-	}
-
-	var multiHardlinkEntries []*Entry
-	for _, linkName := range hardlinkNames {
-		var linkAttr Attr
-		if st := m.GetAttr(ctx, multiHardlinkOriginal, &linkAttr); st != 0 {
-			t.Fatalf("GetAttr for hardlink %s: %s", linkName, st)
-		}
-		multiHardlinkEntries = append(multiHardlinkEntries, &Entry{
-			Inode: multiHardlinkOriginal,
-			Name:  []byte(linkName),
-			Attr:  &linkAttr,
-		})
-	}
-
-	count = 0
-	if st := m.getBase().BatchUnlink(ctx, parent, multiHardlinkEntries, &count, false); st != 0 {
-		t.Fatalf("BatchUnlink multiple hardlinks failed: %s", st)
-	}
-
-	if count != uint64(len(hardlinkNames)) {
-		t.Fatalf("BatchUnlink multiple hardlinks count mismatch: expected %d, got %d", len(hardlinkNames), count)
-	}
-
-	m.getBase().doFlushQuotas()
-
-	qs = make(map[string]*Quota)
-	if err := m.HandleQuota(ctx, QuotaGet, fmt.Sprintf("%d", uid), UserQuotaType, qs, false, false, false); err != nil {
-		t.Fatalf("Get user group quota after multi-hardlink batch unlink: %s", err)
-	}
-	ugQuotaAfterMultiHardlink := qs[fmt.Sprintf("%d", uid)]
-	if ugQuotaAfterMultiHardlink == nil {
-		t.Fatalf("User group quota not found after multi-hardlink batch unlink")
-	}
-
-	// After the new strategy, hardlinks moved to trash do not decrease user/group quota
-	expectedMultiHardlinkInodeDecrease := int64(0)
-	expectedMultiHardlinkSpaceDecrease := int64(0)
-
-	actualMultiHardlinkInodeDecrease := ugQuotaBeforeMultiHardlink.UsedInodes - ugQuotaAfterMultiHardlink.UsedInodes
-	actualMultiHardlinkSpaceDecrease := ugQuotaBeforeMultiHardlink.UsedSpace - ugQuotaAfterMultiHardlink.UsedSpace
-
-	if actualMultiHardlinkInodeDecrease != expectedMultiHardlinkInodeDecrease {
-		t.Fatalf("Multi-hardlink batch unlink: user group quota inode decrease mismatch: expected %d, got %d", expectedMultiHardlinkInodeDecrease, actualMultiHardlinkInodeDecrease)
-	}
-	if actualMultiHardlinkSpaceDecrease != expectedMultiHardlinkSpaceDecrease {
-		t.Fatalf("Multi-hardlink batch unlink: user group quota space decrease mismatch: expected %d, got %d (should be 0 for hardlink deletion)", expectedMultiHardlinkSpaceDecrease, actualMultiHardlinkSpaceDecrease)
-	}
-
-	var finalAttr Attr
-	if st := m.GetAttr(ctx, multiHardlinkOriginal, &finalAttr); st != 0 {
-		t.Fatalf("Original file should still exist after multi-hardlink deletion: %s", st)
-	}
-	if finalAttr.Nlink != expectedFinalNlink {
-		t.Fatalf("Original file Nlink mismatch: expected %d, got %d (initial was %d, deleted %d links)", expectedFinalNlink, finalAttr.Nlink, initialNlink, len(hardlinkNames))
-	}
-
-	for _, linkName := range hardlinkNames {
-		var lookupInode Ino
-		var lookupAttr Attr
-		if st := m.Lookup(ctx, parent, linkName, &lookupInode, &lookupAttr, false); st == 0 {
-			t.Fatalf("Hardlink %s should have been deleted, but still exists", linkName)
-		}
-	}
-
-	var originalLookupInode Ino
-	var originalLookupAttr Attr
-	if st := m.Lookup(ctx, parent, multiHardlinkOriginalName, &originalLookupInode, &originalLookupAttr, false); st != 0 {
-		t.Fatalf("Original file %s should still exist: %s", multiHardlinkOriginalName, st)
-	}
-	if originalLookupInode != multiHardlinkOriginal {
-		t.Fatalf("Original file inode mismatch: expected %d, got %d", multiHardlinkOriginal, originalLookupInode)
-	}
-
-	m.Unlink(ctx, parent, multiHardlinkOriginalName)
-
-	// Test: Batch unlink symlinks
-	symlinkNames := []string{"symlink1", "symlink2", "symlink3"}
-	var symlinkInodes []Ino
-	var symlinkAttrs []Attr
-	for _, symlinkName := range symlinkNames {
-		var symlinkInode Ino
-		var symlinkAttr Attr
-		target := "/target/" + symlinkName
-		if st := m.Symlink(ctx, parent, symlinkName, target, &symlinkInode, &symlinkAttr); st != 0 {
-			t.Fatalf("Create symlink %s: %s", symlinkName, st)
-		}
-		if st := m.SetAttr(ctx, symlinkInode, SetAttrUID|SetAttrGID, 0, &Attr{Uid: uid, Gid: gid}); st != 0 {
-			t.Fatalf("SetAttr UID and GID for symlink %s: %s", symlinkName, st)
-		}
-		symlinkInodes = append(symlinkInodes, symlinkInode)
-		symlinkAttrs = append(symlinkAttrs, symlinkAttr)
-	}
-
-	m.getBase().doFlushQuotas()
-
-	qs = make(map[string]*Quota)
-	if err := m.HandleQuota(ctx, QuotaGet, fmt.Sprintf("%d", uid), UserQuotaType, qs, false, false, false); err != nil {
-		t.Fatalf("Get user group quota before symlink batch unlink: %s", err)
-	}
-	ugQuotaBeforeSymlink := qs[fmt.Sprintf("%d", uid)]
-	if ugQuotaBeforeSymlink == nil {
-		t.Fatalf("User group quota not found before symlink batch unlink")
-	}
-
-	var symlinkEntries []*Entry
-	for i, symlinkName := range symlinkNames {
-		var symlinkAttr Attr
-		if st := m.GetAttr(ctx, symlinkInodes[i], &symlinkAttr); st != 0 {
-			t.Fatalf("GetAttr for symlink %s: %s", symlinkName, st)
-		}
-		symlinkEntries = append(symlinkEntries, &Entry{
-			Inode: symlinkInodes[i],
-			Name:  []byte(symlinkName),
-			Attr:  &symlinkAttr,
-		})
-	}
-
-	count = 0
-	if st := m.getBase().BatchUnlink(ctx, parent, symlinkEntries, &count, false); st != 0 {
-		t.Fatalf("BatchUnlink symlinks failed: %s", st)
-	}
-
-	if count != uint64(len(symlinkNames)) {
-		t.Fatalf("BatchUnlink symlinks count mismatch: expected %d, got %d", len(symlinkNames), count)
-	}
-
-	m.getBase().doFlushQuotas()
-
-	qs = make(map[string]*Quota)
-	if err := m.HandleQuota(ctx, QuotaGet, fmt.Sprintf("%d", uid), UserQuotaType, qs, false, false, false); err != nil {
-		t.Fatalf("Get user group quota after symlink batch unlink: %s", err)
-	}
-	ugQuotaAfterSymlink := qs[fmt.Sprintf("%d", uid)]
-	if ugQuotaAfterSymlink == nil {
-		t.Fatalf("User group quota not found after symlink batch unlink")
-	}
-
-	expectedSymlinkInodeDecrease := int64(3)
-	expectedSymlinkSpaceDecrease := 3 * align4K(0)
-
-	actualSymlinkInodeDecrease := ugQuotaBeforeSymlink.UsedInodes - ugQuotaAfterSymlink.UsedInodes
-	actualSymlinkSpaceDecrease := ugQuotaBeforeSymlink.UsedSpace - ugQuotaAfterSymlink.UsedSpace
-
-	if actualSymlinkInodeDecrease != expectedSymlinkInodeDecrease {
-		t.Fatalf("Symlink batch unlink: user group quota inode decrease mismatch: expected %d, got %d", expectedSymlinkInodeDecrease, actualSymlinkInodeDecrease)
-	}
-	if actualSymlinkSpaceDecrease != expectedSymlinkSpaceDecrease {
-		t.Fatalf("Symlink batch unlink: user group quota space decrease mismatch: expected %d, got %d (should be %d for symlink deletion)", expectedSymlinkSpaceDecrease, actualSymlinkSpaceDecrease, expectedSymlinkSpaceDecrease)
-	}
-
-	for _, symlinkName := range symlinkNames {
-		var lookupInode Ino
-		var lookupAttr Attr
-		if st := m.Lookup(ctx, parent, symlinkName, &lookupInode, &lookupAttr, false); st == 0 {
-			t.Fatalf("Symlink %s should have been deleted, but still exists", symlinkName)
-		}
-	}
-
-	if err := m.HandleQuota(ctx, QuotaDel, fmt.Sprintf("%d", uid), UserQuotaType, nil, false, false, false); err != nil {
-		t.Fatalf("Delete user quota: %s", err)
-	}
-	if err := m.HandleQuota(ctx, QuotaDel, fmt.Sprintf("%d", gid), GroupQuotaType, nil, false, false, false); err != nil {
-		t.Fatalf("Delete group quota: %s", err)
-	}
 }
