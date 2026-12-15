@@ -982,7 +982,7 @@ func checkEntry(t *testing.T, m Meta, srcEntry, dstEntry *Entry, dstParentIno In
 	}
 	keys := bytes.Split(value1, []byte{0})
 	for _, key := range keys {
-		if key == nil || len(key) == 0 {
+		if len(key) == 0 {
 			continue
 		}
 		var v1, v2 []byte

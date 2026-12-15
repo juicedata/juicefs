@@ -165,8 +165,8 @@ func testMeta(t *testing.T, m Meta) {
 	testCaseIncensiHardlinkRename(t, m)
 	testCheckAndRepair(t, m)
 	testDirStat(t, m)
-	testRenameDirStat(t, m)
-	testRenameDirStatWithTrash(t, m)
+	t.Run("RenameDirStat", func(t *testing.T) { testRenameDirStat(t, m, false) })
+	t.Run("RenameDirStatWithTrash", func(t *testing.T) { testRenameDirStat(t, m, true) })
 	testClone(t, m)
 	testCleanupDetachedNodes(t, m)
 	testBatchClone(t, m)
@@ -1347,29 +1347,22 @@ func testMetaClient(t *testing.T, m Meta) {
 	if st := m.Fallocate(ctx, inode, fallocPunchHole|fallocKeepSize, 100, 50, nil); st != 0 {
 		t.Fatalf("fallocate: %s", st)
 	}
-	if st := m.Fallocate(ctx, inode, fallocPunchHole|fallocCollapesRange, 100, 50, nil); st != syscall.EINVAL {
-		t.Fatalf("fallocate: %s", st)
-	}
-	if st := m.Fallocate(ctx, inode, fallocPunchHole|fallocInsertRange, 100, 50, nil); st != syscall.EINVAL {
-		t.Fatalf("fallocate: %s", st)
-	}
-	if st := m.Fallocate(ctx, inode, fallocCollapesRange, 100, 50, nil); st != syscall.ENOTSUP {
-		t.Fatalf("fallocate: %s", st)
-	}
-	if st := m.Fallocate(ctx, inode, fallocPunchHole, 100, 50, nil); st != syscall.EINVAL {
-		t.Fatalf("fallocate: %s", st)
-	}
-	if st := m.Fallocate(ctx, inode, fallocPunchHole|fallocKeepSize, 0, 0, nil); st != syscall.EINVAL {
-		t.Fatalf("fallocate: %s", st)
-	}
-	if st := m.Fallocate(ctx, inode, fallocPunchHole|fallocKeepSize, maxFileSize, 1, nil); st != syscall.EFBIG {
-		t.Fatalf("fallocate off >= maxFileSize: %s", st)
-	}
-	if st := m.Fallocate(ctx, inode, 0, maxFileSize-10, 10, nil); st != syscall.EFBIG {
-		t.Fatalf("fallocate off+size >= maxFileSize: %s", st)
-	}
-	if st := m.Fallocate(ctx, inode, fallocPunchHole|fallocKeepSize, 100, math.MaxUint64-50, nil); st != syscall.EFBIG {
-		t.Fatalf("fallocate off+size overflow: %s", st)
+	for _, tc := range []struct {
+		mode      uint8
+		off, size uint64
+		want      syscall.Errno
+	}{
+		{fallocPunchHole | fallocCollapesRange, 100, 50, syscall.EINVAL},
+		{fallocPunchHole | fallocInsertRange, 100, 50, syscall.EINVAL},
+		{fallocCollapesRange, 100, 50, syscall.ENOTSUP},
+		{fallocPunchHole, 100, 50, syscall.EINVAL},
+		{fallocPunchHole | fallocKeepSize, 0, 0, syscall.EINVAL},
+		{fallocPunchHole | fallocKeepSize, maxFileSize, 1, syscall.EFBIG},
+		{0, maxFileSize - 10, 10, syscall.EFBIG},
+		{fallocPunchHole | fallocKeepSize, 100, math.MaxUint64 - 50, syscall.EFBIG},
+	} {
+		st := m.Fallocate(ctx, inode, tc.mode, tc.off, tc.size, nil)
+		require.Equal(t, tc.want, st, "fallocate mode=%d off=%d size=%d", tc.mode, tc.off, tc.size)
 	}
 	if st := m.Fallocate(ctx, parent, fallocPunchHole|fallocKeepSize, 100, 50, nil); st != syscall.EPERM {
 		t.Fatalf("fallocate dir: %s", st)
@@ -1404,24 +1397,23 @@ func testMetaClient(t *testing.T, m Meta) {
 	if st := m.RemoveXattr(ctx, inode, "a"); st != 0 {
 		t.Fatalf("setxattr: %s", st)
 	}
-	if st := m.SetXattr(ctx, inode, "a", []byte("v"), XattrReplace); st != ENOATTR {
-		t.Fatalf("setxattr: %s", st)
+	for _, tc := range []struct {
+		value string
+		flags uint32
+		want  syscall.Errno
+	}{
+		{"v", XattrReplace, ENOATTR},
+		{"v3", XattrCreate, 0},
+		{"v3", XattrCreate, syscall.EEXIST},
+		{"v3", XattrReplace, 0},
+		{"v4", XattrReplace, 0},
+		{"v5", 5, syscall.EINVAL},
+	} {
+		st := m.SetXattr(ctx, inode, "a", []byte(tc.value), tc.flags)
+		require.Equal(t, tc.want, st, "setxattr value=%s flags=%d", tc.value, tc.flags)
 	}
-	if st := m.SetXattr(ctx, inode, "a", []byte("v3"), XattrCreate); st != 0 {
-		t.Fatalf("setxattr: %s", st)
-	}
-	if st := m.SetXattr(ctx, inode, "a", []byte("v3"), XattrCreate); st != syscall.EEXIST {
-		t.Fatalf("setxattr: %s", st)
-	}
-	if st := m.SetXattr(ctx, inode, "a", []byte("v3"), XattrReplace); st != 0 {
-		t.Fatalf("setxattr: %s", st)
-	}
-	if st := m.SetXattr(ctx, inode, "a", []byte("v4"), XattrReplace); st != 0 {
-		t.Fatalf("setxattr: %s", st)
-	}
-	if st := m.SetXattr(ctx, inode, "a", []byte("v5"), 5); st != syscall.EINVAL {
-		t.Fatalf("setxattr: %s", st)
-	}
+	require.Zero(t, m.GetXattr(ctx, inode, "a", &value))
+	require.Equal(t, "v4", string(value))
 
 	var totalspace, availspace, iused, iavail uint64
 	if st := m.StatFS(ctx, RootInode, &totalspace, &availspace, &iused, &iavail); st != 0 {
@@ -1460,68 +1452,22 @@ func testMetaClient(t *testing.T, m Meta) {
 		t.Fatalf("total space %d, iavail %d", totalspace, iavail)
 	}
 
-	if err := m.HandleQuota(ctx, QuotaSet, "/subdir", DirQuotaType, map[string]*Quota{
-		"/subdir": {
-			MaxSpace:  0,
-			MaxInodes: 0,
-		},
-	}, false, false, false); err != nil {
-		t.Fatalf("set quota: %s", err)
-	}
-	base.loadQuotas()
-	if st := m.StatFS(ctx, RootInode, &totalspace, &availspace, &iused, &iavail); st != 0 {
-		t.Fatalf("statfs: %s", st)
-	}
-	if totalspace != 1<<20-4*uint64(align4K(0)) || iavail != 96 {
-		t.Fatalf("total space %d, iavail %d", totalspace, iavail)
-	}
-
-	if err := m.HandleQuota(ctx, QuotaSet, "/subdir", DirQuotaType, map[string]*Quota{
-		"/subdir": {
-			MaxSpace:  1 << 10,
-			MaxInodes: 0,
-		},
-	}, false, false, false); err != nil {
-		t.Fatalf("set quota: %s", err)
-	}
-	base.loadQuotas()
-	if st := m.StatFS(ctx, RootInode, &totalspace, &availspace, &iused, &iavail); st != 0 {
-		t.Fatalf("statfs: %s", st)
-	}
-	if totalspace != 1<<10 || iavail != 96 {
-		t.Fatalf("total space %d, iavail %d", totalspace, iavail)
-	}
-
-	if err := m.HandleQuota(ctx, QuotaSet, "/subdir", DirQuotaType, map[string]*Quota{
-		"/subdir": {
-			MaxSpace:  0,
-			MaxInodes: 10,
-		},
-	}, false, false, false); err != nil {
-		t.Fatalf("set quota: %s", err)
-	}
-	base.loadQuotas()
-	if st := m.StatFS(ctx, RootInode, &totalspace, &availspace, &iused, &iavail); st != 0 {
-		t.Fatalf("statfs: %s", st)
-	}
-	if totalspace != 1<<20-4*uint64(align4K(0)) || iavail != 10 {
-		t.Fatalf("total space %d, iavail %d", totalspace, iavail)
-	}
-
-	if err := m.HandleQuota(ctx, QuotaSet, "/subdir", DirQuotaType, map[string]*Quota{
-		"/subdir": {
-			MaxSpace:  1 << 10,
-			MaxInodes: 10,
-		},
-	}, false, false, false); err != nil {
-		t.Fatalf("set quota: %s", err)
-	}
-	base.loadQuotas()
-	if st := m.StatFS(ctx, RootInode, &totalspace, &availspace, &iused, &iavail); st != 0 {
-		t.Fatalf("statfs: %s", st)
-	}
-	if totalspace != 1<<10 || iavail != 10 {
-		t.Fatalf("total space %d, iavail %d", totalspace, iavail)
+	freeSpace := 1<<20 - 4*uint64(align4K(0))
+	for _, tc := range []struct {
+		maxSpace, maxInodes        int64
+		wantSpace, wantAvailInodes uint64
+	}{
+		{0, 0, freeSpace, 96},
+		{1 << 10, 0, 1 << 10, 96},
+		{0, 10, freeSpace, 10},
+		{1 << 10, 10, 1 << 10, 10},
+	} {
+		quotas := map[string]*Quota{"/subdir": {MaxSpace: tc.maxSpace, MaxInodes: tc.maxInodes}}
+		require.NoError(t, m.HandleQuota(ctx, QuotaSet, "/subdir", DirQuotaType, quotas, false, false, false))
+		base.loadQuotas()
+		require.Zero(t, m.StatFS(ctx, RootInode, &totalspace, &availspace, &iused, &iavail))
+		require.Equal(t, tc.wantSpace, totalspace, "quota %v", quotas["/subdir"])
+		require.Equal(t, tc.wantAvailInodes, iavail, "quota %v", quotas["/subdir"])
 	}
 
 	m.chroot(RootInode)
@@ -3110,13 +3056,6 @@ func testTrash(t *testing.T, m Meta) {
 		}
 		return stat
 	}
-	waitDirStatInodes := func(ino Ino, expected int64, scene string) {
-		if err := waitCheckResult(m, dirStat{length: -1, space: -1, inodes: expected}, func() (*dirStat, syscall.Errno) {
-			return m.GetDirStat(ctx, ino)
-		}); err != nil {
-			t.Fatalf("%s: %v", scene, err)
-		}
-	}
 	var trashDir Ino
 	if st := m.Create(ctx, 1, "f1", 0644, 022, 0, &inode, attr); st != 0 {
 		t.Fatalf("create f1: %s", st)
@@ -3144,7 +3083,7 @@ func testTrash(t *testing.T, m Meta) {
 		t.Fatalf("getattr f(%d): %s, attr %+v", inode, st, attr)
 	}
 	trashDir = attr.Parent
-	waitDirStatInodes(trashDir, trashBeforeUnlink+1, "trash dir inodes after unlink d/f")
+	assertInodes(t, m, "trash dir inodes after unlink d/f", trashDir, trashBeforeUnlink+1)
 	if st := m.Truncate(ctx, inode, 0, 1<<30, attr, false); st != syscall.EPERM {
 		t.Fatalf("should not truncate a file in trash")
 	}
@@ -3165,7 +3104,7 @@ func testTrash(t *testing.T, m Meta) {
 	if st := m.GetAttr(ctx, parent2, attr); st != 0 || attr.Parent != TrashInode+1 {
 		t.Fatalf("getattr d2(%d): %s, attr %+v", parent2, st, attr)
 	}
-	waitDirStatInodes(trashDir, trashBeforeRmdir.inodes+1, "trash dir inodes after rmdir d2")
+	assertInodes(t, m, "trash dir inodes after rmdir d2", trashDir, trashBeforeRmdir.inodes+1)
 	var tino Ino
 	if st := m.Mkdir(ctx, parent2, "d3", 0777, 022, 0, &tino, attr); st != syscall.ENOENT {
 		t.Fatalf("mkdir inside trash should fail")
@@ -3183,7 +3122,7 @@ func testTrash(t *testing.T, m Meta) {
 	if st := m.Rmdir(ctx, 1, "d"); st != 0 {
 		t.Fatalf("rmdir d: %s", st)
 	}
-	waitDirStatInodes(trashDir, trashBeforeRmdirD.inodes+1, "trash dir inodes after rmdir d")
+	assertInodes(t, m, "trash dir inodes after rmdir d", trashDir, trashBeforeRmdirD.inodes+1)
 	if st := m.Rename(ctx, 1, "f1", 1, "d", 0, &inode, attr); st != 0 {
 		t.Fatalf("rename f1 -> d: %s", st)
 	}
@@ -3197,7 +3136,7 @@ func testTrash(t *testing.T, m Meta) {
 	if st := m.Rename(ctx, 1, "f2", 1, "d", 0, &inode, attr); st != 0 {
 		t.Fatalf("rename f2 -> d: %s", st)
 	}
-	waitDirStatInodes(trashDir, trashBeforeRename.inodes+1, "trash dir inodes after rename overwrite")
+	assertInodes(t, m, "trash dir inodes after rename overwrite", trashDir, trashBeforeRename.inodes+1)
 	if st := m.Link(ctx, inode, 1, "l", attr); st != 0 || attr.Nlink != 2 {
 		t.Fatalf("link d -> l1: %s", st)
 	}
@@ -3448,6 +3387,11 @@ func testTrash(t *testing.T, m Meta) {
 	if st := m.Lookup(ctx, TrashInode, "2000-01-01-00", &inode, attr, false); st != syscall.ENOENT {
 		t.Fatalf("stuck subtrash should be cleaned: %s", st)
 	}
+	// Forced cleanup also removed the current hour's directory. The next
+	// test shares this client and needs to create it again.
+	base.Lock()
+	base.subTrash = internalNode{}
+	base.Unlock()
 }
 
 func testRenameOverRelinkedHardlink(t *testing.T, m Meta) {
@@ -4371,7 +4315,14 @@ func testCheckAndRepair(t *testing.T, m Meta) {
 	}
 
 	if m.Name() != "etcd" {
-		if err := m.Check(Background(), "/", &CheckOpt{
+		// Give the recursive check a data slice of its own to discover.
+		ctx := Background()
+		var file Ino
+		var id uint64
+		require.Zero(t, m.Mknod(ctx, checkInode, "file", TypeFile, 0644, 0, 0, "", &file, nil))
+		require.Zero(t, m.NewSlice(ctx, &id))
+		require.Zero(t, m.Write(ctx, file, 0, 0, Slice{Id: id, Size: 4096, Len: 4096}, time.Now()))
+		if err := m.Check(ctx, "/", &CheckOpt{
 			Repair:       true,
 			Recursive:    true,
 			ShowProgress: showProgress,
@@ -4379,6 +4330,7 @@ func testCheckAndRepair(t *testing.T, m Meta) {
 		}); err != nil {
 			t.Fatalf("check: %s", err)
 		}
+		require.Equal(t, []Slice{{Id: id, Size: 4096}}, slices[file])
 		for _, ino := range []Ino{checkInode, d1Inode, d2Inode, d3Inode} {
 			if st := m.GetAttr(Background(), ino, dirAttr); st != 0 {
 				t.Fatalf("getattr: %s", st)
@@ -4669,61 +4621,34 @@ func TestSymlinkCache(t *testing.T) {
 
 func TestTxBatchLock(t *testing.T) {
 	var base baseMeta
-	// 0 inode
-	func() {
-		defer base.txBatchLock()()
-	}()
-	// 1 inodes
-	func() {
-		defer base.txBatchLock(2)()
-	}()
-	// 2 inodes
-	func() {
-		defer base.txBatchLock(1, 2)()
-	}()
-	// no reentrant
-	func() {
-		defer base.txBatchLock(1, 1, nlocks+1)()
-	}()
-	// no deadlock - sequential
-	func() {
-		batch1 := []Ino{1, 2, 3, 4, 5, 6, 7, 8, 9, 10}
-		batch2 := []Ino{1 + nlocks*9, 2 + nlocks*8, 3 + nlocks*7, 4 + nlocks*6, 5 + nlocks*5, 6 + nlocks*4, 7 + nlocks*3, 8 + nlocks*2, 9 + nlocks, 10}
+	// Include repeated inodes and distinct inodes mapping to the same lock.
+	for _, batch := range [][]Ino{nil, {2}, {1, 2}, {1, 1, nlocks + 1}} {
+		unlock := base.txBatchLock(batch...)
+		unlock()
+	}
+
+	run := func(a, b []Ino) {
 		var wg sync.WaitGroup
 		for i := 0; i < 100; i++ {
-			wg.Add(2)
-			go func() {
-				defer wg.Done()
-				defer base.txBatchLock(batch1...)()
-			}()
-			go func() {
-				defer wg.Done()
-				defer base.txBatchLock(batch2...)()
-			}()
+			wg.Go(func() { defer base.txBatchLock(a...)() })
+			wg.Go(func() { defer base.txBatchLock(b...)() })
 		}
 		wg.Wait()
-	}()
-	// no deadlock - fuzz testing
-	func() {
-		var batch1, batch2 []Ino
-		for i := 0; i < 100; i++ {
-			batch1 = append(batch1, Ino(rand.Uint64()+1))
-			batch2 = append(batch2, Ino(rand.Uint64()+1))
-		}
-		var wg sync.WaitGroup
-		for i := 0; i < 100; i++ {
-			wg.Add(2)
-			go func() {
-				defer wg.Done()
-				defer base.txBatchLock(batch1...)()
-			}()
-			go func() {
-				defer wg.Done()
-				defer base.txBatchLock(batch2...)()
-			}()
-		}
-		wg.Wait()
-	}()
+	}
+	// The two batches map to the same lock slots in opposite inode order.
+	var a, b []Ino
+	for i := 1; i <= 10; i++ {
+		a = append(a, Ino(i))
+		b = append(b, Ino(i+(10-i)*nlocks))
+	}
+	run(a, b)
+
+	a, b = nil, nil
+	for i := 0; i < 100; i++ {
+		a = append(a, Ino(rand.Uint64()+1))
+		b = append(b, Ino(rand.Uint64()+1))
+	}
+	run(a, b)
 }
 
 // fuseDefaultCtx simulates FUSE default mode (NonDefaultPermission=false):

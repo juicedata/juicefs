@@ -24,6 +24,9 @@ import (
 	"syscall"
 	"testing"
 	"time"
+
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 )
 
 func checkResult(expect dirStat, stat *dirStat, st syscall.Errno) error {
@@ -114,6 +117,14 @@ func testDirStat(t *testing.T, m Meta) {
 	if stat, st := m.getBase().en.doSyncDirStat(Background(), testInode); st != 0 || *stat != (dirStat{4097, align4K(4097), 1}) {
 		t.Fatalf("sync an existing dir stat: %+v %s", stat, st)
 	}
+	// A stale delta can drive the stored usage negative. Reading it must
+	// return the actual directory contents, even if the engine repairs on write.
+	require.NoError(t, m.getBase().en.doUpdateDirStat(Background(), map[Ino]dirStat{
+		testInode: {space: -3 * align4K(0), inodes: -2},
+	}))
+	stat, st := m.GetDirStat(Background(), testInode)
+	require.Zero(t, st)
+	require.Equal(t, &dirStat{4097, align4K(4097), 1}, stat)
 
 	// test dir with file and truncate
 	if st := m.Truncate(Background(), fileInode, 0, 0, nil, false); st != 0 {
@@ -318,390 +329,146 @@ func testDirStat(t *testing.T, m Meta) {
 	}
 }
 
-func testRenameDirStat(t *testing.T, m Meta) {
+func testRenameDirStat(t *testing.T, m Meta, trash bool) {
 	ctx := Background()
-	var attr Attr
-	var dir1, dir2, dir3 Ino
-	var file1Inode, file2Inode Ino
-
-	// setup: create 3 directories
-	if st := m.Mkdir(ctx, RootInode, "dir1", 0755, 022, 0, &dir1, &attr); st != 0 {
-		t.Fatalf("mkdir dir1: %s", st)
+	if trash {
+		format := testFormat()
+		format.TrashDays = 1
+		require.NoError(t, m.Init(format, false))
+		defer func() { require.NoError(t, m.Init(testFormat(), false)) }()
 	}
-	if st := m.Mkdir(ctx, RootInode, "dir2", 0755, 022, 0, &dir2, &attr); st != 0 {
-		t.Fatalf("mkdir dir2: %s", st)
-	}
-	if st := m.Mkdir(ctx, RootInode, "dir3", 0755, 022, 0, &dir3, &attr); st != 0 {
-		t.Fatalf("mkdir dir3: %s", st)
-	}
-	defer func() {
-		m.Rmdir(ctx, RootInode, "dir1")
-		m.Rmdir(ctx, RootInode, "dir2")
-		m.Rmdir(ctx, RootInode, "dir3")
-	}()
-
-	if err := m.NewSession(true); err != nil {
-		t.Fatalf("new session: %s", err)
-	}
+	require.NoError(t, m.NewSession(true))
 	defer m.CloseSession()
 
-	// Test 1: Rename file from dir1 to dir2 (cross-directory, no overwrite)
-	assertInodes(t, m, "Test 1 pre-condition dir1", dir1, 0)
-	assertInodes(t, m, "Test 1 pre-condition dir2", dir2, 0)
-	{
-		if st := m.Create(ctx, dir1, "file1", 0644, 022, 0, &file1Inode, &attr); st != 0 {
-			t.Fatalf("create file1: %s", st)
-		}
-		assertInodes(t, m, "Test 1 after create dir1", dir1, 1)
-		if st := m.Rename(ctx, dir1, "file1", dir2, "file1", 0, &file1Inode, &attr); st != 0 {
-			t.Fatalf("rename file1 to dir2: %s", st)
-		}
-		assertInodes(t, m, "Test 1 dir1 after rename", dir1, 0)
-		assertInodes(t, m, "Test 1 dir2 after rename", dir2, 1)
-		if st := m.Unlink(ctx, dir2, "file1"); st != 0 {
-			t.Fatalf("cleanup dir2/file1: %s", st)
-		}
-		assertInodes(t, m, "Test 1 cleanup dir2", dir2, 0)
-		t.Logf("Test 1 passed: cross-dir rename without overwrite")
+	var dir1, dir2 Ino
+	require.Zero(t, m.Mkdir(ctx, RootInode, "rename-src", 0755, 022, 0, &dir1, nil))
+	require.Zero(t, m.Mkdir(ctx, RootInode, "rename-dst", 0755, 022, 0, &dir2, nil))
+	defer m.Rmdir(ctx, RootInode, "rename-src")
+	defer m.Rmdir(ctx, RootInode, "rename-dst")
+
+	create := func(t *testing.T, dir Ino, name string) Ino {
+		t.Helper()
+		var ino Ino
+		require.Zero(t, m.Create(ctx, dir, name, 0644, 022, 0, &ino, nil))
+		t.Cleanup(func() { assert.Zero(t, m.Close(ctx, ino)) })
+		return ino
+	}
+	checkEntry := func(t *testing.T, dir Ino, name string, want Ino) {
+		t.Helper()
+		var got Ino
+		require.Zero(t, m.Lookup(ctx, dir, name, &got, &Attr{}, false))
+		require.Equal(t, want, got)
+	}
+	checkTrash := func(t *testing.T, dir, ino Ino, name string) (Ino, string) {
+		t.Helper()
+		var attr Attr
+		require.Zero(t, m.GetAttr(ctx, ino, &attr))
+		require.True(t, attr.Parent.IsTrash(), "inode %d has parent %d", ino, attr.Parent)
+		entry := m.getBase().trashEntry(dir, ino, name)
+		checkEntry(t, attr.Parent, entry, ino)
+		return attr.Parent, entry
 	}
 
-	// Test 2: Rename file within same directory (no overwrite)
-	assertInodes(t, m, "Test 2 pre-condition dir1", dir1, 0)
-	{
-		if st := m.Create(ctx, dir1, "file2", 0644, 022, 0, &file2Inode, &attr); st != 0 {
-			t.Fatalf("create file2: %s", st)
-		}
-		assertInodes(t, m, "Test 2 after create dir1", dir1, 1)
-		if st := m.Rename(ctx, dir1, "file2", dir1, "file3", 0, &file2Inode, &attr); st != 0 {
-			t.Fatalf("rename file2 to file3 in same dir: %s", st)
-		}
-		assertInodes(t, m, "Test 2 same dir after rename", dir1, 1)
-		if st := m.Unlink(ctx, dir1, "file3"); st != 0 {
-			t.Fatalf("cleanup dir1/file3: %s", st)
-		}
-		assertInodes(t, m, "Test 2 cleanup dir1", dir1, 0)
-		t.Logf("Test 2 passed: same-dir rename without overwrite")
-	}
-
-	// Test 3: Rename with overwrite in same directory (trash disabled)
-	assertInodes(t, m, "Test 3 pre-condition dir1", dir1, 0)
-	{
-		if st := m.Create(ctx, dir1, "file4", 0644, 022, 0, &file1Inode, &attr); st != 0 {
-			t.Fatalf("create file4: %s", st)
-		}
-		if st := m.Create(ctx, dir1, "file5", 0644, 022, 0, &file2Inode, &attr); st != 0 {
-			t.Fatalf("create file5: %s", st)
-		}
-		assertInodes(t, m, "Test 3 after creates dir1", dir1, 2)
-		if st := m.Rename(ctx, dir1, "file4", dir1, "file5", 0, &file1Inode, &attr); st != 0 {
-			t.Fatalf("rename file4 to file5 (overwrite): %s", st)
-		}
-		assertInodes(t, m, "Test 3 overwrite inodes", dir1, 1)
-		if st := m.Unlink(ctx, dir1, "file5"); st != 0 {
-			t.Fatalf("cleanup file5 after Test 3: %s", st)
-		}
-		assertInodes(t, m, "Test 3 cleanup dir1", dir1, 0)
-		t.Logf("Test 3 passed: same-dir rename with overwrite")
-	}
-
-	// Test 4: Rename with overwrite across directories
-	assertInodes(t, m, "Test 4 pre-condition dir2", dir2, 0)
-	assertInodes(t, m, "Test 4 pre-condition dir3", dir3, 0)
-	{
-		if st := m.Create(ctx, dir2, "file1", 0644, 022, 0, &file1Inode, &attr); st != 0 {
-			t.Fatalf("create file1 in dir2: %s", st)
-		}
-		if st := m.Create(ctx, dir3, "file_src", 0644, 022, 0, &file2Inode, &attr); st != 0 {
-			t.Fatalf("create file_src in dir3: %s", st)
-		}
-		assertInodes(t, m, "Test 4 after create dir2", dir2, 1)
-		assertInodes(t, m, "Test 4 after create dir3", dir3, 1)
-		if st := m.Rename(ctx, dir3, "file_src", dir2, "file1", 0, &file2Inode, &attr); st != 0 {
-			t.Fatalf("rename file_src to file1 (overwrite cross-dir): %s", st)
-		}
-		assertInodes(t, m, "Test 4 dir2 after rename", dir2, 1)
-		assertInodes(t, m, "Test 4 dir3 after rename", dir3, 0)
-		if st := m.Unlink(ctx, dir2, "file1"); st != 0 {
-			t.Fatalf("cleanup dir2/file1: %s", st)
-		}
-		assertInodes(t, m, "Test 4 cleanup dir2", dir2, 0)
-		t.Logf("Test 4 passed: cross-dir rename with overwrite")
-	}
-
-	// Test 5: Exchange rename across directories
-	assertInodes(t, m, "Test 5 pre-condition dir1", dir1, 0)
-	assertInodes(t, m, "Test 5 pre-condition dir3", dir3, 0)
-	{
-		if st := m.Create(ctx, dir1, "ex1", 0644, 022, 0, &file1Inode, &attr); st != 0 {
-			t.Fatalf("create ex1: %s", st)
-		}
-		if st := m.Create(ctx, dir3, "ex2", 0644, 022, 0, &file2Inode, &attr); st != 0 {
-			t.Fatalf("create ex2: %s", st)
-		}
-		assertInodes(t, m, "Test 5 after create dir1", dir1, 1)
-		assertInodes(t, m, "Test 5 after create dir3", dir3, 1)
-		if st := m.Rename(ctx, dir1, "ex1", dir3, "ex2", RenameExchange, &file1Inode, &attr); st != 0 {
-			t.Fatalf("rename exchange ex1 <-> ex2: %s", st)
-		}
-		assertInodes(t, m, "Test 5 dir1 after exchange", dir1, 1)
-		assertInodes(t, m, "Test 5 dir3 after exchange", dir3, 1)
-		if st := m.Unlink(ctx, dir1, "ex1"); st != 0 {
-			t.Fatalf("cleanup ex1 after Test 5: %s", st)
-		}
-		if st := m.Unlink(ctx, dir3, "ex2"); st != 0 {
-			t.Fatalf("cleanup ex2 after Test 5: %s", st)
-		}
-		assertInodes(t, m, "Test 5 cleanup dir1", dir1, 0)
-		assertInodes(t, m, "Test 5 cleanup dir3", dir3, 0)
-		t.Logf("Test 5 passed: exchange rename")
-	}
-
-	// Test 6: Same-directory exchange
-	assertInodes(t, m, "Test 6 pre-condition dir1", dir1, 0)
-	{
-		if st := m.Create(ctx, dir1, "file_a", 0644, 022, 0, &file1Inode, &attr); st != 0 {
-			t.Fatalf("create file_a: %s", st)
-		}
-		if st := m.Create(ctx, dir1, "file_b", 0644, 022, 0, &file2Inode, &attr); st != 0 {
-			t.Fatalf("create file_b: %s", st)
-		}
-		assertInodes(t, m, "Test 6 after creates dir1", dir1, 2)
-		if st := m.Rename(ctx, dir1, "file_a", dir1, "file_b", RenameExchange, &file1Inode, &attr); st != 0 {
-			t.Fatalf("rename same-dir exchange file_a <-> file_b: %s", st)
-		}
-		assertInodes(t, m, "Test 6 same dir after exchange", dir1, 2)
-		if st := m.Unlink(ctx, dir1, "file_b"); st != 0 {
-			t.Fatalf("cleanup dir1/file_b: %s", st)
-		}
-		if st := m.Unlink(ctx, dir1, "file_a"); st != 0 {
-			t.Fatalf("cleanup dir1/file_a: %s", st)
-		}
-		assertInodes(t, m, "Test 6 cleanup dir1", dir1, 0)
-		t.Logf("Test 6 passed: same-dir exchange rename")
-	}
-
-	// Test 7: Renaming between hard links of the same file is a no-op
-	assertInodes(t, m, "Test 7 pre-condition dir1", dir1, 0)
-	assertInodes(t, m, "Test 7 pre-condition dir2", dir2, 0)
-	{
-		if st := m.Create(ctx, dir1, "link1", 0644, 022, 0, &file1Inode, &attr); st != 0 {
-			t.Fatalf("create link1: %s", st)
-		}
-		if st := m.Link(ctx, file1Inode, dir2, "link2", &attr); st != 0 {
-			t.Fatalf("link link2: %s", st)
-		}
-		assertInodes(t, m, "Test 7 after link dir1", dir1, 1)
-		assertInodes(t, m, "Test 7 after link dir2", dir2, 1)
-		for _, flags := range []uint32{0, RenameExchange} {
-			var inode Ino
-			var rattr Attr
-			if st := m.Rename(ctx, dir1, "link1", dir2, "link2", flags, &inode, &rattr); st != 0 {
-				t.Fatalf("rename link1 to link2 (flags %d): %s", flags, st)
-			}
-			if inode != file1Inode || rattr.Typ != TypeFile || rattr.Nlink != 2 {
-				t.Fatalf("rename link1 to link2 (flags %d): inode=%d type=%d nlink=%d, want inode=%d type=%d nlink=2",
-					flags, inode, rattr.Typ, rattr.Nlink, file1Inode, TypeFile)
-			}
-			for _, e := range []struct {
-				parent Ino
-				name   string
-			}{{dir1, "link1"}, {dir2, "link2"}} {
-				if st := m.Lookup(ctx, e.parent, e.name, &inode, &rattr, false); st != 0 || inode != file1Inode {
-					t.Fatalf("lookup %s after rename (flags %d): inode=%d st=%s, want %d", e.name, flags, inode, st, file1Inode)
+	for _, tc := range []struct {
+		name      string
+		dst       Ino
+		overwrite bool
+		flags     uint32
+	}{
+		{"SameDir", dir1, false, 0},
+		{"CrossDir", dir2, false, 0},
+		{"SameDirOverwrite", dir1, true, 0},
+		{"CrossDirOverwrite", dir2, true, 0},
+		{"SameDirExchange", dir1, true, RenameExchange},
+		{"CrossDirExchange", dir2, true, RenameExchange},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			assertInodes(t, m, "initial source", dir1, 0)
+			assertInodes(t, m, "initial destination", dir2, 0)
+			src := create(t, dir1, "from")
+			assertInodes(t, m, "after create source", dir1, 1)
+			var dst Ino
+			if tc.overwrite {
+				dst = create(t, tc.dst, "to")
+				if tc.dst == dir1 {
+					assertInodes(t, m, "before rename", dir1, 2)
+				} else {
+					assertInodes(t, m, "before rename destination", dir2, 1)
 				}
 			}
-			assertInodes(t, m, fmt.Sprintf("Test 7 dir1 after rename (flags %d)", flags), dir1, 1)
-			assertInodes(t, m, fmt.Sprintf("Test 7 dir2 after rename (flags %d)", flags), dir2, 1)
-		}
-		if st := m.Unlink(ctx, dir1, "link1"); st != 0 {
-			t.Fatalf("cleanup dir1/link1: %s", st)
-		}
-		if st := m.Unlink(ctx, dir2, "link2"); st != 0 {
-			t.Fatalf("cleanup dir2/link2: %s", st)
-		}
-		assertInodes(t, m, "Test 7 cleanup dir1", dir1, 0)
-		assertInodes(t, m, "Test 7 cleanup dir2", dir2, 0)
-		t.Logf("Test 7 passed: rename between hard links")
-	}
-}
-
-func testRenameDirStatWithTrash(t *testing.T, m Meta) {
-	format := testFormat()
-	format.TrashDays = 1
-	if err := m.Init(format, false); err != nil {
-		t.Fatalf("init with trash: %v", err)
-	}
-	defer func() {
-		if err := m.Init(testFormat(), false); err != nil {
-			t.Fatalf("init: %v", err)
-		}
-	}()
-
-	ctx := Background()
-	var dir1, dir2 Ino
-	var file1Inode, file2Inode Ino
-	var attr = Attr{}
-
-	if st := m.Mkdir(ctx, RootInode, "trash_dir1", 0755, 022, 0, &dir1, &attr); st != 0 {
-		t.Fatalf("mkdir trash_dir1: %s", st)
-	}
-	if st := m.Mkdir(ctx, RootInode, "trash_dir2", 0755, 022, 0, &dir2, &attr); st != 0 {
-		t.Fatalf("mkdir trash_dir2: %s", st)
-	}
-	defer func() {
-		m.Rmdir(ctx, RootInode, "trash_dir1")
-		m.Rmdir(ctx, RootInode, "trash_dir2")
-	}()
-
-	if err := m.NewSession(true); err != nil {
-		t.Fatalf("new session: %s", err)
-	}
-	defer m.CloseSession()
-
-	// Test with trash enabled: overwrite should move to trash instead of delete
-	{
-		assertInodes(t, m, "Test trash overwrite pre-condition dir1", dir1, 0)
-		if st := m.Create(ctx, dir1, "trash_file1", 0644, 022, 0, &file1Inode, &attr); st != 0 {
-			t.Fatalf("create trash_file1: %s", st)
-		}
-		if st := m.Create(ctx, dir1, "trash_file2", 0644, 022, 0, &file2Inode, &attr); st != 0 {
-			t.Fatalf("create trash_file2: %s", st)
-		}
-		assertInodes(t, m, "Test trash overwrite after creates dir1", dir1, 2)
-		if st := m.Rename(ctx, dir1, "trash_file1", dir1, "trash_file2", 0, &file1Inode, &attr); st != 0 {
-			t.Fatalf("rename with trash enabled: %s", st)
-		}
-		assertInodes(t, m, "Test trash overwrite", dir1, 1)
-		overwritten := Attr{}
-		if st := m.GetAttr(ctx, file2Inode, &overwritten); st != 0 && st != syscall.ENOENT {
-			t.Fatalf("Test trash overwrite: getattr overwritten inode %d: %s", file2Inode, st)
-		} else if st == 0 && overwritten.Parent <= TrashInode {
-			t.Fatalf("Test trash overwrite: overwritten inode %d should be moved to trash or deleted, parent=%d", file2Inode, overwritten.Parent)
-		}
-		if st := m.Unlink(ctx, dir1, "trash_file2"); st != 0 {
-			t.Fatalf("cleanup trash_file2: %s", st)
-		}
-		assertInodes(t, m, "Test trash overwrite cleanup dir1", dir1, 0)
-		t.Logf("Test trash overwrite passed")
+			require.Zero(t, m.Rename(ctx, dir1, "from", tc.dst, "to", tc.flags, nil, nil))
+			checkEntry(t, tc.dst, "to", src)
+			if tc.flags == RenameExchange {
+				checkEntry(t, dir1, "from", dst)
+				if tc.dst == dir1 {
+					assertInodes(t, m, "after exchange", dir1, 2)
+				} else {
+					assertInodes(t, m, "after exchange source", dir1, 1)
+					assertInodes(t, m, "after exchange destination", dir2, 1)
+				}
+				require.Zero(t, m.Unlink(ctx, dir1, "from"))
+			} else {
+				assertInodes(t, m, "after rename destination", tc.dst, 1)
+				if tc.dst != dir1 {
+					assertInodes(t, m, "after rename source", dir1, 0)
+				}
+				if trash && tc.overwrite {
+					checkTrash(t, tc.dst, dst, "to")
+				}
+			}
+			require.Zero(t, m.Unlink(ctx, tc.dst, "to"))
+			assertInodes(t, m, "cleanup source", dir1, 0)
+			assertInodes(t, m, "cleanup destination", dir2, 0)
+		})
 	}
 
-	// Test cross-directory overwrite with trash enabled
-	{
-		assertInodes(t, m, "Test trash cross-dir pre-condition dir1", dir1, 0)
-		assertInodes(t, m, "Test trash cross-dir pre-condition dir2", dir2, 0)
-		if st := m.Create(ctx, dir1, "cross_trash1", 0644, 022, 0, &file1Inode, &attr); st != 0 {
-			t.Fatalf("create cross_trash1: %s", st)
-		}
-		if st := m.Create(ctx, dir2, "cross_trash2", 0644, 022, 0, &file2Inode, &attr); st != 0 {
-			t.Fatalf("create cross_trash2: %s", st)
-		}
-		assertInodes(t, m, "Test trash cross-dir after create dir1", dir1, 1)
-		assertInodes(t, m, "Test trash cross-dir after create dir2", dir2, 1)
-		if st := m.Rename(ctx, dir1, "cross_trash1", dir2, "cross_trash2", 0, &file1Inode, &attr); st != 0 {
-			t.Fatalf("rename cross_trash1 to cross_trash2 (overwrite with trash): %s", st)
-		}
-		assertInodes(t, m, "Test trash cross-dir dir1", dir1, 0)
-		assertInodes(t, m, "Test trash cross-dir dir2", dir2, 1)
-		overwritten := Attr{}
-		if st := m.GetAttr(ctx, file2Inode, &overwritten); st != 0 && st != syscall.ENOENT {
-			t.Fatalf("Test trash cross-dir overwrite: getattr overwritten inode %d: %s", file2Inode, st)
-		} else if st == 0 && overwritten.Parent <= TrashInode {
-			t.Fatalf("Test trash cross-dir overwrite: overwritten inode %d should be moved to trash or deleted, parent=%d", file2Inode, overwritten.Parent)
-		}
-		if st := m.Unlink(ctx, dir2, "cross_trash2"); st != 0 {
-			t.Fatalf("cleanup cross_trash2: %s", st)
-		}
-		assertInodes(t, m, "Test trash cross-dir cleanup dir2", dir2, 0)
-		t.Logf("Test trash cross-dir overwrite passed")
+	if trash {
+		t.Run("RestoreWithOverwrite", func(t *testing.T) {
+			// Keep the source out of the open-file cache so GetAttr reads
+			// its new parent immediately after Unlink.
+			var src Ino
+			require.Zero(t, m.Mknod(ctx, dir1, "from", TypeFile, 0644, 022, 0, "", &src, nil))
+			dst := create(t, dir2, "victim")
+			require.Zero(t, m.Unlink(ctx, dir1, "from"))
+			trashDir, name := checkTrash(t, dir1, src, "from")
+			assertInodes(t, m, "before restore source", dir1, 0)
+			assertInodes(t, m, "before restore destination", dir2, 1)
+
+			require.Equal(t, syscall.ENOENT, m.Rename(ctx, dir1, "from", dir2, "victim", 0, nil, nil))
+			checkEntry(t, dir2, "victim", dst)
+			require.Zero(t, m.Rename(ctx, trashDir, name, dir2, "victim", 0, nil, nil))
+			checkEntry(t, dir2, "victim", src)
+			checkTrash(t, dir2, dst, "victim")
+			require.Equal(t, syscall.ENOENT, m.Lookup(ctx, trashDir, name, new(Ino), &Attr{}, false))
+			assertInodes(t, m, "after restore source", dir1, 0)
+			assertInodes(t, m, "after restore destination", dir2, 1)
+			require.Zero(t, m.Unlink(ctx, dir2, "victim"))
+			assertInodes(t, m, "cleanup destination", dir2, 0)
+		})
+		return
 	}
 
-	// Test exchange with trash enabled
-	{
-		assertInodes(t, m, "Test trash exchange pre-condition dir1", dir1, 0)
-		assertInodes(t, m, "Test trash exchange pre-condition dir2", dir2, 0)
-		if st := m.Create(ctx, dir1, "ex_trash1", 0644, 022, 0, &file1Inode, &attr); st != 0 {
-			t.Fatalf("create ex_trash1: %s", st)
+	t.Run("SameInode", func(t *testing.T) {
+		// Renaming between hard links of the same file is a no-op.
+		src := create(t, dir1, "link1")
+		require.Zero(t, m.Link(ctx, src, dir2, "link2", nil))
+		assertInodes(t, m, "after link source", dir1, 1)
+		assertInodes(t, m, "after link destination", dir2, 1)
+		for _, flags := range []uint32{0, RenameExchange} {
+			var ino Ino
+			var attr Attr
+			require.Zero(t, m.Rename(ctx, dir1, "link1", dir2, "link2", flags, &ino, &attr))
+			require.Equal(t, src, ino)
+			require.Equal(t, uint8(TypeFile), attr.Typ)
+			require.Equal(t, uint32(2), attr.Nlink)
+			checkEntry(t, dir1, "link1", src)
+			checkEntry(t, dir2, "link2", src)
+			assertInodes(t, m, "source after rename", dir1, 1)
+			assertInodes(t, m, "destination after rename", dir2, 1)
 		}
-		if st := m.Create(ctx, dir2, "ex_trash2", 0644, 022, 0, &file2Inode, &attr); st != 0 {
-			t.Fatalf("create ex_trash2: %s", st)
-		}
-		assertInodes(t, m, "Test trash exchange after create dir1", dir1, 1)
-		assertInodes(t, m, "Test trash exchange after create dir2", dir2, 1)
-		if st := m.Rename(ctx, dir1, "ex_trash1", dir2, "ex_trash2", RenameExchange, &file1Inode, &attr); st != 0 {
-			t.Fatalf("rename exchange with trash: %s", st)
-		}
-		assertInodes(t, m, "Test trash exchange dir1", dir1, 1)
-		assertInodes(t, m, "Test trash exchange dir2", dir2, 1)
-		if st := m.Unlink(ctx, dir1, "ex_trash1"); st != 0 {
-			t.Fatalf("cleanup ex_trash1: %s", st)
-		}
-		if st := m.Unlink(ctx, dir2, "ex_trash2"); st != 0 {
-			t.Fatalf("cleanup ex_trash2: %s", st)
-		}
-		assertInodes(t, m, "Test trash exchange cleanup dir1", dir1, 0)
-		assertInodes(t, m, "Test trash exchange cleanup dir2", dir2, 0)
-		t.Logf("Test trash exchange passed")
-	}
-
-	// Test 7: Restore from trash with overwrite
-	{
-		if st := m.Create(ctx, dir1, "to_trash", 0644, 022, 0, &file1Inode, &attr); st != 0 {
-			t.Fatalf("create to_trash: %s", st)
-		}
-		var trashInode Ino
-		if st := m.GetAttr(ctx, file1Inode, &attr); st != 0 {
-			t.Fatalf("getattr to_trash: %s", st)
-		}
-		if st := m.Create(ctx, dir2, "victim", 0644, 022, 0, &file2Inode, &attr); st != 0 {
-			t.Fatalf("create victim: %s", st)
-		}
-		m.FlushSession()
-		if st := m.Unlink(ctx, dir1, "to_trash"); st != 0 {
-			t.Fatalf("unlink to_trash: %s", st)
-		}
-		time.Sleep(500 * time.Millisecond)
-		m.FlushSession()
-		if !trashInode.IsTrash() {
-			trashInode = file1Inode
-		}
-		assertInodes(t, m, "Test 7 before rename dir1", dir1, 0)
-		assertInodes(t, m, "Test 7 before rename dir2", dir2, 1)
-		st := m.Rename(ctx, dir1, "to_trash", dir2, "victim", 0, &trashInode, &attr)
-		if st == 0 {
-			m.FlushSession()
-			assertInodes(t, m, "Test 7 after rename dir1", dir1, 0)
-			assertInodes(t, m, "Test 7 after rename dir2", dir2, 1)
-			t.Logf("Test 7 passed: restore from trash with overwrite")
-		} else {
-			t.Logf("Test 7 skipped: rename from trash not allowed (expected for security)")
-		}
-		if st := m.Unlink(ctx, dir2, "victim"); st != 0 && st != syscall.ENOENT {
-			t.Fatalf("cleanup victim: %s", st)
-		}
-		assertInodes(t, m, "Test 7 cleanup dir2", dir2, 0)
-	}
-
-	// Test 8: Same-dir exchange with trash enabled
-	{
-		assertInodes(t, m, "Test 8 pre-condition dir1", dir1, 0)
-		if st := m.Create(ctx, dir1, "trash_a", 0644, 022, 0, &file1Inode, &attr); st != 0 {
-			t.Fatalf("create trash_a: %s", st)
-		}
-		if st := m.Create(ctx, dir1, "trash_b", 0644, 022, 0, &file2Inode, &attr); st != 0 {
-			t.Fatalf("create trash_b: %s", st)
-		}
-		assertInodes(t, m, "Test 8 after creates dir1", dir1, 2)
-		if st := m.Rename(ctx, dir1, "trash_a", dir1, "trash_b", RenameExchange, &file1Inode, &attr); st != 0 {
-			t.Fatalf("rename same-dir exchange with trash: %s", st)
-		}
-		assertInodes(t, m, "Test 8 same-dir exchange", dir1, 2)
-		if st := m.Unlink(ctx, dir1, "trash_b"); st != 0 {
-			t.Fatalf("cleanup trash_b: %s", st)
-		}
-		if st := m.Unlink(ctx, dir1, "trash_a"); st != 0 {
-			t.Fatalf("cleanup trash_a: %s", st)
-		}
-		assertInodes(t, m, "Test 8 cleanup dir1", dir1, 0)
-		t.Logf("Test 8 passed: same-dir exchange with trash")
-	}
+		require.Zero(t, m.Unlink(ctx, dir1, "link1"))
+		require.Zero(t, m.Unlink(ctx, dir2, "link2"))
+		assertInodes(t, m, "cleanup source", dir1, 0)
+		assertInodes(t, m, "cleanup destination", dir2, 0)
+	})
 }
