@@ -28,6 +28,68 @@ import (
 	"github.com/juicedata/juicefs/pkg/utils"
 )
 
+const maxResults = 10000
+
+// ListAll lists all keys that starts at marker from object storage. The keys are
+// in order unless ctx is marked by WithUnorderedList.
+func ListAll(ctx context.Context, store ObjectStorage, prefix, marker string, followLink bool) (<-chan Object, error) {
+	store = WithRetry(store)
+	sort := !isUnorderedList(ctx)
+	if ch, err := store.ListAll(ctx, prefix, marker, followLink); err == nil {
+		return ch, nil
+	} else if !errors.Is(err, notSupported) {
+		return nil, err
+	}
+
+	startTime := time.Now()
+	out := make(chan Object, maxResults)
+	logger.Debugf("Listing objects from %s marker %q", store, marker)
+	objs, hasMore, nextToken, err := store.List(ctx, prefix, marker, "", "", maxResults, followLink)
+	if errors.Is(err, notSupported) {
+		return ListAllWithDelimiter(ctx, store, prefix, marker, "", followLink)
+	}
+	if err != nil {
+		logger.Errorf("Can't list %s: %s", store, err.Error())
+		return nil, err
+	}
+	logger.Debugf("Found %d object from %s in %s", len(objs), store, time.Since(startTime))
+	go func() {
+		defer close(out)
+		lastkey := ""
+		first := true
+		for {
+			for _, obj := range objs {
+				key := obj.Key()
+				if sort && !first && key <= lastkey {
+					logger.Errorf("The keys are out of order: marker %q, last %q current %q", marker, lastkey, key)
+					out <- nil
+					return
+				}
+				lastkey = key
+				out <- obj
+				first = false
+			}
+			if !hasMore {
+				break
+			}
+
+			marker = lastkey
+			startTime = time.Now()
+			logger.Debugf("Continue listing objects from %s marker %q", store, marker)
+			var nextToken2 string
+			objs, hasMore, nextToken2, err = store.List(ctx, prefix, marker, nextToken, "", maxResults, followLink)
+			if err != nil {
+				logger.Errorf("Stop listing %s at marker %q: %s", store, marker, err)
+				out <- nil
+				return
+			}
+			nextToken = nextToken2
+			logger.Debugf("Found %d object from %s in %s", len(objs), store, time.Since(startTime))
+		}
+	}()
+	return out, nil
+}
+
 type listThread struct {
 	sync.Mutex
 	cond      *utils.Cond
