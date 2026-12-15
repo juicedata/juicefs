@@ -282,24 +282,36 @@ func Duration(s string) time.Duration {
 	if s == "" {
 		return 0
 	}
-	v, err := strconv.ParseFloat(s, 64)
-	if err == nil {
-		return time.Microsecond * time.Duration(v*1e6)
+	// ok is false for NaN, ±Inf and values outside the int64 nanosecond range
+	toDur := func(v, unit float64) (time.Duration, bool) {
+		ns := math.Round(v * unit)
+		return time.Duration(ns), ns >= math.MinInt64 && ns < math.MaxInt64
 	}
-
-	err = nil
-	var d time.Duration
-	p := strings.Index(s, "d")
-	if p >= 0 {
-		v, err = strconv.ParseFloat(s[:p], 64)
-	}
-	if err == nil && s[p+1:] != "" {
-		d, err = time.ParseDuration(s[p+1:])
-	}
-
-	if err != nil {
+	if v, err := strconv.ParseFloat(s, 64); err == nil {
+		if d, ok := toDur(v, 1e9); ok {
+			return d
+		}
 		logger.Warnf("Invalid duration value: %s, setting it to 0", s)
 		return 0
 	}
-	return d + time.Hour*time.Duration(v*24)
+
+	var err error
+	var d, days time.Duration
+	ok := true
+	p := strings.Index(s, "d")
+	if p >= 0 {
+		var v float64
+		if v, err = strconv.ParseFloat(s[:p], 64); err == nil {
+			days, ok = toDur(v, float64(24*time.Hour))
+		}
+	}
+	if err == nil && ok && s[p+1:] != "" {
+		d, err = time.ParseDuration(s[p+1:])
+	}
+	sum := days + d
+	if err != nil || !ok || (d > 0 && sum < days) || (d < 0 && sum > days) {
+		logger.Warnf("Invalid duration value: %s, setting it to 0", s)
+		return 0
+	}
+	return sum
 }
