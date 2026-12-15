@@ -24,16 +24,12 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"math/rand"
 	"net/http"
 	"net/url"
 	"os"
-	"path/filepath"
-	"runtime"
 	"strconv"
 	"strings"
 	"sync"
-	"sync/atomic"
 	"time"
 
 	"github.com/aws/smithy-go/encoding/httpbinding"
@@ -70,10 +66,6 @@ type File interface {
 	Owner() string
 	Group() string
 	Mode() os.FileMode
-}
-
-type onlyWriter struct {
-	io.Writer
 }
 
 type file struct {
@@ -135,22 +127,6 @@ type FileSystem interface {
 }
 
 var notSupported = utils.ErrNotSUP
-
-// CheckKey returns an error wrapping utils.ErrUnsafeKey if key could escape the root of a storage that maps keys to paths.
-func CheckKey(key string) error {
-	if strings.IndexByte(key, 0) >= 0 {
-		return fmt.Errorf("%w: %q", utils.ErrUnsafeKey, key)
-	}
-	if !strings.Contains(key, "..") {
-		return nil
-	}
-	for _, e := range strings.FieldsFunc(key, func(r rune) bool { return r == '/' || runtime.GOOS == "windows" && r == '\\' }) {
-		if e == ".." {
-			return fmt.Errorf("%w: %q", utils.ErrUnsafeKey, key)
-		}
-	}
-	return nil
-}
 
 type DefaultObjectStorage struct{}
 
@@ -319,191 +295,6 @@ var bufPool = sync.Pool{
 	},
 }
 
-type listThread struct {
-	sync.Mutex
-	cond      *utils.Cond
-	ready     bool
-	err       error
-	entries   []Object
-	nextToken string
-	hasMore   bool
-}
-
-func (l *listThread) reset() {
-	l.err = nil
-	l.entries = nil
-	l.nextToken = ""
-	l.hasMore = false
-}
-
-type onPermissionErrorKey struct{}
-
-// WithOnPermissionError returns a context that invokes fn whenever
-// ListAllWithDelimiter skips a subdirectory due to a permission error.
-func WithOnPermissionError(ctx context.Context, fn func()) context.Context {
-	return context.WithValue(ctx, onPermissionErrorKey{}, fn)
-}
-
-func onPermissionError(ctx context.Context) func() {
-	fn, _ := ctx.Value(onPermissionErrorKey{}).(func())
-	return fn
-}
-
-func ListAllWithDelimiter(ctx context.Context, store ObjectStorage, prefix, start, end string, followLink bool) (<-chan Object, error) {
-	marker := start
-	if start != "" && strings.HasPrefix(start, prefix) {
-		remaining := start[len(prefix):]
-		if idx := strings.Index(remaining, "/"); idx >= 0 {
-			marker = prefix + remaining[:idx]
-		}
-	}
-	entries, _, _, err := store.List(ctx, prefix, marker, "", "/", 1e9, followLink)
-	if err != nil {
-		if !errors.Is(err, os.ErrPermission) {
-			logger.Errorf("list %s: %s", prefix, err)
-		}
-		return nil, err
-	}
-
-	onPermErr := onPermissionError(ctx)
-	listed := make(chan Object, 10240)
-	var walk func(string, []Object) error
-	walk = func(prefix string, entries []Object) error {
-		var concurrent = 10
-		var err error
-		var stopped atomic.Bool
-		defer stopped.Store(true)
-		threads := make([]listThread, concurrent)
-		for c := 0; c < concurrent; c++ {
-			t := &threads[c]
-			t.cond = utils.NewCond(t)
-			go func(c int) {
-				for i := c; i < len(entries); i += concurrent {
-					if stopped.Load() {
-						return
-					}
-					key := entries[i].Key()
-					if end != "" && key >= end {
-						break
-					}
-					if key < start && !strings.HasPrefix(start, key) {
-						continue
-					}
-					if !entries[i].IsDir() || key == prefix {
-						continue
-					}
-					t.entries, t.hasMore, t.nextToken, t.err = store.List(ctx, key, key, t.nextToken, "/", 1000, followLink) // exclude itself
-					t.Lock()
-					t.ready = true
-					t.cond.Signal()
-					for t.ready {
-						t.cond.WaitWithTimeout(time.Second)
-						if stopped.Load() {
-							t.Unlock()
-							return
-						}
-					}
-					t.Unlock()
-				}
-			}(c)
-		}
-
-		for i, e := range entries {
-			key := e.Key()
-			if end != "" && key >= end {
-				return nil
-			}
-			if key >= start {
-				listed <- e
-			} else if !strings.HasPrefix(start, key) {
-				continue
-			}
-			if !e.IsDir() || key == prefix {
-				continue
-			}
-
-			t := &threads[i%concurrent]
-			t.Lock()
-			for !t.ready {
-				t.cond.WaitWithTimeout(time.Millisecond * 10)
-			}
-			if t.err != nil {
-				if errors.Is(t.err, os.ErrPermission) {
-					logger.Warnf("skip %s: %s", key, t.err)
-					if onPermErr != nil {
-						onPermErr()
-					}
-					t.ready = false
-					t.cond.Signal()
-					t.reset()
-					t.Unlock()
-					continue
-				}
-				err = t.err
-				t.Unlock()
-				if ctx.Err() == nil {
-					logger.Errorf("list %s: %s", key, err)
-				}
-				return err
-			}
-			for t.hasMore {
-				var more []Object
-				startAfter := t.entries[len(t.entries)-1].Key()
-				more, t.hasMore, t.nextToken, t.err = store.List(ctx, key, startAfter, t.nextToken, "/", 1e9, followLink)
-				if t.err != nil {
-					err = t.err
-					t.Unlock()
-					if ctx.Err() == nil {
-						logger.Errorf("list %s: %s", key, err)
-					}
-					return err
-				}
-				t.entries = append(t.entries, more...)
-			}
-			t.ready = false
-			t.cond.Signal()
-			children := t.entries
-			t.reset()
-			t.Unlock()
-
-			err = walk(key, children)
-			if err != nil {
-				return err
-			}
-		}
-		return nil
-	}
-
-	go func() {
-		defer close(listed)
-		err := walk(prefix, entries)
-		if err != nil {
-			listed <- nil
-		}
-	}()
-	return listed, nil
-}
-
-// genNextKey returns the exclusive upper bound of a prefix, or "" if unbounded.
-func genNextKey(prefix string) string {
-	end := []byte(prefix)
-	for i := len(end) - 1; i >= 0; i-- {
-		if end[i] != 0xff {
-			end[i]++
-			return string(end[:i+1])
-		}
-	}
-	return ""
-}
-
-func generateListResult(objs []Object, limit int64) ([]Object, bool, string, error) {
-	var nextMarker string
-	if len(objs) > 0 {
-		nextMarker = objs[len(objs)-1].Key()
-	}
-	return objs, len(objs) == int(limit), nextMarker, nil
-}
-
 func decodeKey(value string, typ *string) (string, error) {
 	if typ != nil && *typ == "url" {
 		return url.QueryUnescape(value)
@@ -511,132 +302,9 @@ func decodeKey(value string, typ *string) (string, error) {
 	return value, nil
 }
 
-func TmpFilePath(parent, name string) string {
-	return filepath.Join(filepath.Dir(parent), ".jfs."+name+".tmp."+strconv.Itoa(rand.Int()))
-}
-
-type TierKey struct{}
-
-const DefaultRestoreDays = 3
-
-type SupportTier interface {
-	InitTiers(init Tiers) error
-	GetTier(ctx context.Context) Tier
-}
-
-// InitStorageTiers applies tiers and warns if explicitly configured tiers cannot be set.
-func InitStorageTiers(storage ObjectStorage, tiers Tiers) {
-	if storage == nil {
-		return
-	}
-	if tierStorage, ok := As[SupportTier](storage); ok {
-		if err := tierStorage.InitTiers(tiers); err != nil && hasConfiguredTiers(tiers) {
-			logger.Warnf("Set storage tier: %s", err)
-		}
-	} else if hasConfiguredTiers(tiers) {
-		logger.Warnf("Set storage tier: %s", notSupported)
-	}
-}
-
-func hasConfiguredTiers(tiers Tiers) bool {
-	for id, tier := range tiers {
-		if id != 0 || tier.Sc != "" || tier.Tag != "" {
-			return true
-		}
-	}
-	return false
-}
-
-type runtimeTier struct {
-	Tier
-	encodedTag string
-}
-
-type tierStorage struct {
-	tiers map[uint8]runtimeTier
-}
-
-func (b *tierStorage) GetTier(ctx context.Context) Tier {
-	return b.getRuntimeTier(ctx).Tier
-}
-
-func (b *tierStorage) getRuntimeTier(ctx context.Context) runtimeTier {
-	if id, ok := ctx.Value(TierKey{}).(uint8); ok {
-		if t, ok := b.tiers[id]; ok {
-			return t
-		}
-		logger.Warnf("invalid tier id: %d", id)
-	}
-	return b.tiers[0]
-}
-
-func (b *tierStorage) InitTiers(init Tiers) error {
-	if init == nil {
-		init = NewTiers("")
-	}
-	tiers := make(map[uint8]runtimeTier, len(init))
-	for id, t := range init {
-		tier := runtimeTier{Tier: t}
-		if t.Tag != "" && !ValidateTag(t.Tag) {
-			logger.Warnf("invalid tag %q for tier %d; ignore it", t.Tag, id)
-		} else {
-			tier.encodedTag = encodeTag(t.Tag)
-		}
-		tiers[id] = tier
-	}
-	b.tiers = tiers
-	return nil
-}
-
-func encodeTag(tag string) string {
-	if tag == "" || !ValidateTag(tag) {
-		return ""
-	}
-	parts := strings.SplitN(tag, "=", 2)
-	if len(parts) != 2 {
-		return ""
-	}
-	return url.QueryEscape(parts[0]) + "=" + url.QueryEscape(parts[1])
-}
-
-type Tier struct {
-	ID  uint8  `json:"ID"`
-	Sc  string `json:"StorageClass"`
-	Tag string `json:"Tag"`
-}
-
-func ValidateTag(tag string) bool {
-	if tag == "" {
-		return true
-	}
-	if strings.Count(tag, "=") != 1 {
-		return false
-	}
-	parts := strings.SplitN(tag, "=", 2)
-	return parts[0] != "" && parts[1] != ""
-}
-
-type Tiers map[uint8]Tier
-
-func NewTiers(defaultSc string) Tiers {
-	t := make(Tiers)
-	t[0] = Tier{
-		ID: 0,
-		Sc: defaultSc,
-	}
-	return t
-}
-
 // encodeCopySource escapes a copy-source header without encoding path separators.
 func encodeCopySource(bucket, key string) string {
 	return httpbinding.EscapePath(bucket+"/"+key, false)
-}
-
-func getOrDefaultScValue(v, defaultValue string) string {
-	if v == "" {
-		return defaultValue
-	}
-	return v
 }
 
 const s3RequestIDKey = "X-Amz-Request-Id"
