@@ -1431,9 +1431,6 @@ func (n *jfsObjects) CopyObjectPart(ctx context.Context, srcBucket, srcObject, d
 	if err = n.checkObject(ctx, srcBucket, srcObject); err != nil {
 		return
 	}
-	if err = n.checkUploadIDExists(ctx, dstBucket, dstObject, uploadID); err != nil {
-		return
-	}
 	// TODO: use CopyFileRange
 	return n.PutObjectPart(ctx, dstBucket, dstObject, uploadID, partID, srcInfo.PutObjReader, dstOpts)
 }
