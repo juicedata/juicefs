@@ -250,6 +250,9 @@ func (attr *Attr) Unmarshal(buf []byte) {
 	if rb.Left() >= 8 {
 		attr.AccessACL = rb.Get32()
 		attr.DefaultACL = rb.Get32()
+	} else {
+		attr.AccessACL = aclAPI.None
+		attr.DefaultACL = aclAPI.None
 	}
 	if rb.Left() >= 1 {
 		attr.Tier = rb.Get8()
