@@ -483,3 +483,76 @@ func TestWebdavDirPermissions(t *testing.T) {
 		})
 	}
 }
+
+func TestWebdavDisallowList(t *testing.T) {
+	jfs := createTestFS(t)
+	ctx := meta.NewContext(uint32(os.Getpid()), uint32(utils.GetCurrentUID()), []uint32{uint32(utils.GetCurrentGID())})
+	if err := jfs.Mkdir(ctx, "/dir", 0755, 0); err != 0 {
+		t.Fatal(err)
+	}
+	f, err := jfs.Create(ctx, "/dir/secret.txt", 0644, 0)
+	if err != 0 {
+		t.Fatal(err)
+	}
+	_, _ = f.Write(ctx, []byte("hello"))
+	_ = f.Close(ctx)
+	ef, err := jfs.Create(ctx, "/existing", 0644, 0)
+	if err != 0 {
+		t.Fatal(err)
+	}
+	_, _ = ef.Write(ctx, []byte("keep"))
+	_ = ef.Close(ctx)
+
+	ts := httptest.NewServer(newWebdavHandler(jfs, WebdavConfig{DisallowList: true}))
+	defer ts.Close()
+
+	for _, tc := range []struct {
+		method, path, depth, dst string
+		wantCode                 int
+		wantLeak                 bool
+	}{
+		{"GET", "/dir", "", "", http.StatusForbidden, false},
+		{"PROPFIND", "/dir", "", "", http.StatusForbidden, false},
+		{"PROPFIND", "/dir", "1", "", http.StatusForbidden, false},
+		{"PROPFIND", "/dir", "infinity", "", http.StatusForbidden, false},
+		{"PROPFIND", "/dir", "0", "", http.StatusMultiStatus, false},
+		{"PROPFIND", "/dir", "2", "", http.StatusBadRequest, false},
+		{"COPY", "/dir", "", "/copied-dir", http.StatusForbidden, false},
+		{"COPY", "/dir", "infinity", "/existing", http.StatusForbidden, false},
+		{"COPY", "/dir", "0", "/shallow-dir", http.StatusCreated, false},
+		{"GET", "/dir/secret.txt", "", "", http.StatusOK, false},
+		{"PROPFIND", "/dir/secret.txt", "0", "", http.StatusMultiStatus, true},
+	} {
+		req, err := http.NewRequest(tc.method, ts.URL+tc.path, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if tc.depth != "" {
+			req.Header.Set("Depth", tc.depth)
+		}
+		if tc.dst != "" {
+			req.Header.Set("Destination", ts.URL+tc.dst)
+		}
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		body, _ := io.ReadAll(resp.Body)
+		_ = resp.Body.Close()
+		if resp.StatusCode != tc.wantCode {
+			t.Fatalf("%s %s (Depth=%q): status=%d, want %d", tc.method, tc.path, tc.depth, resp.StatusCode, tc.wantCode)
+		}
+		if !tc.wantLeak && strings.Contains(string(body), "secret.txt") {
+			t.Fatalf("%s %s (Depth=%q): leaked secret.txt in body", tc.method, tc.path, tc.depth)
+		}
+	}
+	if _, errno := jfs.Stat(ctx, "/copied-dir"); errno != syscall.ENOENT {
+		t.Fatalf("COPY /dir created /copied-dir: stat=%s", errno)
+	}
+	if info, errno := jfs.Stat(ctx, "/existing"); errno != 0 || info.IsDir() || info.Size() != 4 {
+		t.Fatalf("COPY /dir modified /existing: info=%v errno=%s", info, errno)
+	}
+	if _, errno := jfs.Stat(ctx, "/shallow-dir/secret.txt"); errno != syscall.ENOENT {
+		t.Fatalf("COPY /dir (Depth=0) copied child: stat=%s", errno)
+	}
+}

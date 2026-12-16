@@ -256,6 +256,9 @@ func (f *davFile) Write(buf []byte) (n int, err error) {
 }
 
 func (f *davFile) Readdir(count int) (fi []os.FileInfo, err error) {
+	if f.config.DisallowList {
+		return nil, os.ErrPermission
+	}
 	fi, err = f.File.Readdir(f.mctx, count)
 	// skip the first two (. and ..)
 	for len(fi) > 0 && (fi[0].Name() == "." || fi[0].Name() == "..") {
@@ -318,6 +321,18 @@ func (h *indexHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			r.Method = "PROPFIND"
 			if r.Header.Get("Depth") == "" {
 				r.Header.Add("Depth", "1")
+			}
+		}
+	}
+	if h.DisallowList && strings.HasPrefix(r.URL.Path, h.Handler.Prefix) {
+		depth := r.Header.Get("Depth")
+		disallow := (r.Method == "PROPFIND" && (depth == "" || depth == "1" || depth == "infinity")) ||
+			(r.Method == "COPY" && (depth == "" || depth == "infinity"))
+		if disallow {
+			info, err := h.Handler.FileSystem.Stat(r.Context(), strings.TrimPrefix(r.URL.Path, h.Handler.Prefix))
+			if err == nil && info.IsDir() {
+				http.Error(w, "Forbidden", http.StatusForbidden)
+				return
 			}
 		}
 	}
