@@ -253,7 +253,15 @@ func parseRanges(spec string) ([]ByteRange, error) {
 	return merged, nil
 }
 
+// maxSymlinkFollow is the number of symlinks followed while resolving a path, same as Linux.
+const maxSymlinkFollow = 40
+
 func (c *CacheFiller) resolve(ctx meta.Context, p string, inode *Ino, attr *Attr) syscall.Errno {
+	symlinks := 0
+	return c.resolveFollow(ctx, p, inode, attr, &symlinks)
+}
+
+func (c *CacheFiller) resolveFollow(ctx meta.Context, p string, inode *Ino, attr *Attr, symlinks *int) syscall.Errno {
 	var inodePrefix = "inode:"
 	if strings.HasPrefix(p, inodePrefix) {
 		i, err := strconv.ParseUint(p[len(inodePrefix):], 10, 64)
@@ -267,7 +275,9 @@ func (c *CacheFiller) resolve(ctx meta.Context, p string, inode *Ino, attr *Attr
 	}
 	p = strings.Trim(p, "/")
 	err := c.meta.Resolve(ctx, 1, p, inode, attr, false)
-	if err != syscall.ENOTSUP {
+	// Resolve doesn't follow a symlink in the last component (the Redis script returns
+	// the symlink itself), so walk the path below to follow it.
+	if err != syscall.ENOTSUP && (err != 0 || attr.Typ != meta.TypeSymlink) {
 		return err
 	}
 
@@ -293,6 +303,9 @@ func (c *CacheFiller) resolve(ctx meta.Context, p string, inode *Ino, attr *Attr
 			return err
 		}
 		if attr.Typ == meta.TypeSymlink {
+			if *symlinks++; *symlinks > maxSymlinkFollow {
+				return syscall.ELOOP
+			}
 			var buf []byte
 			if err = c.meta.ReadLink(ctx, *inode, &buf); err != 0 {
 				return err
@@ -302,7 +315,7 @@ func (c *CacheFiller) resolve(ctx meta.Context, p string, inode *Ino, attr *Attr
 				return syscall.ENOTSUP
 			}
 			target = path.Join(strings.Join(ss[:i], "/"), target)
-			if err = c.resolve(ctx, target, inode, attr); err != 0 {
+			if err = c.resolveFollow(ctx, target, inode, attr, symlinks); err != 0 {
 				return err
 			}
 		}

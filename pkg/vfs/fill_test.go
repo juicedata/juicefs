@@ -19,6 +19,7 @@ package vfs
 import (
 	"os"
 	"reflect"
+	"strings"
 	"syscall"
 	"testing"
 
@@ -49,6 +50,68 @@ func TestFill(t *testing.T) {
 	}
 	// bad cases
 	v.cacheFiller.Cache(meta.Background(), WarmupCache, []string{"/test/file", "/sym2", "/sym3", "/.stats", "/not_exists"}, 2, nil)
+}
+
+// lastSymlinkMeta resolves paths like the Redis script: it walks the path with Lookup and
+// returns a symlink in the last component without following it.
+type lastSymlinkMeta struct {
+	meta.Meta
+}
+
+func (m lastSymlinkMeta) Resolve(ctx meta.Context, parent Ino, p string, inode *Ino, attr *Attr, force bool) syscall.Errno {
+	*inode = parent
+	ss := strings.Split(p, "/")
+	for i, name := range ss {
+		if err := m.Lookup(ctx, *inode, name, inode, attr, false); err != 0 {
+			return err
+		}
+		if attr.Typ == meta.TypeSymlink && i < len(ss)-1 {
+			return syscall.ENOTSUP
+		}
+	}
+	return 0
+}
+
+func TestFillTrailingSymlink(t *testing.T) {
+	v, _ := createTestVFS(nil, "")
+	ctx := NewLogContext(meta.Background())
+	dir, _ := v.Mkdir(ctx, 1, "dir", 0777, 022)
+	fe, fh, _ := v.Create(ctx, dir.Inode, "file", 0644, 0, uint32(os.O_WRONLY))
+	_ = v.Write(ctx, fe.Inode, []byte("hello"), 0, fh)
+	_ = v.Flush(ctx, fe.Inode, fh, 0)
+	v.Release(ctx, fe.Inode, fh)
+	_, _ = v.Symlink(ctx, "file", dir.Inode, "link_file")
+	_, _ = v.Symlink(ctx, "dir", 1, "link_dir")
+	_, _ = v.Symlink(ctx, "loop2", 1, "loop1")
+	_, _ = v.Symlink(ctx, "loop1", 1, "loop2")
+	v.cacheFiller.meta = lastSymlinkMeta{v.Meta}
+
+	cases := []struct {
+		path  string
+		inode Ino
+		err   syscall.Errno
+	}{
+		{"/dir/link_file", fe.Inode, 0},
+		{"/link_dir", dir.Inode, 0},
+		{"/link_dir/link_file", fe.Inode, 0},
+		{"/loop1", 0, syscall.ELOOP},
+	}
+	for _, c := range cases {
+		var inode Ino
+		var attr Attr
+		err := v.cacheFiller.resolve(meta.Background(), c.path, &inode, &attr)
+		if err != c.err || err == 0 && inode != c.inode {
+			t.Fatalf("resolve %s: got inode %d err %s, want inode %d err %s", c.path, inode, err, c.inode, c.err)
+		}
+	}
+
+	for _, p := range []string{"/dir/link_file", "/link_dir"} {
+		resp := &CacheResponse{Locations: make(map[string]uint64)}
+		v.cacheFiller.Cache(meta.Background(), WarmupCache, []string{p}, 2, resp)
+		if resp.FileCount != 1 {
+			t.Fatalf("warmup %s: %d files, want 1", p, resp.FileCount)
+		}
+	}
 }
 
 func TestFillLiteralBracketPath(t *testing.T) {
