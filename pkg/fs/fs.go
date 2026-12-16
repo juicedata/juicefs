@@ -946,6 +946,9 @@ func (fs *FileSystem) SetXattr(ctx meta.Context, p string, name string, value []
 	if err != 0 {
 		return
 	}
+	if err = fs.m.Access(ctx, fi.inode, meta.MODE_MASK_W, fi.attr); err != 0 {
+		return
+	}
 	err = fs.m.SetXattr(ctx, fi.inode, name, value, flags)
 	return
 }
@@ -959,6 +962,9 @@ func (fs *FileSystem) GetXattr(ctx meta.Context, p string, name string) (result 
 	}
 	fi, err := fs.resolve(ctx, p, true)
 	if err != 0 {
+		return
+	}
+	if err = fs.m.Access(ctx, fi.inode, meta.MODE_MASK_R, fi.attr); err != 0 {
 		return
 	}
 	err = fs.m.GetXattr(ctx, fi.inode, name, &result)
@@ -986,6 +992,9 @@ func (fs *FileSystem) RemoveXattr(ctx meta.Context, p string, name string) (err 
 	}
 	fi, err := fs.resolve(ctx, p, true)
 	if err != 0 {
+		return
+	}
+	if err = fs.m.Access(ctx, fi.inode, meta.MODE_MASK_W, fi.attr); err != 0 {
 		return
 	}
 	err = fs.m.RemoveXattr(ctx, fi.inode, name)

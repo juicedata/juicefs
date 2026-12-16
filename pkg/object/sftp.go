@@ -464,10 +464,6 @@ func (f *sftpStore) List(ctx context.Context, prefix, marker, token, delimiter s
 	}
 	infos, err := c.sftpClient.ReadDir(dir)
 	if err != nil {
-		if os.IsPermission(err) {
-			logger.Warnf("skip %s: %s", dir, err)
-			return nil, false, "", nil
-		}
 		if os.IsNotExist(err) {
 			return nil, false, "", nil
 		}

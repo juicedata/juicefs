@@ -39,9 +39,12 @@ import (
 
 	"github.com/agiledragon/gomonkey/v2"
 	"github.com/juicedata/juicefs/pkg/meta"
+	"github.com/juicedata/juicefs/pkg/object"
 	"github.com/juicedata/juicefs/pkg/utils"
 	"github.com/juicedata/juicefs/pkg/vfs"
 	"github.com/redis/go-redis/v9"
+	"github.com/sirupsen/logrus"
+	logtest "github.com/sirupsen/logrus/hooks/test"
 	"github.com/urfave/cli/v2"
 )
 
@@ -186,6 +189,58 @@ func TestMount(t *testing.T) {
 
 	if err := os.WriteFile(fmt.Sprintf("%s/f1.txt", testMountPoint), []byte("test"), 0644); err != nil {
 		t.Fatalf("write file failed: %s", err)
+	}
+}
+
+type mountTestStore struct {
+	object.ObjectStorage
+	calls []string
+}
+
+func (s *mountTestStore) Shutdown() { s.calls = append(s.calls, "shutdown") }
+
+func TestMountShutdown(t *testing.T) {
+	const mp = "/test-mount-shutdown"
+	hooks := logger.ReplaceHooks(make(logrus.LevelHooks))
+	defer logger.ReplaceHooks(hooks)
+	hook := logtest.NewLocal(&logger.Logger)
+	flushErr, closeErr := errors.New("flush failed"), errors.New("close failed")
+	for _, tc := range []struct {
+		name               string
+		flushErr, closeErr error
+		level              logrus.Level
+		want               []string
+	}{
+		{"success", nil, nil, logrus.InfoLevel, []string{"exit successfully"}},
+		{"flush", flushErr, nil, logrus.ErrorLevel, []string{"flush failed"}},
+		{"close", nil, closeErr, logrus.ErrorLevel, []string{"close failed"}},
+		{"both", flushErr, closeErr, logrus.ErrorLevel, []string{"flush failed", "close failed"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			hook.Reset()
+			store := &mountTestStore{}
+			shutdownMount(mp, func(path string) error {
+				require.Empty(t, path)
+				store.calls = append(store.calls, "flush")
+				return tc.flushErr
+			}, func() error {
+				store.calls = append(store.calls, "close")
+				return tc.closeErr
+			}, store)
+			assert.Equal(t, []string{"flush", "close", "shutdown"}, store.calls)
+
+			var messages []string
+			for _, entry := range hook.AllEntries() {
+				if strings.Contains(entry.Message, mp) {
+					assert.Equal(t, tc.level, entry.Level)
+					messages = append(messages, entry.Message)
+				}
+			}
+			require.Len(t, messages, len(tc.want))
+			for i, want := range tc.want {
+				assert.Contains(t, messages[i], want)
+			}
+		})
 	}
 }
 
