@@ -28,6 +28,7 @@ import (
 	"path/filepath"
 	"reflect"
 	"runtime"
+	"strings"
 	"sync"
 	"syscall"
 	"testing"
@@ -1248,7 +1249,7 @@ func TestDeleteObjects(t *testing.T) {
 }
 
 func TestMultipartUploadIDValidation(t *testing.T) {
-	g, _, bucket := newTestGateway(t, Config{})
+	g, jfs, bucket := newTestGateway(t, Config{})
 	ctx := context.Background()
 	const object = "object"
 	opts := minio.ObjectOptions{}
@@ -1259,6 +1260,20 @@ func TestMultipartUploadIDValidation(t *testing.T) {
 	}
 	if _, err := g.GetMultipartInfo(ctx, bucket, object, uploadID, opts); err != nil {
 		t.Fatalf("look up server-issued upload ID: %v", err)
+	}
+	if _, err := g.GetMultipartInfo(ctx, bucket, "other/object", uploadID, opts); !errors.As(err, &minio.InvalidUploadID{}) {
+		t.Errorf("different object: got %v, want InvalidUploadID", err)
+	}
+	if eno := jfs.RemoveXattr(mctx, g.upath(bucket, uploadID), uploadKeyName); eno != 0 {
+		t.Fatalf("remove upload key: %s", eno)
+	}
+	if _, err := g.GetMultipartInfo(ctx, bucket, object, uploadID, opts); !errors.As(err, &minio.InvalidUploadID{}) {
+		t.Errorf("missing upload key: got %v, want InvalidUploadID", err)
+	}
+
+	// Exceed the xattr size limit to force SetXattr to fail.
+	if _, err := g.NewMultipartUpload(ctx, bucket, strings.Repeat("a", 1<<16+1), opts); !errors.Is(err, syscall.E2BIG) {
+		t.Errorf("store upload key: got %v, want E2BIG", err)
 	}
 
 	for _, tc := range []struct {
