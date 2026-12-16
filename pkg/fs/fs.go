@@ -907,6 +907,12 @@ func (fs *FileSystem) CopyFileRange(ctx meta.Context, src string, soff uint64, d
 	if err != 0 {
 		return
 	}
+	if err = fs.m.Access(ctx, sfi.inode, meta.MODE_MASK_R, sfi.attr); err != 0 {
+		return
+	}
+	if err = fs.m.Access(ctx, dfi.inode, meta.MODE_MASK_W, dfi.attr); err != 0 {
+		return
+	}
 	if err = fs.FlushFile(ctx, sfi.inode); err != 0 {
 		return
 	}
