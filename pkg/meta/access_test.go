@@ -416,6 +416,30 @@ func testACL(t *testing.T, m Meta) {
 		}
 	})
 
+	t.Run("LookupReusedAttr", func(t *testing.T) {
+		dir := newDir(t, "acl-lookup")
+		require.Zero(t, m.SetFacl(ctx, dir, aclAPI.TypeAccess, &aclAPI.Rule{
+			Owner: 7, Group: 5, Mask: 7, Other: 5,
+			NamedUsers: aclAPI.Entries{{Id: 1001, Perm: 3}},
+		}))
+		var file Ino
+		require.Zero(t, m.Create(ctx, dir, "f", 0644, 0, 0, &file, nil))
+		t.Cleanup(func() {
+			assert.Zero(t, m.Close(ctx, file))
+			assert.Zero(t, m.Unlink(ctx, dir, "f"))
+		})
+
+		// Path resolution reuses the parent's attr buffer for the child.
+		var attr Attr
+		require.Zero(t, m.GetAttr(ctx, dir, &attr))
+		require.NotEqual(t, uint32(aclAPI.None), attr.AccessACL)
+		var inode Ino
+		require.Zero(t, m.Lookup(ctx, dir, "f", &inode, &attr, false))
+		assert.Equal(t, uint32(aclAPI.None), attr.AccessACL)
+		assert.Equal(t, uint32(aclAPI.None), attr.DefaultACL)
+		assert.Zero(t, m.Access(NewContext(0, 1001, []uint32{1001}), file, MODE_MASK_R, &attr))
+	})
+
 	t.Run("chmod", func(t *testing.T) { testACLChmod(t, m) })
 
 	t.Run("CacheAll", func(t *testing.T) {
