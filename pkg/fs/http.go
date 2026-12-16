@@ -324,9 +324,11 @@ func (h *indexHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 	}
-	if r.Method == "PROPFIND" && h.DisallowList && strings.HasPrefix(r.URL.Path, h.Handler.Prefix) {
+	if h.DisallowList && strings.HasPrefix(r.URL.Path, h.Handler.Prefix) {
 		depth := r.Header.Get("Depth")
-		if depth == "" || depth == "1" || depth == "infinity" {
+		disallow := (r.Method == "PROPFIND" && (depth == "" || depth == "1" || depth == "infinity")) ||
+			(r.Method == "COPY" && (depth == "" || depth == "infinity"))
+		if disallow {
 			info, err := h.Handler.FileSystem.Stat(r.Context(), strings.TrimPrefix(r.URL.Path, h.Handler.Prefix))
 			if err == nil && info.IsDir() {
 				http.Error(w, "Forbidden", http.StatusForbidden)

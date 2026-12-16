@@ -496,6 +496,12 @@ func TestWebdavDisallowList(t *testing.T) {
 	}
 	_, _ = f.Write(ctx, []byte("hello"))
 	_ = f.Close(ctx)
+	ef, err := jfs.Create(ctx, "/existing", 0644, 0)
+	if err != 0 {
+		t.Fatal(err)
+	}
+	_, _ = ef.Write(ctx, []byte("keep"))
+	_ = ef.Close(ctx)
 
 	ts := httptest.NewServer(newWebdavHandler(jfs, WebdavConfig{DisallowList: true}))
 	defer ts.Close()
@@ -512,6 +518,8 @@ func TestWebdavDisallowList(t *testing.T) {
 		{"PROPFIND", "/dir", "0", "", http.StatusMultiStatus, false},
 		{"PROPFIND", "/dir", "2", "", http.StatusBadRequest, false},
 		{"COPY", "/dir", "", "/copied-dir", http.StatusForbidden, false},
+		{"COPY", "/dir", "infinity", "/existing", http.StatusForbidden, false},
+		{"COPY", "/dir", "0", "/shallow-dir", http.StatusCreated, false},
 		{"GET", "/dir/secret.txt", "", "", http.StatusOK, false},
 		{"PROPFIND", "/dir/secret.txt", "0", "", http.StatusMultiStatus, true},
 	} {
@@ -537,5 +545,14 @@ func TestWebdavDisallowList(t *testing.T) {
 		if !tc.wantLeak && strings.Contains(string(body), "secret.txt") {
 			t.Fatalf("%s %s (Depth=%q): leaked secret.txt in body", tc.method, tc.path, tc.depth)
 		}
+	}
+	if _, errno := jfs.Stat(ctx, "/copied-dir"); errno != syscall.ENOENT {
+		t.Fatalf("COPY /dir created /copied-dir: stat=%s", errno)
+	}
+	if info, errno := jfs.Stat(ctx, "/existing"); errno != 0 || info.IsDir() || info.Size() != 4 {
+		t.Fatalf("COPY /dir modified /existing: info=%v errno=%s", info, errno)
+	}
+	if _, errno := jfs.Stat(ctx, "/shallow-dir/secret.txt"); errno != syscall.ENOENT {
+		t.Fatalf("COPY /dir (Depth=0) copied child: stat=%s", errno)
 	}
 }
