@@ -17,6 +17,7 @@
 package vfs
 
 import (
+	"fmt"
 	"os"
 	"reflect"
 	"strings"
@@ -84,6 +85,10 @@ func TestFillTrailingSymlink(t *testing.T) {
 	_, _ = v.Symlink(ctx, "dir", 1, "link_dir")
 	_, _ = v.Symlink(ctx, "loop2", 1, "loop1")
 	_, _ = v.Symlink(ctx, "loop1", 1, "loop2")
+	_, _ = v.Symlink(ctx, "../dir/file", dir.Inode, "link_up")
+	for i := 1; i <= 6; i++ {
+		_, _ = v.Symlink(ctx, ".", dir.Inode, fmt.Sprintf("s%d", i))
+	}
 	v.cacheFiller.meta = lastSymlinkMeta{v.Meta}
 
 	cases := []struct {
@@ -94,6 +99,8 @@ func TestFillTrailingSymlink(t *testing.T) {
 		{"/dir/link_file", fe.Inode, 0},
 		{"/link_dir", dir.Inode, 0},
 		{"/link_dir/link_file", fe.Inode, 0},
+		{"/dir/link_up", fe.Inode, 0},
+		{"/dir/s1/s2/s3/s4/s5/s6/file", fe.Inode, 0},
 		{"/loop1", 0, syscall.ELOOP},
 	}
 	for _, c := range cases {

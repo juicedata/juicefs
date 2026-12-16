@@ -18,7 +18,6 @@ package vfs
 
 import (
 	"fmt"
-	"path"
 	"regexp"
 	"sort"
 	"strconv"
@@ -257,11 +256,6 @@ func parseRanges(spec string) ([]ByteRange, error) {
 const maxSymlinkFollow = 40
 
 func (c *CacheFiller) resolve(ctx meta.Context, p string, inode *Ino, attr *Attr) syscall.Errno {
-	symlinks := 0
-	return c.resolveFollow(ctx, p, inode, attr, &symlinks)
-}
-
-func (c *CacheFiller) resolveFollow(ctx meta.Context, p string, inode *Ino, attr *Attr, symlinks *int) syscall.Errno {
 	var inodePrefix = "inode:"
 	if strings.HasPrefix(p, inodePrefix) {
 		i, err := strconv.ParseUint(p[len(inodePrefix):], 10, 64)
@@ -283,27 +277,32 @@ func (c *CacheFiller) resolveFollow(ctx meta.Context, p string, inode *Ino, attr
 
 	// Fallback to the default implementation that calls `meta.Lookup` for each directory along the path.
 	// It might be slower for deep directories, but it works for every meta that implements `Lookup`.
+	// A symlink target is resolved from the directory holding the link, like the kernel does.
 	parent := Ino(1)
-	ss := strings.Split(p, "/")
-	for i, name := range ss {
+	names := strings.Split(p, "/")
+	symlinks := 0
+	for walked := false; len(names) > 0; {
+		name := names[0]
+		names = names[1:]
 		if len(name) == 0 {
 			continue
 		}
-		if parent == meta.RootInode && i == len(ss)-1 && IsSpecialName(name) {
+		if parent == meta.RootInode && len(names) == 0 && IsSpecialName(name) {
 			*inode, attr = GetInternalNodeByName(name)
 			parent = *inode
 			break
 		}
-		if i > 0 {
+		if walked {
 			if err = c.meta.Access(ctx, parent, MODE_MASK_R|MODE_MASK_X, attr); err != 0 {
 				return err
 			}
 		}
+		walked = true
 		if err = c.meta.Lookup(ctx, parent, name, inode, attr, false); err != 0 {
 			return err
 		}
 		if attr.Typ == meta.TypeSymlink {
-			if *symlinks++; *symlinks > maxSymlinkFollow {
+			if symlinks++; symlinks > maxSymlinkFollow {
 				return syscall.ELOOP
 			}
 			var buf []byte
@@ -314,10 +313,8 @@ func (c *CacheFiller) resolveFollow(ctx meta.Context, p string, inode *Ino, attr
 			if strings.HasPrefix(target, "/") || strings.Contains(target, "://") {
 				return syscall.ENOTSUP
 			}
-			target = path.Join(strings.Join(ss[:i], "/"), target)
-			if err = c.resolveFollow(ctx, target, inode, attr, symlinks); err != 0 {
-				return err
-			}
+			names = append(strings.Split(target, "/"), names...)
+			continue
 		}
 		parent = *inode
 	}
