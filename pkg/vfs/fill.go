@@ -293,7 +293,9 @@ func (c *CacheFiller) resolve(ctx meta.Context, p string, inode *Ino, attr *Attr
 			break
 		}
 		if walked {
-			if err = c.meta.Access(ctx, parent, MODE_MASK_R|MODE_MASK_X, attr); err != 0 {
+			// Walking through a directory only needs search permission, like the
+			// kernel. Readdir checks read permission when a directory is listed.
+			if err = c.meta.Access(ctx, parent, MODE_MASK_X, attr); err != 0 {
 				return err
 			}
 		}

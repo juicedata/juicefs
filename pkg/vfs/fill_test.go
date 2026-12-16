@@ -121,6 +121,25 @@ func TestFillTrailingSymlink(t *testing.T) {
 	}
 }
 
+// TestFillSymlinkThroughSearchOnlyDir checks that a non-root user can resolve a
+// symlink whose target goes through a directory it can search but not read.
+func TestFillSymlinkThroughSearchOnlyDir(t *testing.T) {
+	v, _ := createTestVFS(nil, "")
+	ctx := NewLogContext(meta.Background())
+	private, _ := v.Mkdir(ctx, 1, "private", 0711, 0)
+	fe, fh, _ := v.Create(ctx, private.Inode, "file", 0644, 0, uint32(os.O_WRONLY))
+	v.Release(ctx, fe.Inode, fh)
+	_, _ = v.Symlink(ctx, "private/file", 1, "link")
+	v.cacheFiller.meta = lastSymlinkMeta{v.Meta}
+
+	user := meta.NewContext(10, 1000, []uint32{1000})
+	var inode Ino
+	var attr Attr
+	if err := v.cacheFiller.resolve(user, "/link", &inode, &attr); err != 0 || inode != fe.Inode {
+		t.Fatalf("resolve /link: got inode %d err %s, want inode %d", inode, err, fe.Inode)
+	}
+}
+
 func TestFillLiteralBracketPath(t *testing.T) {
 	v, _ := createTestVFS(nil, "")
 	ctx := NewLogContext(meta.Background())
