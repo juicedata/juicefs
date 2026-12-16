@@ -165,7 +165,7 @@ func (j *juiceFS) Put(rCtx context.Context, key string, in io.Reader, getters ..
 	}
 	bufSize := 128 << 10
 	if lr, ok := in.(*io.LimitedReader); ok && lr.N > 0 {
-		bufSize = int(min(lr.N, int64(j.jfs.conf.Chunk.BlockSize)))
+		bufSize = int(min(lr.N, max(int64(bufSize), int64(j.jfs.conf.Chunk.BlockSize))))
 	}
 	buf := utils.Alloc0(bufSize)
 	defer utils.Free0(buf)
