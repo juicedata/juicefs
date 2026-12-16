@@ -1264,6 +1264,11 @@ func TestMultipartUploadIDValidation(t *testing.T) {
 	if _, err := g.GetMultipartInfo(ctx, bucket, "other/object", uploadID, opts); !errors.As(err, &minio.InvalidUploadID{}) {
 		t.Errorf("different object: got %v, want InvalidUploadID", err)
 	}
+	data := []byte("part")
+	srcInfo := minio.ObjectInfo{PutObjReader: newTestPutObjReader(t, bytes.NewReader(data), data)}
+	if _, err := g.CopyObjectPart(ctx, bucket, "source", bucket, "other/object", uploadID, 1, 0, int64(len(data)), srcInfo, opts, opts); !errors.As(err, &minio.InvalidUploadID{}) {
+		t.Errorf("copy to a different object: got %v, want InvalidUploadID", err)
+	}
 	if eno := jfs.RemoveXattr(mctx, g.upath(bucket, uploadID), uploadKeyName); eno != 0 {
 		t.Fatalf("remove upload key: %s", eno)
 	}
