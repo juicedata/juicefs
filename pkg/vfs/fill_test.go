@@ -130,13 +130,20 @@ func TestFillSymlinkThroughSearchOnlyDir(t *testing.T) {
 	fe, fh, _ := v.Create(ctx, private.Inode, "file", 0644, 0, uint32(os.O_WRONLY))
 	v.Release(ctx, fe.Inode, fh)
 	_, _ = v.Symlink(ctx, "private/file", 1, "link")
+	// The parent has to be checked, not the link: a 0600 link must not block the walk.
+	link, _ := v.Symlink(ctx, "file", private.Inode, "link_private")
+	if err := v.Meta.SetAttr(ctx, link.Inode, meta.SetAttrMode, 0, &Attr{Mode: 0600}); err != 0 {
+		t.Fatalf("chmod link_private: %s", err)
+	}
 	v.cacheFiller.meta = lastSymlinkMeta{v.Meta}
 
 	user := meta.NewContext(10, 1000, []uint32{1000})
-	var inode Ino
-	var attr Attr
-	if err := v.cacheFiller.resolve(user, "/link", &inode, &attr); err != 0 || inode != fe.Inode {
-		t.Fatalf("resolve /link: got inode %d err %s, want inode %d", inode, err, fe.Inode)
+	for _, p := range []string{"/link", "/private/link_private"} {
+		var inode Ino
+		var attr Attr
+		if err := v.cacheFiller.resolve(user, p, &inode, &attr); err != 0 || inode != fe.Inode {
+			t.Fatalf("resolve %s: got inode %d err %s, want inode %d", p, inode, err, fe.Inode)
+		}
 	}
 }
 

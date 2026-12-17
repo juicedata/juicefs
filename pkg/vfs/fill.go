@@ -316,6 +316,8 @@ func (c *CacheFiller) resolve(ctx meta.Context, p string, inode *Ino, attr *Attr
 				return syscall.ENOTSUP
 			}
 			names = append(strings.Split(target, "/"), names...)
+			// attr holds the link now, so make Access reload the parent's attributes.
+			attr.Full = false
 			continue
 		}
 		parent = *inode
