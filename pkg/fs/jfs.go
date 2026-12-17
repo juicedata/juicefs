@@ -175,6 +175,7 @@ func (j *juiceFS) Put(rCtx context.Context, key string, in io.Reader, getters ..
 	defer bufPool.Put(buf)
 	_, err = io.CopyBuffer(&jFile{f, 0}, in, *buf)
 	if err != nil {
+		_ = f.Close(ctx)
 		return
 	}
 	eno = f.Close(ctx)
