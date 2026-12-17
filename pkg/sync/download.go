@@ -33,6 +33,7 @@ type parallelDownloader struct {
 	fsize      int64
 	blockSize  int64
 	concurrent chan int
+	done       chan struct{}
 	buffers    map[int64]*[]byte
 	off        int64
 	err        error
@@ -61,7 +62,14 @@ var downloadBufPool = sync.Pool{
 
 func (r *parallelDownloader) download() {
 	for off := int64(0); off < r.fsize; off += r.blockSize {
-		r.concurrent <- 1
+		if r.hasErr() {
+			return
+		}
+		select {
+		case r.concurrent <- 1:
+		case <-r.done:
+			return
+		}
 		go func(off int64) {
 			var size = r.blockSize
 			if off+r.blockSize > r.fsize {
@@ -121,17 +129,27 @@ func (r *parallelDownloader) Read(b []byte) (int, error) {
 		r.notify.Wait()
 	}
 	p := r.buffers[off]
-	r.Unlock()
 	if p == nil {
-		return 0, r.err
+		err := r.err
+		r.Unlock()
+		return 0, err
 	}
+	// Take ownership of the block and its slot so Close can't reclaim them during copy.
+	delete(r.buffers, off)
+	r.Unlock()
+
 	n := copy(b, (*p)[r.off-off:])
 	r.off += int64(n)
-	if r.off == off+int64(len(*p)) {
-		downloadBufPool.Put(p)
+	if r.off < off+int64(len(*p)) {
 		r.Lock()
-		delete(r.buffers, off)
+		if r.buffers != nil {
+			r.buffers[off] = p
+			p = nil
+		}
 		r.Unlock()
+	}
+	if p != nil {
+		downloadBufPool.Put(p)
 		<-r.concurrent
 	}
 	if copiedBytes != nil {
@@ -143,13 +161,19 @@ func (r *parallelDownloader) Read(b []byte) (int, error) {
 func (r *parallelDownloader) Close() {
 	r.Lock()
 	defer r.Unlock()
+	if r.buffers == nil {
+		return
+	}
+	close(r.done)
 	for _, p := range r.buffers {
 		downloadBufPool.Put(p)
+		<-r.concurrent
 	}
 	r.buffers = nil
 	if r.err == nil {
 		r.err = errors.New("closed")
 	}
+	r.notify.Broadcast()
 }
 
 func newParallelDownloader(store object.ObjectStorage, key string, size int64, bSize int64, concurrent chan int) *parallelDownloader {
@@ -162,6 +186,7 @@ func newParallelDownloader(store object.ObjectStorage, key string, size int64, b
 		fsize:      size,
 		blockSize:  bSize,
 		concurrent: concurrent,
+		done:       make(chan struct{}),
 		buffers:    make(map[int64]*[]byte),
 	}
 	down.notify = sync.NewCond(down)
