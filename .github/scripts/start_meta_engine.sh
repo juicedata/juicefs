@@ -88,92 +88,40 @@ dump_playground_diagnostics() {
     return 0
 }
 
-TIUP_MIRROR="https://tiup-mirrors.pingcap.com"
-TIUP_PLAYGROUND_DEFAULT_VERSION="v1.17.1"
-TIUP_CLUSTER_FALLBACK_VERSION="v8.5.8"
+TIUP_PLAYGROUND_VERSION="v1.17.1"
+TIUP_CLUSTER_VERSION="stable-1" # Cache key only. Resolve the actual version at startup.
 
-# Resolve TIUP_PLAYGROUND_VERSION and TIUP_CLUSTER_VERSION.
-# Precedence: env > $tiup_home/resolved-versions.env (survives plain sudo) > live lookup > fallback.
-resolve_tiup_versions() {
-    local tiup_home=${1:-$(resolve_tiup_home 2>/dev/null || true)}
-    local vfile="$tiup_home/resolved-versions.env" val
-    if [[ -f "$vfile" ]]; then
-        if [[ -z "${TIUP_PLAYGROUND_VERSION:-}" ]]; then
-            val=$(awk -F= '$1=="TIUP_PLAYGROUND_VERSION"{print $2; exit}' "$vfile")
-            [[ "$val" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] && TIUP_PLAYGROUND_VERSION="$val"
-        fi
-        if [[ -z "${TIUP_CLUSTER_VERSION:-}" ]]; then
-            val=$(awk -F= '$1=="TIUP_CLUSTER_VERSION"{print $2; exit}' "$vfile")
-            [[ "$val" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] && TIUP_CLUSTER_VERSION="$val"
-        fi
-    fi
-    TIUP_PLAYGROUND_VERSION="${TIUP_PLAYGROUND_VERSION:-$TIUP_PLAYGROUND_DEFAULT_VERSION}"
-    if [[ -z "${TIUP_CLUSTER_VERSION:-}" ]]; then
-        local os arch platform snapshot comp mver ver=""
-        os=$(uname -s | tr '[:upper:]' '[:lower:]')
-        case "$(uname -m)" in aarch64|arm64) arch="arm64" ;; *) arch="amd64" ;; esac
-        platform="${os}/${arch}"
-        snapshot=$(curl -fsSL --max-time 10 "$TIUP_MIRROR/snapshot.json" 2>/dev/null || true)
-        for comp in tidb tikv; do
-            mver=$(jq -r --arg c "/${comp}.json" '.signed.meta[$c].version // empty' <<<"$snapshot" 2>/dev/null || true)
-            [[ -n "$mver" ]] || continue
-            ver=$(curl -fsSL --max-time 10 "$TIUP_MIRROR/${mver}.${comp}.json" 2>/dev/null \
-                | jq -r --arg p "$platform" '.signed.platforms[$p] // {} | to_entries[] | select((.value.yanked | not) and (.key | test("^v[0-9]+\\.[0-9]+\\.[0-9]+$"))) | .key' 2>/dev/null \
-                | sort -V | tail -n1 || true)
-            [[ -n "$ver" ]] && break
-        done
-        if [[ -z "$ver" ]]; then
-            local gh_headers=(-H "Accept: application/vnd.github+json")
-            [[ -n "${GH_TOKEN:-${GITHUB_TOKEN:-}}" ]] && gh_headers+=(-H "Authorization: Bearer ${GH_TOKEN:-$GITHUB_TOKEN}")
-            ver=$(curl -fsSL --max-time 10 "${gh_headers[@]}" \
-                "https://api.github.com/repos/pingcap/tidb/releases?per_page=30" 2>/dev/null \
-                | jq -r '.[] | select((.draft | not) and (.prerelease | not) and (.tag_name | test("^v[0-9]+\\.[0-9]+\\.[0-9]+$"))) | .tag_name' 2>/dev/null \
-                | sort -V | tail -n1 || true)
-        fi
-        [[ "$ver" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] && TIUP_CLUSTER_VERSION="$ver" || TIUP_CLUSTER_VERSION="$TIUP_CLUSTER_FALLBACK_VERSION"
-    fi
-    export TIUP_PLAYGROUND_VERSION TIUP_CLUSTER_VERSION
+cached_tiup_cluster_version() {
+    local components="$1/components" mode=$2 dir ver
+    for dir in "$components"/tikv/v*; do
+        ver=${dir##*/}
+        [[ "$ver" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] || continue
+        [[ -x "$dir/tikv-server" && -x "$components/pd/$ver/pd-server" ]] || continue
+        [[ "$mode" == tikv || -x "$components/tidb/$ver/tidb-server" ]] || continue
+        echo "$ver"
+    done | sort -V | tail -n 1
 }
 
-# Fallback when TiUP manifest resolution fails (e.g. pruned/404 pd.json): download missing
-# component tarballs directly, verifying sha256 against the component manifest when available.
-download_tiup_components_fallback() {
-    local tiup_home=$1 mode=$2 os arch snapshot item comp ver bin dir bin_path url tmp mver expected actual
+previous_tiup_cluster_version() {
+    local tiup=$1 mode=$2 os arch comp list version
+    local components=(pd tikv) lists=()
+    [[ "$mode" == tidb ]] && components+=(tidb)
     os=$(uname -s | tr '[:upper:]' '[:lower:]')
-    case "$(uname -m)" in x86_64|amd64) arch="amd64" ;; aarch64|arm64) arch="arm64" ;; *) return 1 ;; esac
-    snapshot=$(curl -fsSL --max-time 10 "$TIUP_MIRROR/snapshot.json" 2>/dev/null || true)
-    local items=("playground:$TIUP_PLAYGROUND_VERSION:tiup-playground" "pd:$TIUP_CLUSTER_VERSION:pd-server" "tikv:$TIUP_CLUSTER_VERSION:tikv-server")
-    [[ "$mode" == "tidb" ]] && items+=("tidb:$TIUP_CLUSTER_VERSION:tidb-server")
-    for item in "${items[@]}"; do
-        IFS=: read -r comp ver bin <<<"$item"
-        dir="$tiup_home/components/$comp/$ver"
-        bin_path="$dir/$bin"
-        [[ -x "$bin_path" ]] && continue
-        url="$TIUP_MIRROR/${comp}-${ver}-${os}-${arch}.tar.gz"
-        tmp=$(mktemp)
-        echo "Fallback: downloading $comp $ver from $url"
-        if ! curl --proto '=https' --tlsv1.2 -fsSL "$url" -o "$tmp"; then rm -f "$tmp"; return 1; fi
-        mver=$(jq -r --arg c "/${comp}.json" '.signed.meta[$c].version // empty' <<<"$snapshot" 2>/dev/null || true)
-        expected=""
-        if [[ -n "$mver" ]]; then
-            expected=$(curl -fsSL --max-time 10 "$TIUP_MIRROR/${mver}.${comp}.json" 2>/dev/null \
-                | jq -r --arg p "${os}/${arch}" --arg v "$ver" '.signed.platforms[$p][$v].hashes.sha256 // empty' 2>/dev/null || true)
-        fi
-        if [[ -n "$expected" ]]; then
-            actual=$((sha256sum "$tmp" 2>/dev/null || shasum -a 256 "$tmp") | awk '{print $1}')
-            if [[ "$actual" != "$expected" ]]; then
-                echo "Error: sha256 mismatch for $comp $ver: expected $expected, got $actual" >&2
-                rm -f "$tmp"; return 1
-            fi
-        else
-            echo "Warning: manifest sha256 unavailable for $comp $ver; relying on HTTPS transport" >&2
-        fi
-        mkdir -p "$dir"
-        if ! tar -xzf "$tmp" -C "$dir" || ! chmod +x "$bin_path" || [[ ! -x "$bin_path" ]]; then
-            rm -f "$tmp"; rm -rf "$dir"; return 1
-        fi
-        rm -f "$tmp"
+    case "$(uname -m)" in x86_64|amd64) arch=amd64 ;; aarch64|arm64) arch=arm64 ;; *) return 1 ;; esac
+    for comp in "${components[@]}"; do
+        list=$("$tiup" list "$comp") || return 1
+        lists+=("$list")
     done
+
+    # Skip the newest release, then pick the first version shared by all components.
+    version=$(printf '%s\n' "${lists[@]}" |
+        awk -v platform="$os/$arch" '$1 ~ /^v[0-9]+\.[0-9]+\.[0-9]+$/ && index($NF, platform) {print $1}' |
+        sort -Vr | uniq -c | awk -v n="${#components[@]}" 'NR > 1 && $1 == n {print $2; exit}')
+    if [[ -z "$version" ]]; then
+        echo "No previous stable version available for $mode on $os/$arch" >&2
+        return 1
+    fi
+    echo "$version"
 }
 
 # Resolve a shared TIUP_HOME so both runner and sudo/root steps reuse the
@@ -219,31 +167,29 @@ install_tikv(){
     tiup_home=$(resolve_tiup_home)
     export TIUP_HOME="$tiup_home"
     export PATH="$tiup_home/bin:$PATH"
-    resolve_tiup_versions "$tiup_home"
-    echo "Using TiUP playground=$TIUP_PLAYGROUND_VERSION cluster=$TIUP_CLUSTER_VERSION"
     tiup="$tiup_home/bin/tiup"
     if [[ ! -x "$tiup" ]]; then
-        curl --proto '=https' --tlsv1.2 -sSf "$TIUP_MIRROR/install.sh" | TIUP_HOME="$tiup_home" sh
+        curl --proto '=https' --tlsv1.2 -sSf https://tiup-mirrors.pingcap.com/install.sh | TIUP_HOME="$tiup_home" sh
     fi
     echo tiup is $tiup
     echo $(whoami) $(pwd)
     # Reap orphaned pd-server/tikv-server left behind by a previous retry
     # attempt so a fresh cluster can bootstrap cleanly, see tiup#2057.
     kill_tiup_playground "$tiup" 2379 2380 20160 20180
+    TIUP_CLUSTER_VERSION=$(cached_tiup_cluster_version "$tiup_home" tikv)
     playground_bin="$tiup_home/components/playground/$TIUP_PLAYGROUND_VERSION/tiup-playground"
     pd_bin="$tiup_home/components/pd/$TIUP_CLUSTER_VERSION/pd-server"
     tikv_bin="$tiup_home/components/tikv/$TIUP_CLUSTER_VERSION/tikv-server"
-    used_cache=false
     if [[ -x "$playground_bin" && -x "$pd_bin" && -x "$tikv_bin" ]]; then
-        used_cache=true
         echo "Using cached TiUP components from $tiup_home"
-        "$playground_bin" "$TIUP_CLUSTER_VERSION" \
+        "$tiup" "playground:$TIUP_PLAYGROUND_VERSION" "$TIUP_CLUSTER_VERSION" \
             --mode tikv-slim --without-monitor \
             --pd.binpath "$pd_bin" --kv.binpath "$tikv_bin" > tikv.log 2>&1 &
     else
         # Drop stale manifest pointers so tiup re-resolves the current component
         # manifest version instead of a pruned one, see https://github.com/pingcap/tiup/issues/2057
         rm -f "$tiup_home/manifests/snapshot.json" "$tiup_home/manifests/timestamp.json"
+        TIUP_CLUSTER_VERSION=$(previous_tiup_cluster_version "$tiup" tikv) || exit 1
         # Pin playground to skip the background update check racing with root manifest updates.
         "$tiup" "playground:$TIUP_PLAYGROUND_VERSION" "$TIUP_CLUSTER_VERSION" \
             --mode tikv-slim --without-monitor > tikv.log 2>&1 &
@@ -257,9 +203,6 @@ install_tikv(){
             echo "tiup playground process (pid=$pid) exited unexpectedly."
             dump_playground_diagnostics tikv.log
             kill_tiup_playground "$tiup" 2379 2380 20160 20180
-            if [[ "$used_cache" == "false" ]] && ! grep -qi "checksum mismatch" tikv.log && grep -qiE "from mirror|fetch .* failed|failed to fetch" tikv.log; then
-                download_tiup_components_fallback "$tiup_home" tikv || true
-            fi
             exit 1
         fi
         echo 'head -1' > /tmp/head.txt
@@ -297,32 +240,30 @@ install_tidb(){
     tiup_home=$(resolve_tiup_home)
     export TIUP_HOME="$tiup_home"
     export PATH="$tiup_home/bin:$PATH"
-    resolve_tiup_versions "$tiup_home"
-    echo "Using TiUP playground=$TIUP_PLAYGROUND_VERSION cluster=$TIUP_CLUSTER_VERSION"
     tiup="$tiup_home/bin/tiup"
     if [[ ! -x "$tiup" ]]; then
-        curl --proto '=https' --tlsv1.2 -sSf "$TIUP_MIRROR/install.sh" | TIUP_HOME="$tiup_home" sh
+        curl --proto '=https' --tlsv1.2 -sSf https://tiup-mirrors.pingcap.com/install.sh | TIUP_HOME="$tiup_home" sh
     fi
     echo tiup is $tiup
     
     # Reap orphaned pd-server/tikv-server/tidb-server left behind by a previous
     # retry attempt so a fresh cluster can bootstrap cleanly, see tiup#2057.
     kill_tiup_playground "$tiup" 4000 10080 2379 2380 20160 20180
+    TIUP_CLUSTER_VERSION=$(cached_tiup_cluster_version "$tiup_home" tidb)
     playground_bin="$tiup_home/components/playground/$TIUP_PLAYGROUND_VERSION/tiup-playground"
     pd_bin="$tiup_home/components/pd/$TIUP_CLUSTER_VERSION/pd-server"
     tikv_bin="$tiup_home/components/tikv/$TIUP_CLUSTER_VERSION/tikv-server"
     tidb_bin="$tiup_home/components/tidb/$TIUP_CLUSTER_VERSION/tidb-server"
-    used_cache=false
     if [[ -x "$playground_bin" && -x "$pd_bin" && -x "$tikv_bin" && -x "$tidb_bin" ]]; then
-        used_cache=true
         echo "Using cached TiUP components from $tiup_home"
-        "$playground_bin" "$TIUP_CLUSTER_VERSION" \
+        "$tiup" "playground:$TIUP_PLAYGROUND_VERSION" "$TIUP_CLUSTER_VERSION" \
             --tiflash 0 --without-monitor \
             --pd.binpath "$pd_bin" --kv.binpath "$tikv_bin" --db.binpath "$tidb_bin" > tidb.log 2>&1 &
     else
         # Drop stale manifest pointers so tiup re-resolves the current component
         # manifest version instead of a pruned one, see https://github.com/pingcap/tiup/issues/2057
         rm -f "$tiup_home/manifests/snapshot.json" "$tiup_home/manifests/timestamp.json"
+        TIUP_CLUSTER_VERSION=$(previous_tiup_cluster_version "$tiup" tidb) || exit 1
         "$tiup" "playground:$TIUP_PLAYGROUND_VERSION" "$TIUP_CLUSTER_VERSION" \
             --tiflash 0 --without-monitor > tidb.log 2>&1 &
     fi
@@ -330,15 +271,6 @@ install_tidb(){
     timeout=60
     count=0
     while true; do
-        if ! kill -0 $pid 2>/dev/null; then
-            echo "tiup playground process (pid=$pid) exited unexpectedly."
-            dump_playground_diagnostics tidb.log
-            kill_tiup_playground "$tiup" 4000 10080 2379 2380 20160 20180
-            if [[ "$used_cache" == "false" ]] && ! grep -qi "checksum mismatch" tidb.log && grep -qiE "from mirror|fetch .* failed|failed to fetch" tidb.log; then
-                download_tiup_components_fallback "$tiup_home" tidb || true
-            fi
-            exit 1
-        fi
         lsof -i:4000 && pgrep pd-server && timeout 10 mysql -h127.0.0.1 -P4000 -uroot -e "select version();" && exit_code=0 || exit_code=$?
         if [ $exit_code -eq 0 ]; then
             fix_tiup_cache_ownership "$tiup_home"
