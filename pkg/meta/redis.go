@@ -5078,47 +5078,12 @@ func (m *redisMeta) dumpDir(inode Ino, tree *DumpedEntry, bw *bufio.Writer, dept
 		showProgress(int64(len(entries)), 0)
 	}
 
-	var batch = 100
-	ms := make([]sync.Mutex, threads)
-	conds := make([]*sync.Cond, threads)
-	ready := make([]int, threads)
-	for c := 0; c < threads; c++ {
-		conds[c] = sync.NewCond(&ms[c])
-		if c*batch < len(entries) {
-			go func(c int) {
-				for i := c * batch; i < len(entries) && err == nil; i += threads * batch {
-					es := entries[i:]
-					if len(es) > batch {
-						es = es[:batch]
-					}
-					e := m.dumpEntries(es...)
-					ms[c].Lock()
-					ready[c] = len(es)
-					if e != nil {
-						err = e
-					}
-					conds[c].Signal()
-					for ready[c] > 0 && err == nil {
-						conds[c].Wait()
-					}
-					ms[c].Unlock()
-				}
-			}(c)
-		}
-	}
+	wait, stop := prefetchDumpEntries(entries, threads, 100, func(es []*DumpedEntry) error {
+		return m.dumpEntries(es...)
+	})
+	defer stop()
 	for i, e := range entries {
-		b := i / batch
-		c := b % threads
-		ms[c].Lock()
-		for ready[c] == 0 && err == nil {
-			conds[c].Wait()
-		}
-		ready[c]--
-		if ready[c] == 0 {
-			conds[c].Signal()
-		}
-		ms[c].Unlock()
-		if err != nil {
+		if err := wait(i); err != nil {
 			return err
 		}
 		if e.Attr.Type == "directory" {

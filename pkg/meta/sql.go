@@ -5008,46 +5008,18 @@ func (m *dbMeta) dumpDir(s *xorm.Session, inode Ino, tree *DumpedEntry, bw *bufi
 	sort.Slice(entries, func(i, j int) bool { return entries[i].Name < entries[j].Name })
 	_ = tree.writeJsonWithOutEntry(bw, depth)
 
-	ms := make([]sync.Mutex, threads)
-	conds := make([]*sync.Cond, threads)
-	ready := make([]bool, threads)
-	var err error
-	for c := 0; c < threads; c++ {
-		conds[c] = sync.NewCond(&ms[c])
-		if c < len(entries) {
-			go func(c int) {
-				for i := c; i < len(entries) && err == nil; i += threads {
-					e := entries[i]
-					er := m.roTxn(Background(), func(s *xorm.Session) error {
-						return m.dumpEntry(s, e.Attr.Inode, 0, e, showProgress)
-					})
-					ms[c].Lock()
-					ready[c] = true
-					if er != nil {
-						err = er
-					}
-					conds[c].Signal()
-					for ready[c] && err == nil {
-						conds[c].Wait()
-					}
-					ms[c].Unlock()
-				}
-			}(c)
-		}
-	}
-
+	wait, stop := prefetchDumpEntries(entries, threads, 1, func(es []*DumpedEntry) error {
+		e := es[0]
+		return m.roTxn(Background(), func(s *xorm.Session) error {
+			return m.dumpEntry(s, e.Attr.Inode, 0, e, showProgress)
+		})
+	})
+	defer stop()
 	for i, e := range entries {
-		c := i % threads
-		ms[c].Lock()
-		for !ready[c] && err == nil {
-			conds[c].Wait()
-		}
-		ready[c] = false
-		conds[c].Signal()
-		ms[c].Unlock()
-		if err != nil {
+		if err := wait(i); err != nil {
 			return err
 		}
+		var err error
 		if e.Attr.Type == "directory" {
 			err = m.dumpDir(s, e.Attr.Inode, e, bw, depth+2, threads, showProgress)
 		} else {

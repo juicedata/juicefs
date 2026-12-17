@@ -331,6 +331,42 @@ func (de *DumpedEntry) writeJsonWithOutEntry(bw *bufio.Writer, depth int) error 
 	return nil
 }
 
+// Prefetch at most one batch per worker. The writer receives each result
+// in order, and stopping on a read or write error unblocks all workers.
+func prefetchDumpEntries(entries []*DumpedEntry, threads, batch int, fetch func([]*DumpedEntry) error) (wait func(int) error, stop func()) {
+	workers := min(max(1, threads), (len(entries)+batch-1)/batch)
+	ready := make([]chan error, workers)
+	done := make(chan struct{})
+	var wg sync.WaitGroup
+	for c := range ready {
+		ready[c] = make(chan error)
+		wg.Go(func() {
+			for i := c * batch; i < len(entries); i += workers * batch {
+				err := fetch(entries[i:min(i+batch, len(entries))])
+				select {
+				case ready[c] <- err:
+				case <-done:
+					return
+				}
+				if err != nil {
+					return
+				}
+			}
+		})
+	}
+	wait = func(i int) error {
+		if i%batch != 0 {
+			return nil
+		}
+		return <-ready[(i/batch)%workers]
+	}
+	stop = func() {
+		close(done)
+		wg.Wait()
+	}
+	return wait, stop
+}
+
 type DumpedMeta struct {
 	Setting     Format
 	Counters    *DumpedCounters

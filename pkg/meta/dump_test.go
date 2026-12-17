@@ -17,12 +17,40 @@
 package meta
 
 import (
+	"errors"
 	"io"
 	"path"
 	"runtime"
 	"testing"
 	"time"
+
+	"github.com/stretchr/testify/require"
 )
+
+func TestPrefetchDumpEntries(t *testing.T) {
+	entries := make([]*DumpedEntry, 213)
+	for i := range entries {
+		entries[i] = &DumpedEntry{}
+	}
+	for _, batch := range []int{1, 100} {
+		// An error in the second batch must not hide the first result.
+		failure := errors.New("failed to fetch second batch")
+		wait, stop := prefetchDumpEntries(entries, 3, batch, func(es []*DumpedEntry) error {
+			if es[0] == entries[batch] {
+				return failure
+			}
+			return nil
+		})
+		for i := 0; i < batch; i++ {
+			require.NoError(t, wait(i))
+		}
+		require.ErrorIs(t, wait(batch), failure)
+		stop()
+		// Simulate a writer aborting before any worker has delivered a result.
+		_, stop = prefetchDumpEntries(entries, 3, batch, func([]*DumpedEntry) error { return nil })
+		stop()
+	}
+}
 
 func settleGoroutines() {
 	runtime.GC()
