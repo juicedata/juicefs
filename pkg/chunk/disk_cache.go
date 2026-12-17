@@ -237,8 +237,14 @@ func (c *diskCache) enabled() bool {
 	return c.capacity > 0
 }
 
+func (c *diskCache) liveUsage() (items, bytes int64) {
+	pending, size := c.keys.unconfirmed()
+	return int64(c.keys.len()) - pending, c.used - size
+}
+
 func (c *diskCache) full() bool {
-	return c.used > c.capacity || (c.maxItems != 0 && int64(c.keys.len()) > c.maxItems)
+	items, used := c.liveUsage()
+	return used > c.capacity || (c.maxItems != 0 && items > c.maxItems)
 }
 
 func (cache *diskCache) checkErr(f func() error) error {
@@ -776,7 +782,7 @@ func (cache *diskCache) addItem(key string, size int32, atime uint32, fromScan b
 	if size > 0 {
 		cache.used += int64(size + 4096)
 	}
-	if !fromScan && cache.full() && cache.keys.name() != EvictionNone {
+	if cache.full() && cache.keys.name() != EvictionNone {
 		logger.Debugf("Cleanup cache when add new data (%s): %d blocks (%s)", cache.dir, cache.keys.len(), humanize.IBytes(uint64(cache.used)))
 		cache.cleanupFull()
 	}
@@ -834,8 +840,9 @@ func (cache *diskCache) cleanupFull() {
 		return
 	}
 
+	items, _ := cache.liveUsage()
 	goal := cache.capacity * 95 / 100
-	num := int64(cache.keys.len()) * 99 / 100
+	num := items * 99 / 100
 	if cache.maxItems != 0 && num > cache.maxItems*99/100 {
 		num = cache.maxItems * 99 / 100
 	}
@@ -843,21 +850,14 @@ func (cache *diskCache) cleanupFull() {
 	// make sure we have enough free space after cleanup
 	usage := cache.curFreeRatio()
 	cache.Lock()
-	if toFree := cache.spaceToFree(usage); toFree > 0 {
-		if toFree > cache.used {
-			goal = 0
-		} else if cache.used-toFree < goal {
-			goal = (cache.used - toFree) * 95 / 100
-		}
+	items, used := cache.liveUsage()
+	if toFree := cache.spaceToFree(usage); toFree > 0 && used-toFree < goal {
+		goal = max(used-toFree, 0) * 95 / 100
 	}
 	if toFree := cache.inodesToFree(usage); toFree > 0 {
-		if toFree > int64(cache.keys.len()) {
-			num = 0
-		} else {
-			num = (int64(cache.keys.len()) - toFree) * 99 / 100
-		}
+		num = min(num, max(items-toFree, 0)*99/100)
 	}
-	if int64(cache.keys.len()) <= num && cache.used <= goal {
+	if items <= num && used <= goal {
 		return // some other thread has done the cleanup
 	}
 
@@ -873,7 +873,7 @@ func (cache *diskCache) cleanupFull() {
 		logger.Debugf("remove %s from cache, age: %ds", k, now-item.atime)
 		cache.m.cacheEvicts.Add(1)
 
-		if int64(cache.keys.len()) <= num && cache.used <= goal {
+		if items-int64(len(todel)) <= num && used-freed <= goal {
 			break
 		}
 	}
@@ -951,7 +951,7 @@ func (cache *diskCache) uploadStaging() {
 func (cache *diskCache) scanCached(fast bool) {
 	cache.Lock()
 	// Reconcile keys in place via generation marks instead of duplicating the index.
-	cache.keys.beginScan()
+	cache.keys.beginScan(cache.used)
 	cache.scanned = false
 	cache.Unlock()
 
