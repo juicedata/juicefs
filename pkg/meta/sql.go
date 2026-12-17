@@ -5387,10 +5387,7 @@ func (m *dbMeta) DumpMeta(w io.Writer, root Ino, threads int, keepSecret, fast, 
 				}
 			}
 		}
-		if _, err = bw.WriteString("\n}\n"); err != nil {
-			return err
-		}
-		return bw.Flush()
+		return m.finishJSONDump(Background().WithValue(txSessionKey{}, s), bw, useTotal)
 	})
 }
 
@@ -5538,10 +5535,17 @@ func (m *dbMeta) LoadMeta(r io.Reader) error {
 	}
 
 	var aclMaxId uint32 = 0
-	dm, counters, parents, refs, err := loadEntries(r,
+	dm, counters, parents, refs, err := m.loadEntries(r,
 		func(e *DumpedEntry) { m.loadEntry(e, chs, &aclMaxId) },
-		func(ck *chunkKey) { chs[3] <- &sliceRef{ck.id, ck.size, 1} })
+		func(ck *chunkKey) { chs[3] <- &sliceRef{ck.id, ck.size, 1} },
+		func(id uint64, deleted int64, slices []byte) {
+			chs[5] <- &delslices{Id: id, Deleted: deleted, Slices: slices}
+		})
 	if err != nil {
+		for _, c := range chs {
+			close(c)
+		}
+		wg.Wait()
 		return err
 	}
 	m.setFormat(&dm.Setting)

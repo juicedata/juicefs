@@ -54,6 +54,7 @@ func (m *dbMeta) dump(ctx Context, opt *DumpOption, ch chan<- *dumpedResult) err
 		m.dumpSymlinks,
 		m.dumpSustained,
 		m.dumpDelFiles,
+		m.dumpDelayedSlices,
 		m.dumpSliceRef,
 		m.dumpACL,
 		m.dumpXattr,
@@ -379,6 +380,31 @@ func (m *dbMeta) dumpDelFiles(ctx Context, opt *DumpOption, ch chan<- *dumpedRes
 	return dumpResult(ctx, ch, &dumpedResult{msg: &pb.Batch{Delfiles: delFiles}})
 }
 
+func (m *dbMeta) scanDelayedSlices(ctx Context, visit delayedSliceVisitor) error {
+	return m.execTxn(ctx, func(s *xorm.Session) error {
+		if ok, err := s.IsTableExist(&delslices{}); err != nil || !ok {
+			return err
+		}
+		const batch = 512
+		var last uint64
+		for {
+			var rows []delslices
+			if err := s.Table(&delslices{}).Where("chunkid > ?", last).Asc("chunkid").Limit(batch).Find(&rows); err != nil {
+				return err
+			}
+			for _, d := range rows {
+				if err := visit(&pb.DelayedSlice{Id: d.Id, Deleted: d.Deleted, Slices: d.Slices}); err != nil {
+					return err
+				}
+				last = d.Id
+			}
+			if len(rows) < batch {
+				return nil
+			}
+		}
+	})
+}
+
 func (m *dbMeta) dumpSliceRef(ctx Context, opt *DumpOption, ch chan<- *dumpedResult) error {
 	var rows []sliceRef
 	if err := m.execTxn(ctx, func(s *xorm.Session) error {
@@ -564,6 +590,8 @@ func (m *dbMeta) load(ctx Context, typ int, opt *LoadOption, val proto.Message) 
 		return m.loadSustained(ctx, val)
 	case segTypeDelFile:
 		return m.loadDelFiles(ctx, val)
+	case segTypeDelayedSlice:
+		return m.loadDelayedSlices(val.(*pb.Batch).DelayedSlices)
 	case segTypeSliceRef:
 		return m.loadSliceRefs(ctx, val)
 	case segTypeAcl:
@@ -729,6 +757,25 @@ func (m *dbMeta) loadDelFiles(ctx Context, msg proto.Message) error {
 		rows = append(rows, &delfile{Inode: Ino(f.Inode), Length: f.Length, Expire: f.Expire})
 	}
 	return m.insertRows(rows)
+}
+
+func (m *dbMeta) loadDelayedSlices(ds []*pb.DelayedSlice) error {
+	rows := make([]interface{}, 0, len(ds))
+	var refs []*sliceRef
+	var ss []Slice
+	for _, d := range ds {
+		rows = append(rows, &delslices{Id: d.Id, Deleted: d.Deleted, Slices: d.Slices})
+		ss = ss[:0]
+		m.decodeDelayedSlices(d.Slices, &ss)
+		for _, s := range ss {
+			refs = append(refs, &sliceRef{Id: s.Id, Size: s.Size, Refs: 1})
+		}
+	}
+	if err := m.insertRows(rows); err != nil {
+		return err
+	}
+	// Only materialize implicit defaults. SliceRef segments carry absolute counts.
+	return insertSliceRefs(m, refs)
 }
 
 func (m *dbMeta) upsertSliceRef(s *xorm.Session, id uint64, size uint32, refs int) error {

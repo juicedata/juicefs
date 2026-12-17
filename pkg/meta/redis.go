@@ -5264,11 +5264,7 @@ func (m *redisMeta) DumpMeta(w io.Writer, root Ino, threads int, keepSecret, fas
 			return err
 		}
 	}
-	if _, err = bw.WriteString("\n}\n"); err != nil {
-		return err
-	}
-
-	return bw.Flush()
+	return m.finishJSONDump(ctx, bw, useTotal)
 }
 
 func (m *redisMeta) loadEntry(e *DumpedEntry, p redis.Pipeliner, tryExec func(), aclMaxId *uint32) {
@@ -5388,7 +5384,11 @@ func (m *redisMeta) LoadMeta(r io.Reader) (err error) {
 	}()
 
 	var aclMaxId uint32
-	dm, counters, parents, refs, err := loadEntries(r, func(e *DumpedEntry) { m.loadEntry(e, p, tryExec, &aclMaxId) }, nil)
+	dm, counters, parents, refs, err := m.loadEntries(r, func(e *DumpedEntry) { m.loadEntry(e, p, tryExec, &aclMaxId) }, nil,
+		func(id uint64, deleted int64, slices []byte) {
+			p.HSet(ctx, m.delSlices(), fmt.Sprintf("%d_%d", id, deleted), slices)
+			tryExec()
+		})
 	if err != nil {
 		return err
 	}

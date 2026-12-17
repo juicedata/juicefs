@@ -4354,11 +4354,7 @@ func (m *kvMeta) DumpMeta(w io.Writer, root Ino, threads int, keepSecret, fast, 
 			}
 		}
 	}
-	if _, err = bw.WriteString("\n}\n"); err != nil {
-		return err
-	}
-
-	return bw.Flush()
+	return m.finishJSONDump(ctx, bw, useTotal)
 }
 
 type pair struct {
@@ -4468,8 +4464,11 @@ func (m *kvMeta) LoadMeta(r io.Reader) error {
 	}
 
 	var aclMaxId uint32
-	dm, counters, parents, refs, err := loadEntries(r, func(e *DumpedEntry) { m.loadEntry(e, kv, &aclMaxId) }, nil)
+	dm, counters, parents, refs, err := m.loadEntries(r, func(e *DumpedEntry) { m.loadEntry(e, kv, &aclMaxId) }, nil,
+		func(id uint64, deleted int64, slices []byte) { kv <- &pair{m.delSliceKey(deleted, id), slices} })
 	if err != nil {
+		close(kv)
+		wg.Wait()
 		return err
 	}
 	m.setFormat(&dm.Setting)

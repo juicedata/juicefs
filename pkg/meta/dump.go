@@ -27,6 +27,7 @@ import (
 
 	"github.com/goccy/go-json"
 	aclAPI "github.com/juicedata/juicefs/pkg/acl"
+	"github.com/juicedata/juicefs/pkg/meta/pb"
 	"github.com/juicedata/juicefs/pkg/utils"
 )
 
@@ -402,6 +403,44 @@ func (dm *DumpedMeta) writeJsonWithOutTree(w io.Writer) (*bufio.Writer, error) {
 	return bw, nil
 }
 
+// Stream delayed references after the trees; partial dumps do not own them.
+func (m *baseMeta) finishJSONDump(ctx Context, bw *bufio.Writer, includeTrash bool) error {
+	if includeTrash {
+		started := false
+		err := m.en.scanDelayedSlices(ctx, func(d *pb.DelayedSlice) error {
+			if err := checkDelayedSlice(d); err != nil {
+				return err
+			}
+			sep := ",\n    "
+			if !started {
+				sep = ",\n  \"DelayedSlices\": [\n    "
+				started = true
+			}
+			data, err := json.Marshal(d)
+			if err != nil {
+				return err
+			}
+			if _, err = bw.WriteString(sep); err != nil {
+				return err
+			}
+			_, err = bw.Write(data)
+			return err
+		})
+		if err != nil {
+			return err
+		}
+		if started {
+			if _, err := bw.WriteString("\n  ]"); err != nil {
+				return err
+			}
+		}
+	}
+	if _, err := bw.WriteString("\n}\n"); err != nil {
+		return err
+	}
+	return bw.Flush()
+}
+
 // scopeSubdirDump drops quotas that do not belong to a dump of the subtree at
 // root. Load maps root to RootInode, so its directory quota is moved there.
 func scopeSubdirDump(dm *DumpedMeta, root Ino, getParent func(Ino) (Ino, error)) {
@@ -531,7 +570,15 @@ type chunkKey struct {
 	size uint32
 }
 
-func loadEntries(r io.Reader, load func(*DumpedEntry), addChunk func(*chunkKey)) (dm *DumpedMeta,
+func (cs *DumpedCounters) addSliceRef(ck chunkKey, refs map[chunkKey]int64, addChunk func(*chunkKey)) {
+	refs[ck]++
+	if addChunk != nil && refs[ck] == 1 {
+		addChunk(&ck)
+	}
+	cs.NextChunk = max(cs.NextChunk, int64(ck.id)+1)
+}
+
+func (m *baseMeta) loadEntries(r io.Reader, load func(*DumpedEntry), addChunk func(*chunkKey), addDelayed func(uint64, int64, []byte)) (dm *DumpedMeta,
 	counters *DumpedCounters, parents map[Ino][]Ino, refs map[chunkKey]int64, err error) {
 	logger.Infoln("Loading from file ...")
 	dec := json.NewDecoder(r)
@@ -548,6 +595,7 @@ func loadEntries(r io.Reader, load func(*DumpedEntry), addChunk func(*chunkKey))
 	}
 	parents = make(map[Ino][]Ino)
 	refs = make(map[chunkKey]int64)
+	seenDelayed := make(map[uint64]bool)
 	var name json.Token
 	for dec.More() {
 		name, err = dec.Token()
@@ -568,6 +616,37 @@ func loadEntries(r io.Reader, load func(*DumpedEntry), addChunk func(*chunkKey))
 			err = dec.Decode(&dm.Sustained)
 		case "DelFiles":
 			err = dec.Decode(&dm.DelFiles)
+		case "DelayedSlices":
+			var token json.Token
+			if token, err = dec.Token(); err != nil || token != json.Delim('[') {
+				err = fmt.Errorf("invalid DelayedSlices array")
+				return
+			}
+			var ss []Slice
+			for dec.More() {
+				var d pb.DelayedSlice
+				if err = dec.Decode(&d); err != nil {
+					return
+				}
+				if err = checkDelayedSlice(&d); err != nil {
+					return
+				}
+				if seenDelayed[d.Id] {
+					err = fmt.Errorf("duplicate delayed slice %d", d.Id)
+					return
+				}
+				seenDelayed[d.Id] = true
+				counters.NextChunk = max(counters.NextChunk, int64(d.Id)+1)
+				ss = ss[:0]
+				m.decodeDelayedSlices(d.Slices, &ss)
+				for _, s := range ss {
+					counters.addSliceRef(chunkKey{s.Id, s.Size}, refs, addChunk)
+				}
+				addDelayed(d.Id, d.Deleted, d.Slices)
+			}
+			if token, err = dec.Token(); err != nil || token != json.Delim(']') {
+				err = fmt.Errorf("unterminated DelayedSlices array")
+			}
 		case "Quotas":
 			err = dec.Decode(&dm.Quotas)
 		case "UserQuotas":
@@ -653,14 +732,7 @@ func decodeEntry(dec *json.Decoder, parent Ino, cs *DumpedCounters, parents map[
 							s.Id = s.Chunkid
 							s.Chunkid = 0
 						}
-						ck := chunkKey{s.Id, s.Size}
-						refs[ck]++
-						if addChunk != nil && refs[ck] == 1 {
-							addChunk(&ck)
-						}
-						if cs.NextChunk <= int64(s.Id) {
-							cs.NextChunk = int64(s.Id) + 1
-						}
+						cs.addSliceRef(chunkKey{s.Id, s.Size}, refs, addChunk)
 					}
 				}
 			}

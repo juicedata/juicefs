@@ -32,6 +32,10 @@ JuiceFS supports two formats for metadata backup: JSON and binary. The binary fo
 | **JSON**         | Complete directory tree, human-readable | Small/medium FS; troubleshooting | Larger            | Higher              | All versions |
 | **Binary**       | Flattened, efficient, compact           | Large-scale import/export/migration | ~1/3 of JSON      | < 1GiB (100M files) | v1.3.0+     |
 
+Full dumps preserve the references and deletion times of old slices retained after compaction. Binary dumps use an optional `delayedSlice` segment and JSON dumps use a `DelayedSlices` array. JSON dumps with `--subdir` or `--skip-trash` omit these records.
+
+**Restore with a client that understands these records.** Older clients such as v1.4.2 reject the new binary segment but can silently ignore the JSON array. New clients can read older backups. To recover references missing from a backup, export again while the source still retains them. If metadata copies share objects, keep restored copies read-only and avoid deleting objects another copy still needs.
+
 ### Manual backup {#backup-manually}
 
 Using the `dump` command provided by JuiceFS client, you can export metadata to a file, for example:
