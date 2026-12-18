@@ -37,36 +37,65 @@ import (
 )
 
 const (
-	minInternalNode = 0x7FFFFFFF00000000
-	logInode        = minInternalNode + 1
-	controlInode    = minInternalNode + 2
-	StatsInode      = minInternalNode + 3
-	ConfigInode     = minInternalNode + 4
-	trashInode      = meta.TrashInode
+	minInternalNode  = 0x7FFFFFFF00000000
+	logInode         = minInternalNode + 1
+	controlInode     = minInternalNode + 2
+	StatsInode       = minInternalNode + 3
+	ConfigInode      = minInternalNode + 4
+	trashInode       = meta.TrashInode
+	controlInodeFlag = Ino(1) << 63
 )
 
-var controlMutex sync.Mutex
-var controlHandlers = make(map[uint32]uint64)
+type controlHandleKey struct {
+	pid uint32
+	ino Ino
+}
 
-func (v *VFS) getControlHandle(pid uint32) uint64 {
+var controlMutex sync.Mutex
+var controlHandlers = make(map[controlHandleKey]uint64)
+
+func isControlNode(ino Ino) bool {
+	return ino == controlInode || ino&controlInodeFlag != 0
+}
+
+func controlNodeForDir(parent Ino) Ino {
+	if parent == rootID {
+		return controlInode
+	}
+	return controlInodeFlag | parent
+}
+
+func controlScopeIno(ino Ino) Ino {
+	if ino == controlInode {
+		return rootID
+	}
+	if ino&controlInodeFlag != 0 {
+		return ino &^ controlInodeFlag
+	}
+	return 0
+}
+
+func (v *VFS) getControlHandle(pid uint32, ino Ino) uint64 {
 	controlMutex.Lock()
 	defer controlMutex.Unlock()
-	fh := controlHandlers[pid]
+	key := controlHandleKey{pid, ino}
+	fh := controlHandlers[key]
 	if fh == 0 {
-		h := v.newHandle(controlInode, false, 0)
+		h := v.newHandle(ino, false, 0)
 		fh = h.fh
-		controlHandlers[pid] = fh
+		controlHandlers[key] = fh
 	}
 	return fh
 }
 
-func (v *VFS) releaseControlHandle(pid uint32) {
+func (v *VFS) releaseControlHandle(pid uint32, ino Ino) {
 	controlMutex.Lock()
 	defer controlMutex.Unlock()
-	fh := controlHandlers[pid]
+	key := controlHandleKey{pid, ino}
+	fh := controlHandlers[key]
 	if fh != 0 {
-		v.releaseHandle(controlInode, fh)
-		delete(controlHandlers, pid)
+		v.releaseHandle(ino, fh)
+		delete(controlHandlers, key)
 	}
 }
 
@@ -128,6 +157,9 @@ func isReservedName(parent Ino, name string) bool {
 }
 
 func getInternalNode(ino Ino) *internalNode {
+	if ino&controlInodeFlag != 0 {
+		return internalNodes[0]
+	}
 	for _, n := range internalNodes {
 		if ino == n.inode {
 			return n
@@ -305,7 +337,38 @@ type chunkObj struct {
 	Size, Off, Len uint32
 }
 
-func (v *VFS) handleInternalMsg(ctx meta.Context, cmd uint32, r *utils.Buffer, out io.Writer) {
+const outsideRootMsg = "path not shown because it's outside of the mounted root"
+
+func getPathsUnder(ctx meta.Context, m meta.Meta, inode, dir Ino) []string {
+	if dir == rootID {
+		return m.GetPaths(ctx, inode)
+	}
+	if dir == 0 || !m.IsUnder(ctx, dir, rootID) {
+		return nil
+	}
+	scopePaths := m.GetPaths(ctx, dir)
+	if len(scopePaths) != 1 || !strings.HasPrefix(scopePaths[0], "/") {
+		return nil
+	}
+	prefix := scopePaths[0]
+	if prefix == "/" {
+		return m.GetPaths(ctx, inode)
+	}
+	paths := m.GetPaths(ctx, inode)
+	res := make([]string, 0, len(paths))
+	for _, p := range paths {
+		if p == prefix {
+			res = append(res, "/")
+		} else if strings.HasPrefix(p, prefix+"/") {
+			res = append(res, p[len(prefix):])
+		} else {
+			res = append(res, outsideRootMsg)
+		}
+	}
+	return res
+}
+
+func (v *VFS) handleInternalMsg(ctx meta.Context, scope Ino, cmd uint32, r *utils.Buffer, out io.Writer) {
 	switch cmd {
 	case meta.Rmr:
 		done := make(chan struct{})
@@ -319,7 +382,7 @@ func (v *VFS) handleInternalMsg(ctx meta.Context, cmd uint32, r *utils.Buffer, o
 		if r.HasMore() {
 			numThreads = int(r.Get8())
 		}
-		if !v.Meta.IsUnderRoot(ctx, inode) {
+		if !v.Meta.IsUnder(ctx, inode, scope) {
 			_, _ = out.Write([]byte{uint8(syscall.ENOENT)})
 			return
 		}
@@ -352,7 +415,7 @@ func (v *VFS) handleInternalMsg(ctx meta.Context, cmd uint32, r *utils.Buffer, o
 		if r.HasMore() {
 			concurrency = r.Get8()
 		}
-		if !v.Meta.IsUnderRoot(ctx, srcIno) || !v.Meta.IsUnderRoot(ctx, srcParentIno) || !v.Meta.IsUnderRoot(ctx, dstParentIno) {
+		if !v.Meta.IsUnder(ctx, srcIno, scope) || !v.Meta.IsUnder(ctx, srcParentIno, scope) || !v.Meta.IsUnder(ctx, dstParentIno, scope) {
 			_, _ = out.Write([]byte{uint8(syscall.ENOENT)})
 			return
 		}
@@ -384,7 +447,7 @@ func (v *VFS) handleInternalMsg(ctx meta.Context, cmd uint32, r *utils.Buffer, o
 
 		wb := utils.NewBuffer(4)
 		r := syscall.ENOENT
-		if v.Meta.IsUnderRoot(ctx, inode) {
+		if v.Meta.IsUnder(ctx, inode, scope) {
 			r = v.Meta.GetSummary(ctx, inode, &summary, recursive != 0, true)
 		}
 		if r != 0 {
@@ -399,7 +462,7 @@ func (v *VFS) handleInternalMsg(ctx meta.Context, cmd uint32, r *utils.Buffer, o
 		fmt.Fprintf(w, "   dirs: %d\n", summary.Dirs)
 		fmt.Fprintf(w, " length: %s\n", utils.FormatBytes(summary.Length))
 		fmt.Fprintf(w, "   size: %s\n", utils.FormatBytes(summary.Size))
-		ps := v.Meta.GetPaths(ctx, inode)
+		ps := getPathsUnder(ctx, v.Meta, inode, scope)
 		switch len(ps) {
 		case 0:
 			fmt.Fprintf(w, "   path: %s\n", "unknown")
@@ -456,7 +519,7 @@ func (v *VFS) handleInternalMsg(ctx meta.Context, cmd uint32, r *utils.Buffer, o
 		var r syscall.Errno
 		go func() {
 			logger.Infof("Start to get info v2 of %d, recursive=%d", inode, recursive)
-			if v.Meta.IsUnderRoot(ctx, inode) {
+			if v.Meta.IsUnder(ctx, inode, scope) {
 				r = v.Meta.GetSummary(ctx, inode, &info.Summary, recursive != 0, strict)
 			} else {
 				r = syscall.ENOENT
@@ -486,7 +549,7 @@ func (v *VFS) handleInternalMsg(ctx meta.Context, cmd uint32, r *utils.Buffer, o
 					info.Tier.ID = attr.Tier
 				}
 			}
-			info.Paths = v.Meta.GetPaths(ctx, inode)
+			info.Paths = getPathsUnder(ctx, v.Meta, inode, scope)
 			if info.Summary.Files == 1 && info.Summary.Dirs == 0 {
 				for indx := uint64(0); indx*meta.ChunkSize < info.Summary.Length; indx++ {
 					var cs []meta.Slice
@@ -573,7 +636,7 @@ func (v *VFS) handleInternalMsg(ctx meta.Context, cmd uint32, r *utils.Buffer, o
 		var r syscall.Errno
 		go func() {
 			logger.Infof("Start to get summary of %d, depth=%d, topN=%d", inode, depth, topN)
-			if v.Meta.IsUnderRoot(ctx, inode) {
+			if v.Meta.IsUnder(ctx, inode, scope) {
 				r = v.Meta.GetTreeSummary(ctx, &tree, depth, topN, strict, sortBy,
 					func(count, bytes uint64) {
 						atomic.AddUint64(&files, count)
@@ -599,7 +662,7 @@ func (v *VFS) handleInternalMsg(ctx meta.Context, cmd uint32, r *utils.Buffer, o
 	case meta.CompactPath:
 		inode := Ino(r.Get64())
 		coCnt := r.Get16()
-		if !v.Meta.IsUnderRoot(ctx, inode) {
+		if !v.Meta.IsUnder(ctx, inode, scope) {
 			_, _ = out.Write([]byte{uint8(syscall.ENOENT)})
 			return
 		}
@@ -635,12 +698,12 @@ func (v *VFS) handleInternalMsg(ctx meta.Context, cmd uint32, r *utils.Buffer, o
 		if background == 0 {
 			done := make(chan struct{})
 			go func() {
-				v.cacheFiller.Cache(ctx, action, paths, int(concurrent), stat)
+				v.cacheFiller.cacheUnder(ctx, scope, action, paths, int(concurrent), stat)
 				close(done)
 			}()
 			writeProgress(&stat.FileCount, &stat.TotalBytes, out, done)
 		} else {
-			go v.cacheFiller.Cache(meta.NewContext(ctx.Pid(), ctx.Uid(), ctx.Gids()), action, paths, int(concurrent), nil)
+			go v.cacheFiller.cacheUnder(meta.NewContext(ctx.Pid(), ctx.Uid(), ctx.Gids()), scope, action, paths, int(concurrent), nil)
 		}
 		data, err := json.Marshal(stat)
 		if err != nil {

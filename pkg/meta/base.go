@@ -2443,21 +2443,36 @@ func (m *baseMeta) GetParents(ctx Context, inode Ino) map[Ino]int {
 	}
 }
 
-func (m *baseMeta) IsUnderRoot(ctx Context, inode Ino) bool {
-	if m.root == RootInode || inode == RootInode || inode == m.root {
+func (m *baseMeta) IsUnder(ctx Context, inode, dir Ino) bool {
+	if dir == 0 {
+		return false
+	}
+	if dir == RootInode {
+		dir = m.root
+	}
+	if inode == RootInode {
+		inode = m.root
+	}
+	if dir == RootInode {
 		return true
 	}
-	if inode == 0 { // checkRoot maps 0 to the root of the volume
+	if dir != m.root && !m.IsUnder(ctx, dir, RootInode) {
+		return false
+	}
+	if inode == dir {
+		return true
+	}
+	if inode == 0 || inode == m.root { // checkRoot maps 0 to the root of the volume
 		return false
 	}
 	for p := range m.GetParents(ctx, inode) {
-		for p > RootInode && p != m.root {
+		for p > RootInode && p != dir && p != m.root {
 			var st syscall.Errno
 			if p, st = m.getDirParent(ctx, p); st != 0 {
 				break
 			}
 		}
-		if p == m.root {
+		if p == dir {
 			return true
 		}
 	}
