@@ -270,6 +270,10 @@ juicefs format \
 :::
 
 :::tip 提示
+使用带协议头的路径类型 URL（`http://` 或 `https://`）时，可以在存储桶名称后追加对象前缀，例如 `https://<endpoint>/<bucket>/<prefix>`。此时对象会存储在 `<prefix>/` 下，而不是 `<volume-name>/` 下，从而支持多个文件系统共用同一个存储桶。该功能需要 JuiceFS v1.5 及以上版本，旧版本客户端会忽略前缀并使用 `<volume-name>/`。
+:::
+
+:::tip 提示
 对于 AWS SDK 的请求和响应 checksum，JuiceFS 默认将 `AWS_REQUEST_CHECKSUM_CALCULATION` 和 `AWS_RESPONSE_CHECKSUM_VALIDATION` 设置为 `when_required`。这样只有在 S3 要求时才会发送或校验 SDK 层面的 checksum header，可以提升对 S3 兼容服务的兼容性。
 
 如果使用的是 Amazon S3，并且希望 SDK 在操作支持 checksum 时都进行计算和校验，可以在运行 JuiceFS 前设置以下环境变量：
