@@ -17,8 +17,10 @@
 package vfs
 
 import (
+	"fmt"
 	"os"
 	"reflect"
+	"strings"
 	"syscall"
 	"testing"
 
@@ -49,6 +51,100 @@ func TestFill(t *testing.T) {
 	}
 	// bad cases
 	v.cacheFiller.Cache(meta.Background(), WarmupCache, []string{"/test/file", "/sym2", "/sym3", "/.stats", "/not_exists"}, 2, nil)
+}
+
+// lastSymlinkMeta resolves paths like the Redis script: it walks the path with Lookup and
+// returns a symlink in the last component without following it.
+type lastSymlinkMeta struct {
+	meta.Meta
+}
+
+func (m lastSymlinkMeta) Resolve(ctx meta.Context, parent Ino, p string, inode *Ino, attr *Attr, force bool) syscall.Errno {
+	*inode = parent
+	ss := strings.Split(p, "/")
+	for i, name := range ss {
+		if err := m.Lookup(ctx, *inode, name, inode, attr, false); err != 0 {
+			return err
+		}
+		if attr.Typ == meta.TypeSymlink && i < len(ss)-1 {
+			return syscall.ENOTSUP
+		}
+	}
+	return 0
+}
+
+func TestFillTrailingSymlink(t *testing.T) {
+	v, _ := createTestVFS(nil, "")
+	ctx := NewLogContext(meta.Background())
+	dir, _ := v.Mkdir(ctx, 1, "dir", 0777, 022)
+	fe, fh, _ := v.Create(ctx, dir.Inode, "file", 0644, 0, uint32(os.O_WRONLY))
+	_ = v.Write(ctx, fe.Inode, []byte("hello"), 0, fh)
+	_ = v.Flush(ctx, fe.Inode, fh, 0)
+	v.Release(ctx, fe.Inode, fh)
+	_, _ = v.Symlink(ctx, "file", dir.Inode, "link_file")
+	_, _ = v.Symlink(ctx, "dir", 1, "link_dir")
+	_, _ = v.Symlink(ctx, "loop2", 1, "loop1")
+	_, _ = v.Symlink(ctx, "loop1", 1, "loop2")
+	_, _ = v.Symlink(ctx, "../dir/file", dir.Inode, "link_up")
+	for i := 1; i <= 6; i++ {
+		_, _ = v.Symlink(ctx, ".", dir.Inode, fmt.Sprintf("s%d", i))
+	}
+	v.cacheFiller.meta = lastSymlinkMeta{v.Meta}
+
+	cases := []struct {
+		path  string
+		inode Ino
+		err   syscall.Errno
+	}{
+		{"/dir/link_file", fe.Inode, 0},
+		{"/link_dir", dir.Inode, 0},
+		{"/link_dir/link_file", fe.Inode, 0},
+		{"/dir/link_up", fe.Inode, 0},
+		{"/dir/s1/s2/s3/s4/s5/s6/file", fe.Inode, 0},
+		{"/loop1", 0, syscall.ELOOP},
+	}
+	for _, c := range cases {
+		var inode Ino
+		var attr Attr
+		err := v.cacheFiller.resolve(meta.Background(), c.path, &inode, &attr)
+		if err != c.err || err == 0 && inode != c.inode {
+			t.Fatalf("resolve %s: got inode %d err %s, want inode %d err %s", c.path, inode, err, c.inode, c.err)
+		}
+	}
+
+	for _, p := range []string{"/dir/link_file", "/link_dir"} {
+		resp := &CacheResponse{Locations: make(map[string]uint64)}
+		v.cacheFiller.Cache(meta.Background(), WarmupCache, []string{p}, 2, resp)
+		if resp.FileCount != 1 {
+			t.Fatalf("warmup %s: %d files, want 1", p, resp.FileCount)
+		}
+	}
+}
+
+// TestFillSymlinkThroughSearchOnlyDir checks that a non-root user can resolve a
+// symlink whose target goes through a directory it can search but not read.
+func TestFillSymlinkThroughSearchOnlyDir(t *testing.T) {
+	v, _ := createTestVFS(nil, "")
+	ctx := NewLogContext(meta.Background())
+	private, _ := v.Mkdir(ctx, 1, "private", 0711, 0)
+	fe, fh, _ := v.Create(ctx, private.Inode, "file", 0644, 0, uint32(os.O_WRONLY))
+	v.Release(ctx, fe.Inode, fh)
+	_, _ = v.Symlink(ctx, "private/file", 1, "link")
+	// The parent has to be checked, not the link: a 0600 link must not block the walk.
+	link, _ := v.Symlink(ctx, "file", private.Inode, "link_private")
+	if err := v.Meta.SetAttr(ctx, link.Inode, meta.SetAttrMode, 0, &Attr{Mode: 0600}); err != 0 {
+		t.Fatalf("chmod link_private: %s", err)
+	}
+	v.cacheFiller.meta = lastSymlinkMeta{v.Meta}
+
+	user := meta.NewContext(10, 1000, []uint32{1000})
+	for _, p := range []string{"/link", "/private/link_private"} {
+		var inode Ino
+		var attr Attr
+		if err := v.cacheFiller.resolve(user, p, &inode, &attr); err != 0 || inode != fe.Inode {
+			t.Fatalf("resolve %s: got inode %d err %s, want inode %d", p, inode, err, fe.Inode)
+		}
+	}
 }
 
 func TestFillLiteralBracketPath(t *testing.T) {

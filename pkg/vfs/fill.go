@@ -18,7 +18,6 @@ package vfs
 
 import (
 	"fmt"
-	"path"
 	"regexp"
 	"sort"
 	"strconv"
@@ -253,6 +252,9 @@ func parseRanges(spec string) ([]ByteRange, error) {
 	return merged, nil
 }
 
+// maxSymlinkFollow is the number of symlinks followed while resolving a path, same as Linux.
+const maxSymlinkFollow = 40
+
 func (c *CacheFiller) resolve(ctx meta.Context, p string, inode *Ino, attr *Attr) syscall.Errno {
 	var inodePrefix = "inode:"
 	if strings.HasPrefix(p, inodePrefix) {
@@ -267,32 +269,44 @@ func (c *CacheFiller) resolve(ctx meta.Context, p string, inode *Ino, attr *Attr
 	}
 	p = strings.Trim(p, "/")
 	err := c.meta.Resolve(ctx, 1, p, inode, attr, false)
-	if err != syscall.ENOTSUP {
+	// Resolve doesn't follow a symlink in the last component (the Redis script returns
+	// the symlink itself), so walk the path below to follow it.
+	if err != syscall.ENOTSUP && (err != 0 || attr.Typ != meta.TypeSymlink) {
 		return err
 	}
 
 	// Fallback to the default implementation that calls `meta.Lookup` for each directory along the path.
 	// It might be slower for deep directories, but it works for every meta that implements `Lookup`.
+	// A symlink target is resolved from the directory holding the link, like the kernel does.
 	parent := Ino(1)
-	ss := strings.Split(p, "/")
-	for i, name := range ss {
+	names := strings.Split(p, "/")
+	symlinks := 0
+	for walked := false; len(names) > 0; {
+		name := names[0]
+		names = names[1:]
 		if len(name) == 0 {
 			continue
 		}
-		if parent == meta.RootInode && i == len(ss)-1 && IsSpecialName(name) {
+		if parent == meta.RootInode && len(names) == 0 && IsSpecialName(name) {
 			*inode, attr = GetInternalNodeByName(name)
 			parent = *inode
 			break
 		}
-		if i > 0 {
-			if err = c.meta.Access(ctx, parent, MODE_MASK_R|MODE_MASK_X, attr); err != 0 {
+		if walked {
+			// Walking through a directory only needs search permission, like the
+			// kernel. Readdir checks read permission when a directory is listed.
+			if err = c.meta.Access(ctx, parent, MODE_MASK_X, attr); err != 0 {
 				return err
 			}
 		}
+		walked = true
 		if err = c.meta.Lookup(ctx, parent, name, inode, attr, false); err != 0 {
 			return err
 		}
 		if attr.Typ == meta.TypeSymlink {
+			if symlinks++; symlinks > maxSymlinkFollow {
+				return syscall.ELOOP
+			}
 			var buf []byte
 			if err = c.meta.ReadLink(ctx, *inode, &buf); err != 0 {
 				return err
@@ -301,10 +315,10 @@ func (c *CacheFiller) resolve(ctx meta.Context, p string, inode *Ino, attr *Attr
 			if strings.HasPrefix(target, "/") || strings.Contains(target, "://") {
 				return syscall.ENOTSUP
 			}
-			target = path.Join(strings.Join(ss[:i], "/"), target)
-			if err = c.resolve(ctx, target, inode, attr); err != 0 {
-				return err
-			}
+			names = append(strings.Split(target, "/"), names...)
+			// attr holds the link now, so make Access reload the parent's attributes.
+			attr.Full = false
+			continue
 		}
 		parent = *inode
 	}
