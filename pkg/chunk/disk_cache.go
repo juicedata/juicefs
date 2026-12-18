@@ -994,10 +994,11 @@ func (cache *diskCache) scanCached(fast bool) {
 					logger.Warnf("Ignore file with invalid size: %s", path)
 					return nil
 				}
+				itemSize := int32(size)
 				if getNlink(fi) > 1 {
-					size = -size
+					itemSize = -itemSize
 				}
-				cache.addItem(key, int32(size), atime, true)
+				cache.addItem(key, itemSize, atime, true)
 			}
 		}
 		return nil
