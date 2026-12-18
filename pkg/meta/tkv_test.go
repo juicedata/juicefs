@@ -602,6 +602,72 @@ func TestEtcdScanMutation(t *testing.T) { //skip mutate
 	}
 }
 
+type xattrReadClient struct {
+	tkvClient
+	reads, batches, inodes int
+}
+
+func (c *xattrReadClient) simpleTxn(ctx context.Context, f func(*kvTxn) error, retry int) error {
+	c.reads++
+	return c.tkvClient.simpleTxn(ctx, func(tx *kvTxn) error {
+		tx.kvtxn = &xattrReadTxn{tx.kvtxn, c}
+		return f(tx)
+	}, retry)
+}
+
+type xattrReadTxn struct {
+	kvtxn
+	client *xattrReadClient
+}
+
+func (tx *xattrReadTxn) gets(keys ...[]byte) [][]byte {
+	tx.client.batches++
+	for _, key := range keys {
+		if len(key) == 10 && key[9] == 'I' {
+			tx.client.inodes++
+		}
+	}
+	return tx.kvtxn.gets(keys...)
+}
+
+func TestKVCleanupOrphanXattrsBatches(t *testing.T) {
+	raw, err := newKVMeta("memkv", t.TempDir(), testConfig())
+	if err != nil {
+		t.Fatal(err)
+	}
+	m := raw.(*kvMeta)
+	defer m.Shutdown()
+	// MemKV may have loaded a saved format from a previous test.
+	if err := m.client.reset(nil); err != nil {
+		t.Fatal(err)
+	}
+	ctx := Background()
+	const count = 1025
+	if err := m.client.txn(ctx, func(tx *kvTxn) error {
+		tx.set(m.inodeKey(1), []byte("live"))
+		tx.set(m.xattrKey(1, "user.live"), []byte("v"))
+		for i := 0; i < count; i++ {
+			tx.set(m.xattrKey(2, fmt.Sprintf("user.%04d", i)), []byte("v"))
+		}
+		return nil
+	}, 0); err != nil {
+		t.Fatal(err)
+	}
+	c := &xattrReadClient{tkvClient: m.client}
+	m.client = c
+	found := 0
+	if err := m.CleanupOrphanXattrs(ctx, false, func(n int) { found += n }); err != nil {
+		t.Fatal(err)
+	}
+	if found != count {
+		t.Fatalf("reported %d orphan xattrs, want %d", found, count)
+	}
+	// Only the first batch spans both inodes, and the last batch is partial.
+	if c.reads < 2 || c.reads > 16 || c.batches != 2*c.reads || c.inodes != c.reads+1 {
+		t.Fatalf("unexpected reads: %d transactions, %d batch gets, %d inode keys", c.reads, c.batches, c.inodes)
+	}
+}
+
 func TestMemKV(t *testing.T) {
 	c, _ := newTkvClient("memkv", "")
 	c = withPrefix(c, []byte("jfs"))

@@ -3281,6 +3281,79 @@ func (m *kvMeta) doCompactChunk(inode Ino, indx uint32, buf []byte, ss []*slice,
 }
 
 func (m *kvMeta) doCleanupOrphanXattrs(ctx Context, delete bool, progress func(int)) error {
+	const batchSize = 128
+	batch := make([][]byte, 0, batchSize)
+	flush := func() error {
+		if len(batch) == 0 || ctx.Err() != nil {
+			return ctx.Err()
+		}
+		index := make(map[Ino]int)
+		var inodes [][]byte
+		for _, key := range batch {
+			inode := m.decodeInode(key[1:9])
+			if _, ok := index[inode]; !ok {
+				index[inode] = len(inodes)
+				inodes = append(inodes, m.inodeKey(inode))
+			}
+		}
+		var candidates [][]byte
+		err := m.client.simpleTxn(ctx, func(tx *kvTxn) error {
+			candidates = candidates[:0] // The driver may retry this callback.
+			attrs := tx.gets(inodes...)
+			for _, key := range batch {
+				inode := m.decodeInode(key[1:9])
+				if attrs[index[inode]] == nil {
+					candidates = append(candidates, key)
+				}
+			}
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+			if !delete && len(candidates) > 0 {
+				// A scanned xattr may have disappeared since the scan.
+				present := candidates[:0]
+				for i, value := range tx.gets(candidates...) {
+					if value != nil {
+						present = append(present, candidates[i])
+					}
+				}
+				candidates = present
+			}
+			return ctx.Err()
+		}, 0)
+		if err != nil {
+			return err
+		}
+		for _, key := range candidates {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+			if delete {
+				inode := m.decodeInode(key[1:9])
+				var removed bool
+				if err := m.txn(ctx, func(tx *kvTxn) error {
+					removed = false
+					if tx.get(m.inodeKey(inode)) != nil || tx.get(key) == nil {
+						return nil
+					}
+					tx.delete(key)
+					removed = true
+					return nil
+				}, inode); err != nil {
+					return err
+				}
+				if !removed {
+					continue
+				}
+			}
+			if progress != nil {
+				progress(1)
+			}
+		}
+		batch = batch[:0]
+		return ctx.Err()
+	}
+
 	var scanErr error
 	err := m.client.scan(m.fmtKey("A"), func(key, _ []byte) bool {
 		if scanErr = ctx.Err(); scanErr != nil {
@@ -3289,36 +3362,20 @@ func (m *kvMeta) doCleanupOrphanXattrs(ctx Context, delete bool, progress func(i
 		if len(key) <= 10 || key[9] != 'X' {
 			return true
 		}
-		inode := m.decodeInode(key[1:9])
-		found := false
-		inspect := func(tx *kvTxn) error {
-			found = false
-			if tx.get(m.inodeKey(inode)) != nil || tx.get(key) == nil {
-				return nil
-			}
-			found = true
-			if delete {
-				tx.delete(key)
-			}
-			return nil
+		// Iterators may reuse the key buffer on the next step.
+		batch = append(batch, bytes.Clone(key))
+		if len(batch) == batchSize {
+			scanErr = flush()
 		}
-		if delete {
-			scanErr = m.txn(ctx, inspect, inode)
-		} else {
-			scanErr = m.client.simpleTxn(ctx, inspect, 0)
-		}
-		if scanErr != nil {
-			return false
-		}
-		if found && progress != nil {
-			progress(1)
-		}
-		return true
+		return scanErr == nil
 	})
 	if err != nil {
 		return err
 	}
-	return scanErr
+	if scanErr != nil {
+		return scanErr
+	}
+	return flush()
 }
 
 func (m *kvMeta) scanAllChunks(ctx Context, ch chan<- cchunk, bar *utils.Bar) error {
