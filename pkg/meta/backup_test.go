@@ -526,3 +526,63 @@ func TestLoadMetaV2UsageFlags(t *testing.T) {
 		}
 	}
 }
+
+func TestLoadMetaV2TrashDisabledAndSustainedDedup(t *testing.T) {
+	var data bytes.Buffer
+	bak := newBakFormat()
+	bak.Footer.Msg.Source = pb.Footer_SQL
+	write := func(msg proto.Message) {
+		t.Helper()
+		require.NoError(t, bak.writeSegment(&data, newBakSegment(msg)))
+	}
+	node := func(id uint64, typ uint8, links uint32, length uint64) *pb.Node {
+		a := Attr{Typ: typ, Nlink: links, Length: length, Uid: 10, Gid: 20}
+		return &pb.Node{Inode: id, Data: a.Marshal()}
+	}
+	const (
+		trash     = uint64(TrashInode)
+		hourlyDir = trash + 1
+	)
+	// Trash is disabled (TrashDays == 0) and TrashInode has no saved stat row,
+	// but an existing hourly trash subdir still holds a deleted file.
+	// Inode 8 is sustained by two sessions (deduped to 1), while inode 9 was
+	// relinked into root (Nlink == 1) with a lingering sustained hold from another session.
+	write(&pb.Batch{Dirstats: []*pb.Stat{{Inode: hourlyDir, DataLength: 999, UsedSpace: 999, UsedInodes: 99}}})
+	write(&pb.Batch{
+		UserQuotas:  []*pb.Quota{{Type: UserQuotaType, Key: 10, MaxSpace: 1 << 20, MaxInodes: 100, UsedSpace: 1, UsedInodes: 1}},
+		GroupQuotas: []*pb.Quota{{Type: GroupQuotaType, Key: 20, MaxSpace: 1 << 20, MaxInodes: 100, UsedSpace: 1, UsedInodes: 1}},
+	})
+	write(&pb.Batch{Nodes: []*pb.Node{
+		node(1, TypeDirectory, 2, 4096),
+		node(trash, TypeDirectory, 3, 4096),
+		node(hourlyDir, TypeDirectory, 2, 4096),
+		node(7, TypeFile, 1, 5000),
+		node(8, TypeFile, 0, 8192),
+		node(9, TypeFile, 1, 4096),
+	}})
+	write(&pb.Batch{Edges: []*pb.Edge{
+		{Parent: trash, Inode: hourlyDir, Type: TypeDirectory, Name: []byte("2026-12-18-00")},
+		{Parent: hourlyDir, Inode: 7, Type: TypeFile, Name: []byte("1-trashed")},
+		{Parent: 1, Inode: 9, Type: TypeFile, Name: []byte("relinked")},
+	}})
+	write(&pb.Batch{Sustained: []*pb.Sustained{
+		{Sid: 2, Inodes: []uint64{8}},
+		{Sid: 3, Inodes: []uint64{8, 9}},
+	}})
+	write(&pb.Format{Data: []byte(`{"DirStats":true,"UserGroupQuota":true,"TrashDays":0}`)})
+	require.NoError(t, bak.writeFooter(&data))
+
+	for _, engine := range []string{"sqlite3", "badger", "redis"} {
+		t.Run(engine, func(t *testing.T) {
+			m := newBackupTestMeta(t, engine)
+			require.NoError(t, m.LoadMetaV2(Background(), bytes.NewReader(data.Bytes()), &LoadOption{Threads: 2}))
+			checkBackupStat(t, m, Ino(hourlyDir), dirStat{length: 5000, space: 2 * 4096, inodes: 1})
+			checkBackupStat(t, m, TrashInode, dirStat{length: 0, space: 4096, inodes: 1})
+			checkBackupStat(t, m, RootInode, dirStat{length: 4096, space: 4096, inodes: 1})
+			// Owner counts: hourlyDir (4K, 1) + trashed file 7 (8K, 1) + relinked file 9 (4K, 1)
+			// + deduped sustained file 8 (8K, 1) = 6*4096 space, 4 inodes.
+			checkBackupQuota(t, m, UserQuotaType, 10, 6*4096, 4)
+			checkBackupQuota(t, m, GroupQuotaType, 20, 6*4096, 4)
+		})
+	}
+}

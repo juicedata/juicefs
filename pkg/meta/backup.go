@@ -714,14 +714,24 @@ func (c *DumpedCounters) toBatch(counters []*pb.Counter) *pb.Batch {
 // Usage records can precede the nodes, edges, format and source footer.
 // Keep only these records until all workers have committed the namespace.
 type backupUsage struct {
-	format   []byte
-	segments []*BakSegment
+	format    []byte
+	segments  []*BakSegment
+	sustained map[Ino]struct{}
 }
 
 func (u *backupUsage) collect(seg *BakSegment) bool {
 	switch seg.typ {
 	case segTypeFormat:
 		u.format = seg.val.(*pb.Format).Data
+	case segTypeSustained:
+		for _, s := range seg.val.(*pb.Batch).Sustained {
+			if u.sustained == nil {
+				u.sustained = make(map[Ino]struct{})
+			}
+			for _, ino := range s.Inodes {
+				u.sustained[Ino(ino)] = struct{}{}
+			}
+		}
 	case segTypeStat, segTypeQuota:
 		if seg.num() > 0 {
 			u.segments = append(u.segments, seg)
@@ -818,7 +828,21 @@ func (u *backupUsage) rebuild(ctx Context, en engine) error {
 		space, inodes int64
 	}
 	dirs := []directory{{ino: RootInode, parent: -1}}
-	if format.TrashDays > 0 || stats[TrashInode] != nil || quotas[DirQuotaType][uint64(TrashInode)] != nil {
+	hasTrash := format.TrashDays > 0 || stats[TrashInode] != nil || quotas[DirQuotaType][uint64(TrashInode)] != nil
+	if !hasTrash {
+		var trashAttr Attr
+		if en.doGetAttr(ctx, TrashInode, &trashAttr) == 0 {
+			hasTrash = true
+		} else {
+			h := en.newDirHandler(TrashInode, false, nil)
+			entries, st := h.List(ctx, 0)
+			h.Close()
+			if st == 0 && len(entries) > 0 {
+				hasTrash = true
+			}
+		}
+	}
+	if hasTrash {
 		dirs = append(dirs, directory{ino: TrashInode, parent: -1})
 	}
 	seen := map[Ino]bool{RootInode: true, TrashInode: true}
@@ -883,8 +907,17 @@ func (u *backupUsage) rebuild(ctx Context, en engine) error {
 		}
 	}
 	if owners {
-		if err := en.doScanSustainedInodes(ctx, chargeOwner); err != nil {
-			return err
+		var attr Attr
+		for ino := range u.sustained {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+			if st := en.doGetAttr(ctx, ino, &attr); st != 0 || attr.Nlink > 0 {
+				continue
+			}
+			if err := chargeOwner(attr.Uid, attr.Gid, attr.Length); err != nil {
+				return err
+			}
 		}
 	}
 	for batch := range slices.Chunk(extra.Dirstats, 10000) {
