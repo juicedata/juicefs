@@ -191,10 +191,8 @@ func (v *VFS) SetAttr(ctx Context, ino Ino, set int, fh uint64, mode, uid, gid u
 		attr.Mtimensec = mtimensec
 	}
 	if set&meta.SetAttrMtime != 0 || set&meta.SetAttrMtimeNow != 0 {
-		if ctx.CheckPermission() {
-			if err = v.Meta.CheckSetAttr(ctx, ino, uint16(set), *attr); err != 0 {
-				return
-			}
+		if err = v.Meta.CheckSetAttr(ctx, ino, uint16(set), *attr); err != 0 {
+			return
 		}
 		if set&meta.SetAttrMtime != 0 {
 			v.writer.UpdateMtime(ino, time.Unix(mtime, int64(mtimensec)))
