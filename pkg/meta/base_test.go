@@ -2314,6 +2314,100 @@ func testCopyFileRange(t *testing.T, m Meta) {
 	}
 }
 
+func TestCloseSessionWaitsForCompaction(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		count uint32
+		fail  bool
+	}{
+		{"read", 5, false}, {"write", 99, false}, {"failed", 5, true}, {"reopen", 5, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			conf := testConfig()
+			conf.NoBGJob = true
+			client, err := newKVMeta("badger", t.TempDir(), conf)
+			require.NoError(t, err)
+			m := client.(*kvMeta)
+			defer client.Shutdown()
+			f := testFormat()
+			f.TrashDays, f.BlockSize = 1, 4096
+			require.NoError(t, m.Init(f, false))
+			require.NoError(t, m.NewSession(true))
+			if tc.name == "reopen" {
+				require.NoError(t, m.CloseSession())
+				require.NoError(t, m.NewSession(true))
+			}
+			started, gate := make(chan struct{}), make(chan struct{})
+			release := sync.OnceFunc(func() { close(gate) })
+			defer release()
+			m.OnMsg(CompactChunk, func(...interface{}) error {
+				close(started)
+				<-gate
+				if tc.fail {
+					return errors.New("simulated upload failure")
+				}
+				return nil
+			})
+			ctx := Background()
+			var ino Ino
+			require.Zero(t, m.Create(ctx, RootInode, "f", 0644, 0, 0, &ino, &Attr{}))
+			// Reads trigger compaction at five slices and writes at 99.
+			for i := uint32(0); i < tc.count; i++ {
+				var id uint64
+				require.Zero(t, m.NewSlice(ctx, &id))
+				require.Zero(t, m.Write(ctx, ino, 0, i*4096, Slice{Id: id, Size: 4096, Len: 4096}, time.Now()))
+			}
+			require.Zero(t, m.Close(ctx, ino))
+			if tc.name != "write" {
+				var ss []Slice
+				require.Zero(t, m.Read(ctx, ino, 0, &ss))
+			}
+			select {
+			case <-started:
+			case <-time.After(5 * time.Second):
+				t.Fatal("no compaction")
+			}
+			closed := make(chan error, 1)
+			go func() { closed <- m.CloseSession() }()
+			select {
+			case <-m.sessCtx.Done():
+			case <-time.After(5 * time.Second):
+				t.Fatal("session not closing")
+			}
+			select {
+			case err := <-closed:
+				release()
+				require.Eventually(t, func() bool {
+					m.Lock()
+					defer m.Unlock()
+					return len(m.compacting) == 0
+				}, 5*time.Second, time.Millisecond)
+				t.Fatalf("CloseSession returned during upload: %v", err)
+			case <-time.After(50 * time.Millisecond):
+			}
+			release()
+			select {
+			case err := <-closed:
+				require.NoError(t, err)
+			case <-time.After(5 * time.Second):
+				t.Fatal("session did not drain")
+			}
+			out := make(map[Ino][]Slice)
+			require.Zero(t, m.ScanSlices(ctx, &ScanSlicesOption{}, func(ino Ino, s Slice) error {
+				out[ino] = append(out[ino], s)
+				return nil
+			}))
+			if tc.fail {
+				require.Len(t, out[ino], int(tc.count))
+				require.Empty(t, out[RootInode])
+			} else {
+				require.Len(t, out[ino], 1)
+				require.Len(t, out[RootInode], int(tc.count))
+			}
+		})
+	}
+}
+
 func testCloseSession(t *testing.T, m Meta) {
 	// reset session
 	m.getBase().sid = 0

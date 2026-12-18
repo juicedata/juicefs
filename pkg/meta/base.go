@@ -299,7 +299,7 @@ type baseMeta struct {
 	reloadCb     []func(*Format) error
 	reloadFailed []func(*Format) error // only accessed by the refresh goroutine
 	umounting    bool
-	sesMu        sync.Mutex
+	sesMu        sync.RWMutex
 	aclCache     aclAPI.Cache
 
 	sessCtx Context
@@ -801,8 +801,11 @@ func (m *baseMeta) currentSessionInfo() []byte {
 }
 
 func (m *baseMeta) NewSession(record bool) error {
+	m.sesMu.Lock()
+	m.umounting = false
 	m.sessCtx = Background()
 	ctx := m.sessCtx
+	m.sesMu.Unlock()
 	go m.refresh(ctx)
 
 	if err := m.en.cacheACLs(ctx); err != nil {
@@ -969,9 +972,9 @@ func (m *baseMeta) refresh(ctx Context) {
 		} else { // use default value
 			utils.SleepWithJitter(time.Second * 12)
 		}
-		m.sesMu.Lock()
-		if m.umounting {
-			m.sesMu.Unlock()
+		m.sesMu.RLock()
+		if m.umounting || ctx.Canceled() {
+			m.sesMu.RUnlock()
 			return
 		}
 		if !m.conf.ReadOnly && m.conf.Heartbeat > 0 && m.sid > 0 {
@@ -979,7 +982,7 @@ func (m *baseMeta) refresh(ctx Context) {
 				logger.Errorf("Refresh session %d: %s", m.sid, err)
 			}
 		}
-		m.sesMu.Unlock()
+		m.sesMu.RUnlock()
 
 		m.reloadFormat()
 
@@ -2233,7 +2236,7 @@ func (m *baseMeta) Read(ctx Context, inode Ino, indx uint32, slices *[]Slice) (s
 		if f != nil {
 			tierID = int(f.attr.Tier)
 		}
-		go m.compactChunk(inode, indx, false, false, tierID)
+		m.compactChunkAsync(inode, indx, tierID)
 	}
 	return 0
 }
@@ -2286,7 +2289,7 @@ func (m *baseMeta) Write(ctx Context, inode Ino, indx uint32, off uint32, slice 
 		m.updateUserGroupStat(ctx, attr.Uid, attr.Gid, delta.space, 0)
 		if numSlices%100 == 99 || numSlices > 350 {
 			if numSlices < maxSlices {
-				go m.compactChunk(inode, indx, false, false, int(attr.Tier))
+				m.compactChunkAsync(inode, indx, int(attr.Tier))
 			} else {
 				m.compactChunk(inode, indx, true, false, int(attr.Tier))
 			}
@@ -2940,6 +2943,18 @@ func (m *baseMeta) CompactAll(ctx Context, threads int, bar *utils.Bar) syscall.
 		return errno(err)
 	}
 	return 0
+}
+
+// Register the upload and metadata update before CloseSession starts waiting.
+func (m *baseMeta) compactChunkAsync(inode Ino, indx uint32, tierID int) {
+	m.sesMu.RLock()
+	defer m.sesMu.RUnlock()
+	if m.umounting {
+		return
+	}
+	m.sessWG.Go(func() {
+		m.compactChunk(inode, indx, false, false, tierID)
+	})
 }
 
 func (m *baseMeta) compactChunk(inode Ino, indx uint32, once, force bool, tierID int) {
