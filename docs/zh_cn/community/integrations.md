@@ -13,6 +13,7 @@ slug: /integrations
 - [云知声](https://www.unisound.com) 团队参与开发 [Fluid](https://github.com/fluid-cloudnative/fluid) JuiceFSRuntime 缓存引擎，具体请参考[文档](https://github.com/fluid-cloudnative/fluid/blob/master/docs/zh/samples/juicefs_runtime.md) 。
 - [PaddlePaddle](https://github.com/paddlepaddle/paddle) 团队已将 JuiceFS 缓存加速特性集成到 [Paddle Operator](https://github.com/PaddleFlow/paddle-operator) 中，具体请参考[文档](https://github.com/PaddleFlow/paddle-operator/blob/sampleset/docs/zh_CN/ext-overview.md)。
 - 通过 JuiceFS 可以轻松搭建一个 [Milvus](https://milvus.io) 向量搜索引擎，Milvus 团队已经撰写了官方 [案例](https://zilliz.com/blog/building-a-milvus-cluster-based-on-juicefs) 与 [教程](https://tutorials.milvus.io/en-juicefs/index.html?index=..%2F..index#0)。
+- vLLM 社区的强化学习后训练框架 [vime](https://github.com/vllm-project/vime) 可以通过 [straw](https://github.com/zhuzilin/straw)（基于文件系统的队列与打包张量存储）持久化 rollout 数据，当前支持的共享文件系统是 JuiceFS，具体请参考[文档](https://docs.vllm.ai/projects/vime/zh-cn/latest/advanced/straw.html)。
 
 ## 大数据
 
