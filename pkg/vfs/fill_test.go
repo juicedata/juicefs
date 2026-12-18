@@ -51,6 +51,110 @@ func TestFill(t *testing.T) {
 	v.cacheFiller.Cache(meta.Background(), WarmupCache, []string{"/test/file", "/sym2", "/sym3", "/.stats", "/not_exists"}, 2, nil)
 }
 
+// lastSymlinkMeta resolves paths like the Redis Lua script: a symlink as the
+// last component is returned as is, one in the middle is ENOTSUP.
+type lastSymlinkMeta struct {
+	meta.Meta
+}
+
+func (m *lastSymlinkMeta) Resolve(ctx meta.Context, parent Ino, path string, inode *Ino, attr *Attr, _ bool) syscall.Errno {
+	st := m.Meta.Resolve(ctx, parent, path, inode, attr, true)
+	if st != 0 && attr.Typ == meta.TypeSymlink {
+		st = syscall.ENOTSUP
+	}
+	return st
+}
+
+func TestFillLastSymlink(t *testing.T) {
+	v, _ := createTestVFS(nil, "")
+	ctx := NewLogContext(meta.Background())
+	entry, _ := v.Mkdir(ctx, 1, "test", 0777, 022)
+	fe, fh, _ := v.Create(ctx, entry.Inode, "file", 0644, 0, uint32(os.O_WRONLY))
+	v.Release(ctx, fe.Inode, fh)
+	_, _ = v.Symlink(ctx, "test/file", 1, "symfile")
+	_, _ = v.Symlink(ctx, "test", 1, "symdir")
+
+	filler := NewCacheFiller(v.Conf, &lastSymlinkMeta{v.Meta}, v.Store)
+	for _, p := range []string{"/symfile", "/symdir"} {
+		resp := &CacheResponse{Locations: make(map[string]uint64)}
+		filler.Cache(meta.Background(), WarmupCache, []string{p}, 2, resp)
+		if resp.FileCount != 1 {
+			t.Errorf("%s: warmed files: %d, want 1", p, resp.FileCount)
+		}
+	}
+}
+
+func TestFillSymlinks(t *testing.T) {
+	v, _ := createTestVFS(nil, "")
+	ctx := NewLogContext(meta.Background())
+	dir, _ := v.Mkdir(ctx, 1, "dir", 0777, 022)
+	sub, _ := v.Mkdir(ctx, dir.Inode, "sub", 0777, 022)
+	fe, fh, _ := v.Create(ctx, dir.Inode, "file", 0644, 0, uint32(os.O_WRONLY))
+	v.Release(ctx, fe.Inode, fh)
+	for _, l := range []struct {
+		parent       Ino
+		name, target string
+	}{
+		{1, "loop", "loop"}, {1, "a", "b"}, {1, "b", "a"},
+		{1, "l1", "dir/file"}, {1, "l2", "l1"}, {1, "l3", "l2"},
+		{dir.Inode, "self", "."}, {sub.Inode, "up", "../file"}, {1, "symsub", "dir/sub"},
+	} {
+		_, _ = v.Symlink(ctx, l.target, l.parent, l.name)
+	}
+	cases := []struct {
+		path string
+		want syscall.Errno
+	}{
+		{"/loop", syscall.ELOOP},
+		{"/a", syscall.ELOOP},
+		{"/l3", 0},
+		{"/dir/self/self/self/self/self/self/file", 0},
+		{"/dir/sub/up", 0},
+		{"/symsub/up", 0},
+	}
+
+	for name, m := range map[string]meta.Meta{"lookup": v.Meta, "lastSymlink": &lastSymlinkMeta{v.Meta}} {
+		t.Run(name, func(t *testing.T) {
+			filler := NewCacheFiller(v.Conf, m, v.Store)
+			for _, c := range cases {
+				var inode Ino
+				st := filler.resolve(meta.Background(), c.path, &inode, &Attr{})
+				if st != c.want || st == 0 && inode != fe.Inode {
+					t.Errorf("%s: got %v inode %d, want %v inode %d", c.path, st, inode, c.want, fe.Inode)
+				}
+			}
+		})
+	}
+}
+
+func TestFillSearchPermission(t *testing.T) {
+	v, _ := createTestVFS(nil, "")
+	ctx := NewLogContext(meta.Background())
+	dir, _ := v.Mkdir(ctx, 1, "dir", 0711, 0)
+	sub, _ := v.Mkdir(ctx, dir.Inode, "sub", 0755, 0)
+	fe, fh, _ := v.Create(ctx, sub.Inode, "file", 0644, 0, uint32(os.O_WRONLY))
+	v.Release(ctx, fe.Inode, fh)
+	_, _ = v.Symlink(ctx, "dir/sub", 1, "symsub")
+	_, _ = v.Mkdir(ctx, 1, "private", 0700, 0)
+	// the mode of a symlink must not be used in place of its directory's
+	for name, target := range map[string]string{"self": ".", "symfile": "file"} {
+		e, _ := v.Symlink(ctx, target, sub.Inode, name)
+		_ = v.Meta.SetAttr(ctx, e.Inode, meta.SetAttrMode, 0, &Attr{Mode: 0600})
+	}
+
+	user := meta.NewContext(1, 1000, []uint32{1000})
+	for p, want := range map[string]syscall.Errno{
+		"/dir/sub/file": 0, "/symsub/file": 0, "/private/file": syscall.EACCES,
+		"/dir/sub/self/file": 0, "/dir/sub/symfile": 0,
+	} {
+		var inode Ino
+		st := v.cacheFiller.resolve(user, p, &inode, &Attr{})
+		if st != want || st == 0 && inode != fe.Inode {
+			t.Errorf("%s: got %v inode %d, want %v inode %d", p, st, inode, want, fe.Inode)
+		}
+	}
+}
+
 func TestFillLiteralBracketPath(t *testing.T) {
 	v, _ := createTestVFS(nil, "")
 	ctx := NewLogContext(meta.Background())
