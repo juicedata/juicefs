@@ -1032,11 +1032,11 @@ func (m *redisMeta) doLookup(ctx Context, parent Ino, name string, inode *Ino, a
 			return !exists || oldEntry.term < entryTerm
 		})
 	}
-	if len(m.shaLookup) > 0 && attr != nil && !m.conf.CaseInsensi && m.prefix == "" {
+	if len(m.shaLookup) > 0 && attr != nil && !m.conf.CaseInsensi {
 		var res interface{}
 		var returnedIno int64
 		var returnedAttr string
-		res, err = m.rdb.EvalSha(ctx, m.shaLookup, []string{entryKey, name}).Result()
+		res, err = m.rdb.EvalSha(ctx, m.shaLookup, []string{entryKey}, name, m.prefix).Result()
 		if st := m.handleLuaResult("lookup", res, err, &returnedIno, &returnedAttr); st == 0 {
 			foundIno = Ino(returnedIno)
 			encodedAttr = []byte(returnedAttr)
@@ -1078,18 +1078,16 @@ func (m *redisMeta) Resolve(ctx Context, parent Ino, path string, inode *Ino, at
 	if force {
 		return m.baseMeta.Resolve(ctx, parent, path, inode, attr, force)
 	}
-	if len(m.shaResolve) == 0 || m.conf.CaseInsensi || m.prefix != "" {
+	if len(m.shaResolve) == 0 || m.conf.CaseInsensi {
 		return syscall.ENOTSUP
 	}
 	defer m.timeit("Resolve", time.Now())
 	parent = m.checkRoot(parent)
-	keys := []string{parent.String(), path,
-		strconv.FormatUint(uint64(ctx.Uid()), 10)}
-	var gids []interface{}
+	args := []interface{}{m.prefix, parent.String(), path, strconv.FormatUint(uint64(ctx.Uid()), 10)}
 	for _, gid := range ctx.Gids() {
-		gids = append(gids, strconv.FormatUint(uint64(gid), 10))
+		args = append(args, strconv.FormatUint(uint64(gid), 10))
 	}
-	res, err := m.rdb.EvalSha(ctx, m.shaResolve, keys, gids...).Result()
+	res, err := m.rdb.EvalSha(ctx, m.shaResolve, []string{m.entryKey(parent)}, args...).Result()
 	var returnedIno int64
 	var returnedAttr string
 	st := m.handleLuaResult("resolve", res, err, &returnedIno, &returnedAttr)
