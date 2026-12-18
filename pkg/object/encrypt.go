@@ -356,21 +356,4 @@ func (e *encrypted) Put(ctx context.Context, key string, in io.Reader, getters .
 	return e.ObjectStorage.Put(ctx, key, bytes.NewReader(ciphertext), getters...)
 }
 
-func (e *encrypted) InitTiers(init Tiers) error {
-	if o, ok := e.ObjectStorage.(SupportTier); ok {
-		if err := o.InitTiers(init); err != nil {
-			return err
-		}
-	}
-	return nil
-}
-
-func (e *encrypted) GetTier(ctx context.Context) Tier {
-	if o, ok := e.ObjectStorage.(SupportTier); ok {
-		return o.GetTier(ctx)
-	}
-	return Tier{}
-}
-
 var _ ObjectStorage = (*encrypted)(nil)
-var _ SupportTier = (*encrypted)(nil)

@@ -21,6 +21,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -362,15 +363,14 @@ func (r *Replayer) Replay(ctx Context, e *ChangeEntry) error {
 			return r.setQuota(ctx, e)
 		case OpDelQuota:
 			return r.delQuota(ctx, e)
-    case OpDirStat:
-      // FIXME: backup/load must restore an accurate directory-stat baseline.
-      // FIXME: coordinate pending and in-flight dir-stat updates with this resync to avoid double-counting.
-      inode, err := e.Ino(0)
-      if err != nil {
-        return err
-      }
-      _, st := dst.en.doSyncDirStat(ctx, inode)
-      return changelogCall(e, st)
+		case OpDirStat:
+			// FIXME: backup/load must restore an accurate directory-stat baseline.
+			inode, err := e.Ino(0)
+			if err != nil {
+				return err
+			}
+			_, st := dst.syncDirStat(ctx, inode)
+			return changelogCall(e, st)
 		case OpRepairDir:
 			return r.repairDir(ctx, e)
 		case OpUpdateToken:
@@ -630,6 +630,11 @@ func (r *Replayer) move(ctx Context, e *ChangeEntry) error {
 	state.Trash = trash
 	state.Opened = map[Ino]bool{overwritten: opened}
 	state.Parents = map[Ino]bool{parentSrc: updateSrc, parentDst: updateDst}
+	if parentSrc != parentDst {
+		// Moving across quotas charges the summary of a directory; flush first so
+		// that it does not miss updates taken by an in-flight background flush.
+		r.dst.getBase().doFlushDirStat()
+	}
 	var inode Ino
 	if err := changelogCall(e, r.dst.Rename(ctx, parentSrc, nameSrc, parentDst, nameDst, flags, &inode, nil)); err != nil {
 		return err
@@ -674,13 +679,7 @@ func (r *Replayer) clone(ctx Context, e *ChangeEntry) error {
 	if err := changelogCall(e, m.en.doCloneEntry(ctx, srcIno, parent, name, ino, &attr, cmode, cumask, top)); err != nil {
 		return err
 	}
-	m.en.updateStats(align4K(attr.Length), 1)
-	m.updateUserGroupStat(ctx, attr.Uid, attr.Gid, align4K(attr.Length), 1)
-	if top && attr.Typ != TypeDirectory {
-		// Clone accounts the new entry in its parent; directories do it after ATTACH.
-		m.updateDirStat(ctx, parent, int64(attr.Length), align4K(attr.Length), 1)
-		m.updateDirQuota(ctx, parent, align4K(attr.Length), 1)
-	}
+	m.updateCloneStats(ctx, parent, &attr, top)
 	return nil
 }
 
@@ -752,17 +751,13 @@ func (r *Replayer) attach(ctx Context, e *ChangeEntry) error {
 	if err := changelogCall(e, r.dst.GetAttr(ctx, dstIno, &attr)); err != nil {
 		return err
 	}
-	// Clone accounts the whole cloned tree in the quotas of the destination parent.
-	var sum Summary
-	if err := changelogCall(e, r.dst.GetSummary(ctx, dstIno, &sum, true, false)); err != nil {
-		return err
-	}
 	m := r.dst.getBase()
 	if err := changelogCall(e, m.en.doAttachDirNode(ctx, parent, dstIno, name)); err != nil {
 		return err
 	}
-	m.updateDirStat(ctx, parent, int64(attr.Length), align4K(attr.Length), 1)
-	m.updateDirQuota(ctx, parent, int64(sum.Size), int64(sum.Dirs)+int64(sum.Files))
+	// the entries inside were counted while they were cloned
+	m.updateDirStat(ctx, parent, 0, align4K(attr.Length), 1)
+	m.updateDirQuota(ctx, parent, align4K(attr.Length), 1)
 	return nil
 }
 
@@ -875,9 +870,15 @@ func (r *Replayer) compactChunk(ctx Context, e *ChangeEntry) error {
 	if err != nil {
 		return err
 	}
+	if skipped < 0 || skipped > math.MaxInt32 {
+		return fmt.Errorf("%s: argument 2 %d out of range", e.Op, skipped)
+	}
 	nslices, err := e.Int64(3)
 	if err != nil {
 		return err
+	}
+	if nslices <= 0 || nslices > math.MaxInt32 {
+		return fmt.Errorf("%s: argument 3 %d out of range", e.Op, nslices)
 	}
 	pos, err := e.Uint32(4)
 	if err != nil {
@@ -904,10 +905,10 @@ func (r *Replayer) applyCompactChunk(ctx Context, inode Ino, indx uint32, skippe
 	if st != 0 {
 		return st
 	}
-	n := skipped + nslices
-	if n > len(ss) {
+	if skipped > len(ss) || nslices > len(ss)-skipped {
 		return syscall.EINVAL
 	}
+	n := skipped + nslices
 	compacted := ss[skipped:n]
 	var delayed []byte
 	if m.toTrash(0) {
@@ -1119,6 +1120,9 @@ func (r *Replayer) setQuota(ctx Context, e *ChangeEntry) error {
 		return err
 	}
 	m := r.dst.getBase()
+	// Flush pending usage so it is not added on top of recorded usage, then refresh cached limits.
+	m.doFlushQuotas()
+	defer m.loadQuotas()
 	created, err := m.en.doSetQuota(ctx, qtype, key, &Quota{
 		MaxSpace:   maxSpace,
 		MaxInodes:  maxInodes,
@@ -1143,7 +1147,10 @@ func (r *Replayer) delQuota(ctx Context, e *ChangeEntry) error {
 	if err != nil {
 		return err
 	}
-	return r.dst.getBase().en.doDelQuota(ctx, qtype, key)
+	m := r.dst.getBase()
+	m.doFlushQuotas()
+	defer m.loadQuotas()
+	return m.en.doDelQuota(ctx, qtype, key)
 }
 
 func (r *Replayer) storeToken(ctx Context, e *ChangeEntry) error {

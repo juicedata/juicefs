@@ -205,16 +205,46 @@ test_batch_clone_with_small_files()
     fi
 }
 
+clone_summary()
+{
+    set -o pipefail
+    ./juicefs summary "$1" --depth=1 --csv | python3 -c '
+import csv, sys
+rows = csv.reader(sys.stdin)
+header, root = next(rows), next(rows)
+root.pop(header.index("COST"))
+csv.writer(sys.stdout, lineterminator="").writerow(root)
+'
+}
+
 do_clone_with_batch_size()
 {
-    src=$1
-    dst=$2
-    threads=$3
+    local src=$1 dst=$2 threads=$3
+    local max_retries=3 attempt src_summary dst_summary path
 
-    time ./juicefs clone "$src" "$dst" --threads "$threads" 
-    ./juicefs summary "$src" --depth=1 --csv | python3 -c 'import csv, sys; rows = csv.reader(sys.stdin); header = next(rows); row = next(rows); row.pop(header.index("COST")); csv.writer(sys.stdout).writerow(row)' | tee /tmp/sum_src.log
-    ./juicefs summary "$dst" --depth=1 --csv | python3 -c 'import csv, sys; rows = csv.reader(sys.stdin); header = next(rows); row = next(rows); row.pop(header.index("COST")); csv.writer(sys.stdout).writerow(row)' | tee /tmp/sum_dst.log
-    diff /tmp/sum_src.log /tmp/sum_dst.log
+    time ./juicefs clone "$src" "$dst" --threads "$threads"
+
+    # Directory stats may be temporarily incomplete during a background flush.
+    for ((attempt = 0; attempt <= max_retries; attempt++)); do
+        if ((attempt > 0)); then
+            echo "Summary mismatch, retrying in 1s ($attempt/$max_retries)"
+            sleep 1
+        fi
+        src_summary=$(clone_summary "$src")
+        dst_summary=$(clone_summary "$dst")
+        echo "$src: $src_summary"
+        echo "$dst: $dst_summary"
+        if [[ "$src_summary" == "$dst_summary" ]]; then
+            return 0
+        fi
+    done
+
+    echo "<FATAL>: summary mismatch after $max_retries retries"
+    for path in "$src" "$dst"; do
+        echo "Strict summary of $path"
+        ./juicefs summary "$path" --depth=1 --csv --strict || true
+    done
+    return 1
 }
 
 test_batched_clone_with_mdtest()

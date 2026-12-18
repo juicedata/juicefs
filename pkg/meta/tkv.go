@@ -1385,7 +1385,7 @@ func (m *kvMeta) doTruncate(ctx Context, inode Ino, flags uint8, length uint64, 
 		}
 		delta.length = int64(length) - int64(t.Length)
 		delta.space = align4K(length) - align4K(t.Length)
-		if err := m.checkQuota(ctx, delta.space, 0, t.Uid, t.Gid, m.getParents(tx, inode, t.Parent)...); err != 0 {
+		if err := m.checkQuota(ctx, delta.space, 0, t.Uid, t.Gid, m.getParents(tx, inode, t.Parent, t.Nlink)...); err != 0 {
 			return err
 		}
 		var left, right = t.Length, length
@@ -1453,7 +1453,7 @@ func (m *kvMeta) doFallocate(ctx Context, inode Ino, mode uint8, off uint64, siz
 		old := t.Length
 		delta.length = int64(length) - int64(t.Length)
 		delta.space = align4K(length) - align4K(t.Length)
-		if err := m.checkQuota(ctx, delta.space, 0, t.Uid, t.Gid, m.getParents(tx, inode, t.Parent)...); err != 0 {
+		if err := m.checkQuota(ctx, delta.space, 0, t.Uid, t.Gid, m.getParents(tx, inode, t.Parent, t.Nlink)...); err != 0 {
 			return err
 		}
 		t.Length = length
@@ -1465,19 +1465,22 @@ func (m *kvMeta) doFallocate(ctx Context, inode Ino, mode uint8, off uint64, siz
 		tx.set(m.inodeKey(inode), m.marshal(&t))
 		if mode&(fallocZeroRange|fallocPunchHole) != 0 && off < old {
 			off, size := off, size
-			if off+size > old {
+			if size > old-off {
 				size = old - off
 			}
 			for size > 0 {
 				indx := uint32(off / ChunkSize)
-				coff := off % ChunkSize
-				l := size
-				if coff+size > ChunkSize {
+				coff := uint32(off % ChunkSize)
+				l := uint32(ChunkSize)
+				if size < ChunkSize {
+					l = uint32(size)
+				}
+				if l > ChunkSize-coff {
 					l = ChunkSize - coff
 				}
-				tx.append(m.chunkKey(inode, indx), marshalSlice(uint32(coff), 0, 0, 0, uint32(l)))
-				off += l
-				size -= l
+				tx.append(m.chunkKey(inode, indx), marshalSlice(coff, 0, 0, 0, l))
+				off += uint64(l)
+				size -= uint64(l)
 			}
 		}
 		*attr = t
@@ -2603,7 +2606,13 @@ func (m *kvMeta) doLink(ctx Context, inode, parent Ino, name string, attr *Attr)
 			updateParent = true
 		}
 		oldParent := iattr.Parent
-		iattr.Parent = 0
+		// an open inode with no links left (O_TMPFILE) becomes a plain single-parent file
+		unlinked := iattr.Nlink == 0
+		if unlinked {
+			iattr.Parent = parent
+		} else {
+			iattr.Parent = 0
+		}
 		iattr.Ctime = now.Unix()
 		iattr.Ctimensec = uint32(now.Nanosecond())
 		iattr.Nlink++
@@ -2612,10 +2621,14 @@ func (m *kvMeta) doLink(ctx Context, inode, parent Ino, name string, attr *Attr)
 			tx.set(m.inodeKey(parent), m.marshal(&pattr))
 		}
 		tx.set(m.inodeKey(inode), m.marshal(&iattr))
-		if oldParent > 0 {
-			tx.incrBy(m.parentKey(inode, oldParent), 1)
+		if unlinked {
+			tx.delete(m.sustainedKey(m.sessionID(), inode))
+		} else {
+			if oldParent > 0 {
+				tx.incrBy(m.parentKey(inode, oldParent), 1)
+			}
+			tx.incrBy(m.parentKey(inode, parent), 1)
 		}
-		tx.incrBy(m.parentKey(inode, parent), 1)
 		if attr != nil {
 			*attr = iattr
 		}
@@ -2745,6 +2758,14 @@ func (m *kvMeta) doDeleteSustainedInode(ctx Context, sid uint64, inode Ino) erro
 			return nil
 		}
 		m.parseAttr(a, &attr)
+		// linked again since the unlink (O_TMPFILE and linkat): keep the node, drop the hold
+		if attr.Nlink > 0 && sid > 0 {
+			if tx.get(m.sustainedKey(sid, inode)) != nil {
+				tx.delete(m.sustainedKey(sid, inode))
+				m.genLog(tx, m.now(), "DELSUSTAINED(%d,%d)", sid, inode)
+			}
+			return nil
+		}
 		newSpace = -align4K(attr.Length)
 		tx.set(m.delfileKey(inode, attr.Length), m.packInt64(m.now().Unix()))
 		tx.delete(m.inodeKey(inode))
@@ -2809,7 +2830,7 @@ func (m *kvMeta) doWrite(ctx Context, inode Ino, indx uint32, off uint32, slice 
 			delta.space = align4K(newleng) - align4K(attr.Length)
 			attr.Length = newleng
 		}
-		if err := m.checkQuota(ctx, delta.space, 0, attr.Uid, attr.Gid, m.getParents(tx, inode, attr.Parent)...); err != 0 {
+		if err := m.checkQuota(ctx, delta.space, 0, attr.Uid, attr.Gid, m.getParents(tx, inode, attr.Parent, attr.Nlink)...); err != 0 {
 			return err
 		}
 		now := m.now()
@@ -2879,7 +2900,7 @@ func (m *kvMeta) CopyFileRange(ctx Context, fin Ino, offIn uint64, fout Ino, off
 			newSpace = align4K(newleng) - align4K(attr.Length)
 			attr.Length = newleng
 		}
-		if err := m.checkQuota(ctx, newSpace, 0, attr.Uid, attr.Gid, m.getParents(tx, fout, attr.Parent)...); err != 0 {
+		if err := m.checkQuota(ctx, newSpace, 0, attr.Uid, attr.Gid, m.getParents(tx, fout, attr.Parent, attr.Nlink)...); err != 0 {
 			return err
 		}
 		now := m.now()
@@ -2963,13 +2984,16 @@ func (m *kvMeta) CopyFileRange(ctx Context, fin Ino, offIn uint64, fout Ino, off
 		return nil
 	}, fout)
 	if err == nil {
-		m.updateParentStat(ctx, fout, attr.Parent, newLength, newSpace)
+		m.updateParentStat(ctx, fout, attr.Parent, attr.Nlink, newLength, newSpace)
 		m.updateUserGroupStat(ctx, attr.Uid, attr.Gid, newSpace, 0)
 	}
 	return errno(err)
 }
 
-func (m *kvMeta) getParents(tx *kvTxn, inode, parent Ino) []Ino {
+func (m *kvMeta) getParents(tx *kvTxn, inode, parent Ino, nlink uint32) []Ino {
+	if nlink == 0 { // an open file without links belongs to no directory
+		return nil
+	}
 	if parent > 0 {
 		return []Ino{parent}
 	}
@@ -4630,7 +4654,8 @@ func (m *kvMeta) doCloneEntry(ctx Context, srcIno Ino, parent Ino, name string, 
 
 		switch attr.Typ {
 		case TypeDirectory:
-			tx.set(m.dirStatKey(ino), tx.get(m.dirStatKey(srcIno)))
+			// the cloned entries are counted as they are cloned
+			tx.set(m.dirStatKey(ino), m.packDirStat(&dirStat{}))
 		case TypeFile:
 			if attr.Length != 0 {
 				vals := make(map[string][]byte)
@@ -4640,21 +4665,25 @@ func (m *kvMeta) doCloneEntry(ctx Context, srcIno Ino, parent Ino, name string, 
 						return true
 					})
 
-				refKeys := make([][]byte, 0, len(vals))
+				refCounts := make(map[string]int64)
 				for indx := uint32(0); indx <= uint32(attr.Length/ChunkSize); indx++ {
 					if v, ok := vals[string(m.chunkKey(srcIno, indx))]; ok {
 						tx.set(m.chunkKey(ino, indx), v)
 						ss := readSliceBuf(v)
 						for _, s := range ss {
 							if s.id > 0 {
-								refKeys = append(refKeys, m.sliceKey(s.id, s.size))
+								refCounts[string(m.sliceKey(s.id, s.size))]++
 							}
 						}
 					}
 				}
+				refKeys := make([][]byte, 0, len(refCounts))
+				for k := range refCounts {
+					refKeys = append(refKeys, []byte(k))
+				}
 				refs := tx.gets(refKeys...)
-				for i := range refKeys {
-					tx.set(refKeys[i], packCounter(parseCounter(refs[i])+1))
+				for i, k := range refKeys {
+					tx.set(k, packCounter(parseCounter(refs[i])+refCounts[string(k)]))
 				}
 			}
 		case TypeSymlink:
@@ -4687,7 +4716,9 @@ func (m *kvMeta) doCleanupDetachedNode(ctx Context, ino Ino) syscall.Errno {
 		return errno(err)
 	}
 	rmConcurrent := make(chan int, backgroundDeleteThreads)
-	if eno := m.emptyDir(withIgnoredAttrFlags(ctx), ino, true, nil, rmConcurrent); eno != 0 {
+	rmCtx := WrapWithCancel(ctx, ctx.Pid(), ctx.Uid(), ctx.Gids()) // emptyDir cancels it on failure
+	defer rmCtx.Cancel()
+	if eno := m.emptyDir(withIgnoredAttrFlags(rmCtx), ino, true, nil, rmConcurrent); eno != 0 {
 		return eno
 	}
 	m.updateStats(-align4K(0), -1)
@@ -4988,6 +5019,12 @@ func (m *kvMeta) doSetFacl(ctx Context, ino Ino, aclType uint8, rule *aclAPI.Rul
 }
 
 func (m *kvMeta) doGetFacl(ctx Context, ino Ino, aclType uint8, aclId uint32, rule *aclAPI.Rule) syscall.Errno {
+	if aclId != aclAPI.None {
+		if cRule := m.aclCache.Get(aclId); cRule != nil {
+			*rule = *cRule
+			return 0
+		}
+	}
 	return errno(m.client.txn(ctx, func(tx *kvTxn) error {
 		if aclId == aclAPI.None {
 			val := tx.get(m.inodeKey(ino))

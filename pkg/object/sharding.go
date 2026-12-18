@@ -19,12 +19,10 @@ package object
 import (
 	"container/heap"
 	"context"
-	"errors"
 	"fmt"
 	"hash/fnv"
 	"io"
 	"strings"
-	"time"
 )
 
 type sharded struct {
@@ -78,11 +76,17 @@ func (s *sharded) Delete(ctx context.Context, key string, getters ...AttrGetter)
 	return s.pick(key).Delete(ctx, key, getters...)
 }
 
+func (s *sharded) Shutdown() {
+	for _, st := range s.stores {
+		Shutdown(st)
+	}
+}
+
 func (s *sharded) InitTiers(init Tiers) error {
 	var err = notSupported
 	for _, o := range s.stores {
-		if o, ok := o.(SupportTier); ok {
-			err = o.InitTiers(init)
+		if t, ok := As[SupportTier](o); ok {
+			err = t.InitTiers(init)
 		}
 	}
 	return err
@@ -90,76 +94,11 @@ func (s *sharded) InitTiers(init Tiers) error {
 
 func (s *sharded) GetTier(ctx context.Context) Tier {
 	for _, o := range s.stores {
-		if o, ok := o.(SupportTier); ok {
-			return o.GetTier(ctx)
+		if t, ok := As[SupportTier](o); ok {
+			return t.GetTier(ctx)
 		}
 	}
 	return Tier{}
-}
-
-const maxResults = 10000
-
-// ListAll lists all keys that starts at marker from object storage.
-func ListAll(ctx context.Context, store ObjectStorage, prefix, marker string, followLink, sort bool) (<-chan Object, error) {
-	if ch, err := store.ListAll(ctx, prefix, marker, followLink); err == nil {
-		return ch, nil
-	} else if !errors.Is(err, notSupported) {
-		return nil, err
-	}
-
-	startTime := time.Now()
-	out := make(chan Object, maxResults)
-	logger.Debugf("Listing objects from %s marker %q", store, marker)
-	objs, hasMore, nextToken, err := store.List(ctx, prefix, marker, "", "", maxResults, followLink)
-	if errors.Is(err, notSupported) {
-		return ListAllWithDelimiter(ctx, store, prefix, marker, "", followLink)
-	}
-	if err != nil {
-		logger.Errorf("Can't list %s: %s", store, err.Error())
-		return nil, err
-	}
-	logger.Debugf("Found %d object from %s in %s", len(objs), store, time.Since(startTime))
-	go func() {
-		defer close(out)
-		lastkey := ""
-		first := true
-		for {
-			for _, obj := range objs {
-				key := obj.Key()
-				if sort && !first && key <= lastkey {
-					logger.Errorf("The keys are out of order: marker %q, last %q current %q", marker, lastkey, key)
-					out <- nil
-					return
-				}
-				lastkey = key
-				out <- obj
-				first = false
-			}
-			if !hasMore {
-				break
-			}
-
-			marker = lastkey
-			startTime = time.Now()
-			logger.Debugf("Continue listing objects from %s marker %q", store, marker)
-			var nextToken2 string
-			objs, hasMore, nextToken2, err = store.List(ctx, prefix, marker, nextToken, "", maxResults, followLink)
-			for err != nil {
-				if ctx.Err() != nil {
-					logger.Errorf("Stop listing %s at marker %q: %s", store, marker, err)
-					out <- nil
-					return
-				}
-				logger.Warnf("Fail to list: %s, retry again", err.Error())
-				// slow down
-				time.Sleep(time.Millisecond * 100)
-				objs, hasMore, nextToken2, err = store.List(ctx, prefix, marker, nextToken, "", maxResults, followLink)
-			}
-			nextToken = nextToken2
-			logger.Debugf("Found %d object from %s in %s", len(objs), store, time.Since(startTime))
-		}
-	}()
-	return out, nil
 }
 
 type nextKey struct {
@@ -196,7 +135,7 @@ func (s *sharded) ListAll(ctx context.Context, prefix, marker string, followLink
 		}
 	}
 	for i := range s.stores {
-		ch, err := ListAll(ctx, s.stores[i], prefix, marker, followLink, true)
+		ch, err := ListAll(ctx, s.stores[i], prefix, marker, followLink)
 		if err != nil {
 			abort()
 			return nil, fmt.Errorf("list %s: %s", s.stores[i], err)
@@ -258,10 +197,15 @@ func (s *sharded) Restore(ctx context.Context, key string, days int32) error {
 func NewSharded(name, endpoint, ak, sk, token string, shards int) (ObjectStorage, error) {
 	stores := make([]ObjectStorage, shards)
 	var err error
+	// only format the part before the query, whose values may be percent-encoded
+	base, query, hasQuery := strings.Cut(endpoint, "?")
 	for i := range stores {
-		ep := fmt.Sprintf(endpoint, i)
+		ep := fmt.Sprintf(base, i)
 		if strings.HasSuffix(ep, "%!(EXTRA int=0)") {
 			return nil, fmt.Errorf("can not generate different endpoint using %s", endpoint)
+		}
+		if hasQuery {
+			ep += "?" + query
 		}
 		stores[i], err = CreateStorage(name, ep, ak, sk, token)
 		if err != nil {

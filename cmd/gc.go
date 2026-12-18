@@ -25,6 +25,7 @@ import (
 	"time"
 
 	"github.com/juicedata/juicefs/pkg/chunk"
+	"github.com/juicedata/juicefs/pkg/fs"
 	"github.com/juicedata/juicefs/pkg/meta"
 	"github.com/juicedata/juicefs/pkg/object"
 	"github.com/juicedata/juicefs/pkg/utils"
@@ -99,7 +100,7 @@ func gc(ctx *cli.Context) error {
 		logger.Fatalf("create session: %v", err)
 	}
 
-	chunkConf := *getDefaultChunkConf(format)
+	chunkConf := *fs.DefaultChunkConf(format)
 	chunkConf.CacheDir = "memory"
 
 	blob, err := createStorage(*format)
@@ -107,7 +108,8 @@ func gc(ctx *cli.Context) error {
 		logger.Fatalf("object storage: %s", err)
 	}
 	logger.Infof("Data use %s", blob)
-	store := chunk.NewCachedStore(blob, chunkConf, nil)
+	store := chunk.NewCachedStore(blob, chunkConf, nil) // cachedStore retries by itself
+	blob = object.WithRetry(blob)
 
 	// Scan all chunks first and do compaction if necessary
 	progress := utils.NewProgress(false)
@@ -140,7 +142,8 @@ func gc(ctx *cli.Context) error {
 		})
 	}
 
-	c := meta.WrapContext(ctx.Context)
+	c := meta.WrapWithCancel(ctx.Context, 0, 0, []uint32{0})
+	defer c.Cancel()
 	delayedFileSpin := progress.AddDoubleSpinnerTwo("Pending deleted files", "Pending deleted data")
 	cleanedFileSpin := progress.AddDoubleSpinnerTwo("Cleaned pending files", "Cleaned pending data")
 	edge := time.Now().Add(-time.Duration(format.TrashDays) * 24 * time.Hour)
@@ -484,6 +487,8 @@ const gcObjectListBatch = 10000
 
 func scanGcChunkObjects(ctx context.Context, blob object.ObjectStorage, threads int, hashPrefix bool, prefixSpin *utils.Bar, handle func(object.Object) error) error {
 	defer prefixSpin.Done()
+	// Each object is checked on its own, so keys may come in any order.
+	ctx = object.WithUnorderedList(ctx)
 	prefixes := make(chan string, threads)
 	eg, scanCtx := errgroup.WithContext(ctx)
 	eg.Go(func() error {
@@ -580,7 +585,7 @@ func walkGcChunkObjectPrefixes(ctx context.Context, blob object.ObjectStorage, p
 }
 
 func scanGcChunkObjectsPrefix(ctx context.Context, blob object.ObjectStorage, prefix string, handle func(object.Object) error) error {
-	objs, err := object.ListAll(ctx, blob, prefix, "", true, false)
+	objs, err := object.ListAll(object.WithUnorderedList(ctx), blob, prefix, "", true)
 	if err != nil {
 		return errors.Errorf("list chunk prefix %s: %s", prefix, err)
 	}

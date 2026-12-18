@@ -16,10 +16,16 @@
 
 package chunk
 
-import "sync"
+import (
+	"context"
+	"errors"
+	"sync"
+)
+
+var errOwnerCanceled = errors.New("singleflight owner canceled")
 
 type request struct {
-	wg   sync.WaitGroup
+	done chan struct{}
 	val  *Page
 	dups int
 	err  error
@@ -36,32 +42,55 @@ func NewController() *Controller {
 	}
 }
 
-func (con *Controller) Execute(key string, fn func() (*Page, error)) (*Page, error) {
-	con.Lock()
-	if c, ok := con.rs[key]; ok {
+// Execute may return a nil page when the caller's context is canceled.
+// The caller must release any non-nil page, even when an error is returned.
+func (con *Controller) Execute(ctx context.Context, key string, fn func() (*Page, error)) (*Page, error) {
+	for {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		con.Lock()
+		c, ok := con.rs[key]
+		if !ok {
+			c = &request{done: make(chan struct{})}
+			con.rs[key] = c
+			con.Unlock()
+
+			val, err := fn()
+
+			con.Lock()
+			delete(con.rs, key)
+			if err != nil && ctx.Err() != nil {
+				c.err = errOwnerCanceled
+			} else {
+				c.val, c.err = val, err
+				for i := 0; i < c.dups; i++ {
+					// Acquire for the pending Execute
+					c.val.Acquire()
+				}
+			}
+			close(c.done)
+			con.Unlock()
+			return val, err
+		}
 		c.dups++
 		con.Unlock()
-		c.wg.Wait()
-		return c.val, c.err
+
+		select {
+		case <-c.done:
+		case <-ctx.Done():
+			con.Lock()
+			if con.rs[key] == c {
+				c.dups--
+				con.Unlock()
+				return nil, ctx.Err()
+			}
+			con.Unlock()
+		}
+		if c.err != errOwnerCanceled {
+			return c.val, c.err
+		}
 	}
-	c := new(request)
-	c.wg.Add(1)
-	con.rs[key] = c
-	con.Unlock()
-
-	c.val, c.err = fn()
-
-	con.Lock()
-	for i := 0; i < c.dups; i++ {
-		// Acquire for the pending Execute
-		c.val.Acquire()
-	}
-	delete(con.rs, key)
-	con.Unlock()
-
-	c.wg.Done()
-
-	return c.val, c.err
 }
 
 func (con *Controller) TryPiggyback(key string) (*Page, error) {
@@ -69,7 +98,10 @@ func (con *Controller) TryPiggyback(key string) (*Page, error) {
 	if c, ok := con.rs[key]; ok {
 		c.dups++
 		con.Unlock()
-		c.wg.Wait()
+		<-c.done
+		if c.err == errOwnerCanceled {
+			return nil, nil
+		}
 		return c.val, c.err
 	}
 	con.Unlock()

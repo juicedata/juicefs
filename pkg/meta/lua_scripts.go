@@ -36,6 +36,11 @@ local function unpack_attr(buf)
     x.flags, x.mode, x.uid, x.gid = struct.unpack(">BHI4I4", string.sub(buf, 0, 11))
     x.type = math.floor(x.mode / 4096) % 8
     x.mode = x.mode % 4096
+    x.acl = 0
+    -- the access ACL id follows the 71-byte base attr (see Attr.Marshal)
+    if #buf >= 79 then
+        x.acl = struct.unpack(">I4", buf, 72)
+    end
     return x
 end
 
@@ -64,12 +69,57 @@ local function has_value(tab, val)
     return false
 end
 
+-- same as Rule.CanAccess with MODE_MASK_X
+local function acl_can_exec(attr, uid, gids)
+    local rule = redis.call('HGET', 'acl', tostring(attr.acl))
+    if not rule then
+        error("ENOTSUP")
+    end
+    local owner, group, mask, other, count, pos = struct.unpack(">HHHHI4", rule)
+    if attr.uid == uid then
+        return owner % 2 == 1
+    end
+    local id, perm
+    local masked = mask % 2 == 1
+    for i = 1, count do
+        id, perm, pos = struct.unpack(">I4H", rule, pos)
+        if id == uid then
+            return masked and perm % 2 == 1
+        end
+    end
+    local matched = false
+    if has_value(gids, tostring(attr.gid)) then
+        if masked and group % 2 == 1 then
+            return true
+        end
+        matched = true
+    end
+    count, pos = struct.unpack(">I4", rule, pos)
+    for i = 1, count do
+        id, perm, pos = struct.unpack(">I4H", rule, pos)
+        if has_value(gids, tostring(id)) then
+            if masked and perm % 2 == 1 then
+                return true
+            end
+            matched = true
+        end
+    end
+    if matched then
+        return false
+    end
+    return other % 2 == 1
+end
+
 local function can_access(ino, uid, gids)
     if uid == 0 then
         return true
     end
 
     local attr = get_attr(ino)
+    -- ACL is ignored when the mask is empty (see baseMeta.Access)
+    if attr.acl ~= 0 and math.floor(attr.mode / 8) % 8 ~= 0 then
+        return acl_can_exec(attr, uid, gids)
+    end
     local mode = 0
     if attr.uid == uid then
         mode = math.floor(attr.mode / 64) % 8

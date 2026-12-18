@@ -1,0 +1,23 @@
+# Known gosec findings (rule, file, count); regenerate with check_baseline.py --update.
+# Update or remove entries once fixed; new or increased findings fail the security workflow.
+G108 cmd/format.go 1
+G108 cmd/gateway.go 1
+G108 cmd/main.go 1
+G108 cmd/mdtest.go 1
+G108 cmd/mount.go 1
+G108 cmd/sync.go 1
+G112 pkg/sync/cluster.go 1
+G112 sdk/go/examples/http/main.go 1
+G114 cmd/main.go 1
+G114 cmd/mount.go 1
+G114 pkg/fs/http.go 2
+G402 pkg/meta/redis.go 1
+G402 pkg/object/object_storage.go 1
+G702 cmd/mount_unix.go 1
+G703 pkg/meta/interface.go 1
+G703 pkg/object/sftp.go 3
+G703 pkg/sync/cluster.go 1
+G703 pkg/vfs/handle.go 1
+G703 pkg/vfs/vfs.go 1
+G704 pkg/object/qiniu.go 2
+G704 pkg/object/sftp.go 1

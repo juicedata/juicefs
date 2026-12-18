@@ -19,6 +19,7 @@ package sync
 import (
 	"bufio"
 	"bytes"
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -238,14 +239,27 @@ func sendStats(addr string, multipartUploads *workerMultipartUploads) {
 	}
 }
 
-func startManager(config *Config, tasks <-chan object.Object, checkpointMgr *CheckpointManager) (string, error) {
+func startManager(ctx context.Context, config *Config, tasks <-chan object.Object, checkpointMgr *CheckpointManager) (string, func(), error) {
 	mux := http.NewServeMux()
 	mux.HandleFunc("/fetch", func(w http.ResponseWriter, req *http.Request) {
+		if ctx.Err() != nil {
+			_, _ = w.Write([]byte("[]"))
+			return
+		}
 		var objs []object.Object
 		var total int64
-		obj, ok := <-tasks
-		if !ok {
+		var obj object.Object
+		var ok bool
+		select {
+		case obj, ok = <-tasks:
+			if !ok {
+				_, _ = w.Write([]byte("[]"))
+				return
+			}
+		case <-ctx.Done():
 			_, _ = w.Write([]byte("[]"))
+			return
+		case <-req.Context().Done():
 			return
 		}
 		objs = append(objs, obj)
@@ -319,21 +333,21 @@ func startManager(config *Config, tasks <-chan object.Object, checkpointMgr *Che
 	var addr string
 	u, err := url.Parse("ssh://" + config.Workers[0])
 	if err != nil {
-		return "", fmt.Errorf("invalid worker address %s: %s", config.Workers[0], err)
+		return "", nil, fmt.Errorf("invalid worker address %s: %s", config.Workers[0], err)
 	}
 	if config.ManagerAddr != "" {
 		addr = config.ManagerAddr
 		if strings.HasPrefix(addr, ":") || strings.Contains(addr, "0.0.0.0") {
 			ip, err := utils.GetLocalIp(net.JoinHostPort(u.Host, "22"))
 			if err != nil {
-				return "", fmt.Errorf("get local ip: %s", err)
+				return "", nil, fmt.Errorf("get local ip: %s", err)
 			}
 			addr = ip + addr
 		}
 	} else {
 		ip, err := utils.GetLocalIp(net.JoinHostPort(u.Host, "22"))
 		if err != nil {
-			return "", fmt.Errorf("not found local ip: %s", err)
+			return "", nil, fmt.Errorf("not found local ip: %s", err)
 		}
 		logger.Debugf("Use local ip %s", ip)
 		addr = ip
@@ -345,11 +359,66 @@ func startManager(config *Config, tasks <-chan object.Object, checkpointMgr *Che
 
 	l, err := net.Listen("tcp", addr)
 	if err != nil {
-		return "", fmt.Errorf("listen: %s", err)
+		return "", nil, fmt.Errorf("listen: %s", err)
 	}
 	logger.Infof("Listen at %s", l.Addr())
-	go func() { _ = http.Serve(l, mux) }()
-	return l.Addr().String(), nil
+	srv := &http.Server{Handler: mux}
+	go func() { _ = srv.Serve(l) }()
+	stop := func() {
+		shutdownCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		if err := srv.Shutdown(shutdownCtx); err != nil {
+			_ = srv.Close()
+		}
+	}
+	return l.Addr().String(), stop, nil
+}
+
+// retryUnfinished runs once all workers have exited. Pending keys left in the checkpoint
+// were dispatched but never acknowledged (e.g. the worker was lost), so retry them together
+// with the failed keys once, unless they exceed 20% of the objects in this run.
+// resumed is the number of objects handled by previous runs.
+func retryUnfinished(ctx context.Context, src, dst object.ObjectStorage, config *Config, checkpointMgr *CheckpointManager, resumed int64) {
+	objs, nFailed := checkpointMgr.unfinishedObjects()
+	if len(objs) == 0 {
+		return
+	}
+	// A lost worker may still be copying the same objects. Writing in place (--inplace or a backend
+	// that writes in place), it could leave a partial object after the retry succeeded.
+	if config.Inplace || dst.Limits().PutInplace {
+		logger.Warnf("Skip retrying %d unfinished objects (%d failed) when writing in place, please run sync again", len(objs), nFailed)
+		return
+	}
+	incrHandled(0)
+	total := handled.GetTotal() - resumed
+	if int64(len(objs))*5 > total {
+		logger.Warnf("Too many unfinished objects (%d of %d, %d failed) to retry, please run sync again", len(objs), total, nFailed)
+		return
+	}
+	logger.Infof("Retry %d unfinished objects (%d failed)", len(objs), nFailed)
+	// failed objects will be handled again
+	nFailed = min(nFailed, failed.Current())
+	failed.IncrInt64(-nFailed)
+	handled.IncrInt64(-nFailed)
+
+	tasks := make(chan object.Object, config.Threads)
+	go func() {
+		defer close(tasks)
+		for _, o := range objs {
+			select {
+			case tasks <- o:
+			case <-ctx.Done():
+				return
+			}
+		}
+	}()
+	var wg sync.WaitGroup
+	for range config.Threads {
+		wg.Go(func() {
+			worker(ctx, tasks, src, dst, config, checkpointMgr, checkpointMgr)
+		})
+	}
+	wg.Wait()
 }
 
 func findSelfPath() (string, error) {
@@ -398,7 +467,7 @@ func prepareWorkerCommand(host, address, path string, config *Config) ([]string,
 		return nil, nil, fmt.Errorf("marshal worker config: %s", err)
 	}
 
-	args := []string{host, path}
+	args := []string{"-o", "BatchMode=yes", "-o", "ServerAliveInterval=15", "-o", "ServerAliveCountMax=4", host, path}
 	args = append(args, workerArgs...)
 	args = append(args, "--manager", address)
 	if !config.Verbose && !config.Quiet {
@@ -461,6 +530,7 @@ func launchWorker(address string, config *Config, wg *sync.WaitGroup) {
 			defer clear(payload)
 			logger.Debugf("launch worker command args: [ssh, %q]", strings.Join(args, ", "))
 			cmd = exec.Command("ssh", args...)
+			isolateWorkerProcess(cmd)
 			cmd.Stdin = bytes.NewReader(payload)
 			stderr, err := cmd.StderrPipe()
 			if err != nil {

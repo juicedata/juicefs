@@ -1893,14 +1893,19 @@ func (m *fsMachine) chmod(inode Ino, mode uint16) syscall.Errno {
 	if n == nil {
 		return syscall.ENOENT
 	}
+	if m.ctx.Uid() != 0 && m.ctx.Uid() != n.uid &&
+		(n._type != TypeFile || n.mode&01777 != mode&01777 || mode&^n.mode != 0) {
+		return syscall.EPERM
+	}
+	if m.ctx.CheckPermission() && m.ctx.Uid() == n.uid && m.ctx.Uid() != 0 && (mode&02000) != 0 {
+		if !containsGid(m.ctx, n.gid) {
+			mode &= 05777
+		}
+	}
 	if n.accACL != nil {
 		n.accACL.SetMode(mode)
 		n.mode = mode&07000 | n.accACL.GetMode()
 	} else {
-		if m.ctx.Uid() != 0 && m.ctx.Uid() != n.uid &&
-			(n.mode&01777 != mode&01777 || mode&02000 > n.mode&02000 || mode&04000 > n.mode&04000) {
-			return syscall.EPERM
-		}
 		n.mode = mode
 	}
 	// n.ctime = m.ctx.ts
@@ -1922,8 +1927,8 @@ func (m *fsMachine) chown(inode Ino, flag uint16, uid, gid uint32) syscall.Errno
 	if n == nil {
 		return syscall.ENOENT
 	}
-	if flag&SetAttrUID != 0 && n.uid != uid {
-		if m.ctx.Uid() != 0 {
+	if flag&SetAttrUID != 0 {
+		if m.ctx.Uid() != 0 && (m.ctx.Uid() != n.uid || uid != n.uid) {
 			return syscall.EPERM
 		}
 		n.uid = uid

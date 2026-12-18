@@ -22,8 +22,12 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"runtime"
 	"strings"
 	"testing"
+	"time"
+
+	"github.com/juicedata/juicefs/pkg/utils"
 )
 
 func testKeysEqual(objs []Object, expectedKeys []string) error {
@@ -83,6 +87,71 @@ func TestNFS2(t *testing.T) { //skip mutate
 	testFileSystem(t, b)
 }
 
+func TestCheckKey(t *testing.T) {
+	for key, unsafe := range map[string]bool{
+		"":         false,
+		"a/b":      false,
+		"a/":       false,
+		"a//b":     false,
+		"./a":      false,
+		"x..y":     false,
+		"..a/b..":  false,
+		"/abs":     false,
+		"..":       true,
+		"../a":     true,
+		"a/../b":   true,
+		"a/..":     true,
+		"a/b\x00c": true,
+		"..\\a":    runtime.GOOS == "windows",
+		"a\\..\\b": runtime.GOOS == "windows",
+	} {
+		if err := CheckKey(key); (err != nil) != unsafe {
+			t.Errorf("CheckKey(%q) = %v, want unsafe=%v", key, err, unsafe)
+		}
+	}
+}
+
+// testUnsafeKeys checks that keys escaping the root are rejected before touching the storage.
+func testUnsafeKeys(t *testing.T, s ObjectStorage) {
+	ctx := context.Background()
+	bad := "../unsafe"
+	unsafe := func(op string, err error) {
+		t.Helper()
+		if !errors.Is(err, utils.ErrUnsafeKey) {
+			t.Fatalf("%s: got %v, want ErrUnsafeKey", op, err)
+		}
+	}
+	optional := func(op string, err error) {
+		t.Helper()
+		if !errors.Is(err, utils.ErrNotSUP) {
+			unsafe(op, err)
+		}
+	}
+	_, err := s.Head(ctx, bad)
+	unsafe("Head", err)
+	_, err = s.Get(ctx, bad, 0, -1)
+	unsafe("Get", err)
+	unsafe("Put", s.Put(ctx, bad, bytes.NewReader(nil)))
+	if _, ok := s.(*cifsStore); ok {
+		unsafe("Put SMB backslash", s.Put(ctx, `..\unsafe`, bytes.NewReader(nil)))
+	}
+	unsafe("Put NUL", s.Put(ctx, "x/\x00", bytes.NewReader(nil)))
+	unsafe("Delete", s.Delete(ctx, bad))
+	_, _, _, err = s.List(ctx, "../", "", "", "/", 10, true)
+	unsafe("List", err)
+	optional("Copy", s.Copy(ctx, "copied", bad))
+	if fs, ok := As[FileSystem](s); ok {
+		optional("Chmod", fs.Chmod(bad, 0755))
+		optional("Chown", fs.Chown(bad, "nobody", "nogroup"))
+		optional("Chtimes", fs.Chtimes(bad, time.Now()))
+	}
+	if ss, ok := As[SupportSymlink](s); ok {
+		optional("Symlink", ss.Symlink("x/x.txt", bad))
+		_, err = ss.Readlink(bad)
+		optional("Readlink", err)
+	}
+}
+
 func testFileSystem(t *testing.T, s ObjectStorage) {
 	ctx := context.Background()
 	keys := []string{
@@ -105,6 +174,7 @@ func testFileSystem(t *testing.T, s ObjectStorage) {
 	} else if !f.IsDir() {
 		t.Fatalf("x/ should be a dir")
 	}
+	testUnsafeKeys(t, s)
 	// cleanup
 	defer func() {
 		// delete reversely, directory only can be deleted when it's empty
@@ -176,7 +246,7 @@ func testFileSystem(t *testing.T, s ObjectStorage) {
 		t.Fatalf("testKeysEqual fail: %s", err)
 	}
 
-	if ss, ok := s.(FileSystem); ok {
+	if ss, ok := As[FileSystem](s); ok {
 		for _, mode := range []uint32{0022, 0122, 0422} {
 			t.Logf("test mode %o", os.FileMode(mode))
 			err := ss.Chmod("x/", os.FileMode(mode))
@@ -189,10 +259,10 @@ func testFileSystem(t *testing.T, s ObjectStorage) {
 				t.Fatalf("list failed: %s mode %o", err, mode)
 			}
 			expectedKeys = []string{"x/", "xy.txt", "xyz/", "xyz/xyz.txt"}
-			if _, ok := ss.(*nfsStore); ok {
+			if _, ok := s.(*nfsStore); ok {
 				expectedKeys = []string{"x/", "x/x.txt", "xy.txt", "xyz/", "xyz/xyz.txt"}
 			}
-			if _, ok := ss.(*cifsStore); ok {
+			if _, ok := s.(*cifsStore); ok {
 				expectedKeys = []string{"x/", "x/x.txt", "xy.txt", "xyz/", "xyz/xyz.txt"}
 			}
 			if mode == 0422 {
@@ -219,7 +289,7 @@ func testFileSystem(t *testing.T, s ObjectStorage) {
 		t.Fatalf("testKeysEqual fail: %s", err)
 	}
 
-	if ss, ok := s.(SupportSymlink); ok {
+	if ss, ok := As[SupportSymlink](s); ok {
 		// a< a- < a/ < a0    <    b< b- < b/ < b0
 		_ = s.Put(ctx, "a-", bytes.NewReader([]byte{}))
 		_ = s.Put(ctx, "a0", bytes.NewReader([]byte{}))

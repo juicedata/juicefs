@@ -185,7 +185,7 @@ func objbench(ctx *cli.Context) error {
 	blob := object.WithPrefix(blobOrigin, prefix)
 	storageClass := ctx.String("storage-class")
 	if storageClass != "" {
-		initStorageTiers(blob, object.NewTiers(storageClass))
+		object.InitStorageTiers(blob, object.NewTiers(storageClass))
 	}
 	defer func() {
 		_ = blobOrigin.Delete(ctx.Context, prefix)
@@ -376,8 +376,10 @@ func objbench(ctx *cli.Context) error {
 		},
 	}
 
+	fs, _ := object.As[object.FileSystem](blob)
 	bm := &benchMarkObj{
 		blob:        blob,
+		fs:          fs,
 		progressBar: progress,
 		threads:     threads,
 		seed:        make([]byte, bSize),
@@ -469,6 +471,7 @@ type apiInfo struct {
 type benchMarkObj struct {
 	progressBar             *utils.Progress
 	blob                    object.ObjectStorage
+	fs                      object.FileSystem
 	threads                 int
 	seed, smallSeed         []byte
 	buffPool, smallBuffPool *sync.Pool
@@ -476,7 +479,7 @@ type benchMarkObj struct {
 
 func (bm *benchMarkObj) run(ctx context.Context, api apiInfo) []string {
 	if api.name == "chown" || api.name == "chmod" || api.name == "chtimes" {
-		if err := bm.chmod(ctx, "not_exists", 0); err == utils.ErrNotSUP {
+		if bm.fs == nil {
 			line := api.getResult(-1)
 			line[0] = api.title
 			return line
@@ -657,19 +660,19 @@ func (bm *benchMarkObj) list(ctx context.Context, key string, startKey int) erro
 }
 
 func (bm *benchMarkObj) chown(ctx context.Context, key string, startKey int) error {
-	return bm.blob.(object.FileSystem).Chown(key, "nobody", groupName)
+	return bm.fs.Chown(key, "nobody", groupName)
 }
 
 func (bm *benchMarkObj) chmod(ctx context.Context, key string, startKey int) error {
-	return bm.blob.(object.FileSystem).Chmod(key, 0755)
+	return bm.fs.Chmod(key, 0755)
 }
 
 func (bm *benchMarkObj) chtimes(ctx context.Context, key string, startKey int) error {
-	return bm.blob.(object.FileSystem).Chtimes(key, time.Now())
+	return bm.fs.Chtimes(key, time.Now())
 }
 
 func listAll(ctx context.Context, s object.ObjectStorage, prefix, marker string, limit int64) ([]object.Object, error) {
-	ch, err := object.ListAll(ctx, s, prefix, marker, true, true)
+	ch, err := object.ListAll(ctx, s, prefix, marker, true)
 	if err == nil {
 		objs := make([]object.Object, 0)
 		for obj := range ch {
@@ -720,13 +723,7 @@ func functionalTesting(ctx context.Context, blob object.ObjectStorage, result *[
 
 		*result = append(*result, []string{category, title, r})
 	}
-	isFileSystem := true
-	fi, ok := blob.(object.FileSystem)
-	if ok {
-		if err := fi.Chmod("not_exists_file", 0755); err == utils.ErrNotSUP {
-			isFileSystem = false
-		}
-	}
+	fi, isFileSystem := object.As[object.FileSystem](blob)
 
 	get := func(s object.ObjectStorage, k string, off, limit int64) (string, error) {
 		r, err := s.Get(ctx, k, off, limit)

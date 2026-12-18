@@ -316,13 +316,6 @@ func (j *juice) Chown(path string, uid uint32, gid uint32) (e int) {
 		// FIXME: don't change ownership in windows
 		return 0
 	}
-	info, _ := f.Stat()
-	if uid == 0xffffffff {
-		uid = uint32(info.(*fs.FileStat).Uid())
-	}
-	if gid == 0xffffffff {
-		gid = uint32(info.(*fs.FileStat).Gid())
-	}
 	e = errorconv(f.Chown(ctx, uid, gid))
 	return
 }
@@ -479,6 +472,7 @@ func (j *juice) attrToStat(inode Ino, attr *meta.Attr, stat *fuse.Stat_t) {
 	stat.Size = int64(size)
 	stat.Blocks = int64(blocks)
 	stat.Rdev = uint64(rdev)
+	stat.Flags = 0
 	if attr.Flags&meta.FlagImmutable != 0 {
 		stat.Flags |= fuse.UF_READONLY
 	}

@@ -40,6 +40,7 @@ import (
 var logger = utils.GetLogger("juicefs")
 var debugAgent string
 var debugAgentOnce sync.Once
+var maskedURIs sync.Map // original URI -> URI without password
 
 func Main(args []string) error {
 	// we have to call this because gspt removes all arguments
@@ -330,10 +331,14 @@ func setup0(c *cli.Context, min, max int) {
 
 	if !c.Bool("no-agent") {
 		go debugAgentOnce.Do(func() {
+			mux := http.NewServeMux()
+			mux.Handle("/", http.DefaultServeMux)
+			// override the one from net/http/pprof, which exposes passwords in os.Args
+			mux.HandleFunc("/debug/pprof/cmdline", cmdlineHandler)
 			for port := 6060; port < 6100; port++ {
 				debugAgent = fmt.Sprintf("127.0.0.1:%d", port)
 				logger.Debugf("Debug agent listening on %s", debugAgent)
-				_ = http.ListenAndServe(debugAgent, nil)
+				_ = http.ListenAndServe(debugAgent, mux)
 			}
 		})
 	}
@@ -373,6 +378,7 @@ func removePassword(uris ...string) {
 	for _, uri := range uris {
 		uri2 := utils.RemovePassword(uri)
 		if uri2 != uri {
+			maskedURIs.Store(uri, uri2)
 			for i := idx; i < len(os.Args); i++ {
 				if os.Args[i] == uri {
 					args[i] = uri2
@@ -383,4 +389,17 @@ func removePassword(uris ...string) {
 		}
 	}
 	utils.SetProcTitle(args)
+}
+
+func cmdlineHandler(w http.ResponseWriter, r *http.Request) {
+	args := make([]string, len(os.Args))
+	for i, a := range os.Args {
+		if m, ok := maskedURIs.Load(a); ok {
+			a = m.(string)
+		}
+		args[i] = a
+	}
+	w.Header().Set("X-Content-Type-Options", "nosniff")
+	w.Header().Set("Content-Type", "text/plain; charset=utf-8")
+	fmt.Fprint(w, strings.Join(args, "\x00"))
 }

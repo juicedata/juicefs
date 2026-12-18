@@ -43,11 +43,20 @@ func (w *webdav) String() string {
 	return fmt.Sprintf("webdav://%s/", w.endpoint.Host)
 }
 
+func (w *webdav) Limits() Limits {
+	l := w.DefaultObjectStorage.Limits()
+	l.PutInplace = true
+	return l
+}
+
 func (w *webdav) Create(ctx context.Context) error {
 	return nil
 }
 
 func (w *webdav) Head(ctx context.Context, key string) (Object, error) {
+	if err := CheckKey(key); err != nil {
+		return nil, err
+	}
 	info, err := w.c.Stat(key)
 	if err != nil {
 		if gowebdav.IsErrNotFound(err) {
@@ -66,6 +75,9 @@ func (w *webdav) Head(ctx context.Context, key string) (Object, error) {
 }
 
 func (w *webdav) Get(ctx context.Context, key string, off, limit int64, getters ...AttrGetter) (io.ReadCloser, error) {
+	if err := CheckKey(key); err != nil {
+		return nil, err
+	}
 	if off == 0 && limit <= 0 {
 		return w.c.ReadStream(key)
 	}
@@ -73,6 +85,9 @@ func (w *webdav) Get(ctx context.Context, key string, off, limit int64, getters 
 }
 
 func (w *webdav) Put(ctx context.Context, key string, in io.Reader, getters ...AttrGetter) error {
+	if err := CheckKey(key); err != nil {
+		return err
+	}
 	if key == "" {
 		return nil
 	}
@@ -83,6 +98,9 @@ func (w *webdav) Put(ctx context.Context, key string, in io.Reader, getters ...A
 }
 
 func (w *webdav) Delete(ctx context.Context, key string, getters ...AttrGetter) error {
+	if err := CheckKey(key); err != nil {
+		return err
+	}
 	info, err := w.c.Stat(key)
 	if gowebdav.IsErrNotFound(err) {
 		return nil
@@ -106,6 +124,12 @@ func (w *webdav) Delete(ctx context.Context, key string, getters ...AttrGetter) 
 }
 
 func (w *webdav) Copy(ctx context.Context, dst, src string) error {
+	if err := CheckKey(dst); err != nil {
+		return err
+	}
+	if err := CheckKey(src); err != nil {
+		return err
+	}
 	return w.c.Copy(src, dst, true)
 }
 
@@ -122,6 +146,9 @@ func (w *webdav) List(ctx context.Context, prefix, marker, token, delimiter stri
 	if delimiter != "/" {
 		return nil, false, "", notSupported
 	}
+	if err := CheckKey(prefix); err != nil {
+		return nil, false, "", err
+	}
 
 	root := "/" + prefix
 	var objs []Object
@@ -135,12 +162,11 @@ func (w *webdav) List(ctx context.Context, prefix, marker, token, delimiter stri
 
 	infos, err := w.c.ReadDir(root)
 	if err != nil {
-		if gowebdav.IsErrCode(err, http.StatusForbidden) {
-			logger.Warnf("skip %s: %s", root, err)
-			return nil, false, "", nil
-		}
 		if gowebdav.IsErrNotFound(err) {
 			return nil, false, "", nil
+		}
+		if gowebdav.IsErrCode(err, http.StatusForbidden) {
+			return nil, false, "", fmt.Errorf("%w: %w", os.ErrPermission, err)
 		}
 		return nil, false, "", err
 	}

@@ -92,10 +92,13 @@ func TestTierStorageInitTiersIsolatesRuntimeState(t *testing.T) {
 }
 
 func listAll(ctx context.Context, s ObjectStorage, prefix, marker string, limit int64, followLink bool) ([]Object, error) {
-	ch, err := ListAll(ctx, s, prefix, marker, followLink, true)
+	ch, err := ListAll(ctx, s, prefix, marker, followLink)
 	if err == nil {
 		objs := make([]Object, 0)
 		for obj := range ch {
+			if obj == nil {
+				return nil, errListingFailed
+			}
 			if len(objs) < int(limit) {
 				objs = append(objs, obj)
 			}
@@ -107,7 +110,7 @@ func listAll(ctx context.Context, s ObjectStorage, prefix, marker string, limit 
 
 func setStorageClass(o ObjectStorage) string {
 	sc := getScStr(o)
-	if os, ok := o.(SupportTier); ok {
+	if os, ok := As[SupportTier](o); ok {
 		tiers := NewTiers(sc)
 		tiers[1] = Tier{ID: 1, Sc: sc}
 		if err := os.InitTiers(tiers); err != nil {
@@ -975,6 +978,7 @@ func TestWebDAV(t *testing.T) { //skip mutate
 	}
 	s, _ := newWebDAV(os.Getenv("WEBDAV_TEST_BUCKET"), "", "", "")
 	testStorage(t, s)
+	testUnsafeKeys(t, s)
 }
 
 func TestEncrypted(t *testing.T) {
@@ -1022,21 +1026,36 @@ func TestMarsharl(t *testing.T) {
 func TestSharding(t *testing.T) {
 	s, _ := NewSharded("mem", "%d", "", "", "", 10)
 	testStorage(t, s)
+
+	// percent-encoded query values must not be taken as formatting verbs
+	query := "auth-url=https%3A%2F%2Fa.com%2Fv3"
+	s, err := NewSharded("mem", "jfs%d?"+query, "", "", "", 2)
+	if err != nil {
+		t.Fatalf("create sharded storage: %s", err)
+	}
+	for i, store := range s.(*sharded).stores {
+		if want := fmt.Sprintf("mem://jfs%d?%s/", i, query); store.String() != want {
+			t.Fatalf("shard %d: got %s, want %s", i, store, want)
+		}
+	}
+	if _, err := NewSharded("mem", "jfs?"+query, "", "", "", 2); err == nil {
+		t.Fatal("expected an error for an endpoint without a shard placeholder outside the query")
+	}
 }
 
 // tokenPagedStore pages by continuation token only and treats startAfter as a
-// client-side filter, like qiniu; a continuation call fails once.
+// client-side filter, like qiniu; the first failures continuation calls fail.
 type tokenPagedStore struct {
 	ObjectStorage
-	keys   []string
-	failed bool
+	keys     []string
+	failures int
 }
 
 func (s *tokenPagedStore) List(ctx context.Context, prefix, startAfter, token, delimiter string, limit int64, followLink bool) ([]Object, bool, string, error) {
 	var start int
 	if token != "" {
-		if !s.failed {
-			s.failed = true
+		if s.failures > 0 {
+			s.failures--
 			return nil, false, "", errors.New("transient list error")
 		}
 		_, _ = fmt.Sscanf(token, "%d", &start)
@@ -1063,7 +1082,7 @@ func (s *tokenPagedStore) List(ctx context.Context, prefix, startAfter, token, d
 func TestShardingListRetryKeepsToken(t *testing.T) {
 	keys := []string{"k0", "k1", "k2", "k3", "k4", "k5"}
 	mem, _ := newMem("paged", "", "", "")
-	s := &sharded{stores: []ObjectStorage{&tokenPagedStore{ObjectStorage: mem, keys: keys}}}
+	s := &sharded{stores: []ObjectStorage{&tokenPagedStore{ObjectStorage: mem, keys: keys, failures: 1}}}
 	ch, err := s.ListAll(context.Background(), "", "", false)
 	if err != nil {
 		t.Fatalf("list all: %s", err)
@@ -1077,6 +1096,46 @@ func TestShardingListRetryKeepsToken(t *testing.T) {
 	}
 	if !reflect.DeepEqual(got, keys) {
 		t.Fatalf("unexpected keys: got %v, want %v", got, keys)
+	}
+}
+
+func TestListAllRetryLimit(t *testing.T) {
+	keys := []string{"k0", "k1", "k2", "k3"}
+	mem, _ := newMem("paged", "", "", "")
+	for _, c := range []struct {
+		failures int
+		want     []string
+		failed   bool
+	}{
+		{maxRetries, keys, false},
+		{maxRetries + 1, keys[:2], true},
+	} {
+		t.Run(fmt.Sprintf("failures=%d", c.failures), func(t *testing.T) {
+			ch, err := ListAll(context.Background(), &tokenPagedStore{ObjectStorage: mem, keys: keys, failures: c.failures}, "", "", false)
+			if err != nil {
+				t.Fatalf("list all: %s", err)
+			}
+			var got []string
+			var failed bool
+			timeout := time.After(10 * time.Second)
+			for done := false; !done; {
+				select {
+				case o, ok := <-ch:
+					if !ok {
+						done = true
+					} else if o == nil {
+						failed = true
+					} else {
+						got = append(got, o.Key())
+					}
+				case <-timeout:
+					t.Fatalf("list all does not stop after %d failures, got %v", c.failures, got)
+				}
+			}
+			if failed != c.failed || !reflect.DeepEqual(got, c.want) {
+				t.Fatalf("got %v (failed %v), want %v (failed %v)", got, failed, c.want, c.failed)
+			}
+		})
 	}
 }
 
@@ -1112,20 +1171,31 @@ func TestShardingListFailedShard(t *testing.T) {
 		goodKeys = append(goodKeys, fmt.Sprintf("k%03d", i))
 	}
 	cases := []struct {
-		name    string
-		badKeys []string
-		wantErr bool
-		want    []string
+		name      string
+		unordered bool
+		badFirst  bool
+		badKeys   []string
+		wantErr   bool
+		want      []string
 	}{
 		{name: "first", wantErr: true},
 		{name: "merging", badKeys: []string{"a"}, want: []string{"a"}},
+		{name: "unordered-first", unordered: true, wantErr: true},
+		{name: "unordered-midway", unordered: true, badFirst: true, badKeys: []string{"a"}, want: []string{"a"}},
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
 			bad := &listStub{keys: c.badKeys, fail: true, done: make(chan struct{})}
 			good := &listStub{keys: goodKeys, done: make(chan struct{})}
 			s := &sharded{stores: []ObjectStorage{good, bad}}
-			ch, err := s.ListAll(context.Background(), "", "", false)
+			if c.badFirst {
+				s.stores = []ObjectStorage{bad, good}
+			}
+			ctx := context.Background()
+			if c.unordered {
+				ctx = WithUnorderedList(ctx)
+			}
+			ch, err := s.ListAll(ctx, "", "", false)
 			if c.wantErr {
 				if err == nil {
 					t.Fatal("expect error for a failed shard")
@@ -1638,6 +1708,75 @@ func TestStorj(t *testing.T) { //skip mutate
 		t.Fatal(err)
 	}
 	testStorage(t, s)
+}
+
+type permErrStore struct {
+	ObjectStorage
+	listErrs map[string]error
+}
+
+func (s *permErrStore) List(ctx context.Context, prefix, startAfter, token, delimiter string, limit int64, followLink bool) ([]Object, bool, string, error) {
+	if delimiter != "/" {
+		return nil, false, "", notSupported
+	}
+	if err, ok := s.listErrs[prefix]; ok {
+		return nil, false, "", err
+	}
+	return s.ObjectStorage.List(ctx, prefix, startAfter, token, delimiter, limit, followLink)
+}
+
+func TestListAllWithDelimiterPermissionError(t *testing.T) {
+	dir := t.TempDir() + "/"
+	base, err := CreateStorage("file", dir, "", "", "")
+	if err != nil {
+		t.Fatalf("create file storage: %s", err)
+	}
+	for _, k := range []string{"a.txt", "secret/hidden.txt", "z.txt"} {
+		if err := base.Put(context.Background(), k, bytes.NewReader([]byte("data"))); err != nil {
+			t.Fatalf("put %s: %s", k, err)
+		}
+	}
+
+	t.Run("skip unreadable subdir and invoke callback", func(t *testing.T) {
+		store := &permErrStore{
+			ObjectStorage: base,
+			listErrs:      map[string]error{"secret/": fmt.Errorf("%w: forbidden", os.ErrPermission)},
+		}
+		var permErrs int
+		ctx := WithOnPermissionError(context.Background(), func() {
+			permErrs++
+		})
+		objs, err := listAll(ctx, store, "", "", 100, true)
+		if err != nil {
+			t.Fatalf("listAll failed: %s", err)
+		}
+		if err := testKeysEqual(objs, []string{"", "a.txt", "secret/", "z.txt"}); err != nil {
+			t.Fatalf("unexpected keys: %s", err)
+		}
+		if permErrs != 1 {
+			t.Fatalf("expected 1 permission error callback, got %d", permErrs)
+		}
+	})
+
+	t.Run("return root permission error", func(t *testing.T) {
+		store := &permErrStore{
+			ObjectStorage: base,
+			listErrs:      map[string]error{"": os.ErrPermission},
+		}
+		if _, err := listAll(context.Background(), store, "", "", 100, true); !errors.Is(err, os.ErrPermission) {
+			t.Fatalf("expected permission error, got %v", err)
+		}
+	})
+
+	t.Run("fail on non-permission subdir error", func(t *testing.T) {
+		store := &permErrStore{
+			ObjectStorage: base,
+			listErrs:      map[string]error{"secret/": errors.New("io error")},
+		}
+		if _, err := listAll(context.Background(), store, "", "", 100, true); err == nil {
+			t.Fatalf("expected error on non-permission list failure")
+		}
+	})
 }
 
 func TestMain(m *testing.M) {

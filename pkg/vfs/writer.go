@@ -112,8 +112,16 @@ func (s *sliceWriter) prepareID(ctx meta.Context, retry bool) {
 		time.Sleep(time.Millisecond * 100)
 		f.Lock()
 	}
-	if s.writer != nil && s.writer.ID() == 0 {
+	if s.id > 0 && s.writer != nil && s.writer.ID() == 0 {
 		s.writer.SetID(s.id)
+		if !s.freezed && int(s.slen) >= f.w.blockSize {
+			if err := s.writer.FlushTo(int(s.slen)); err != nil {
+				logger.Warnf("write inode: %v chunk: %d off: %d %s", f.inode, s.id, s.off, err)
+				if s.err == 0 {
+					s.err = syscall.EIO
+				}
+			}
+		}
 	}
 	f.Unlock()
 }
@@ -376,10 +384,7 @@ func (f *fileWriter) Write(ctx meta.Context, off uint64, data []byte) syscall.Er
 	indx := uint32(off / meta.ChunkSize)
 	pos := uint32(off % meta.ChunkSize)
 	for len(data) > 0 {
-		n := uint32(len(data))
-		if pos+n > meta.ChunkSize {
-			n = meta.ChunkSize - pos
-		}
+		n := uint32(min(len(data), int(meta.ChunkSize-pos)))
 		if st := f.writeChunk(ctx, indx, pos, data[:n]); st != 0 {
 			return st
 		}

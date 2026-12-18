@@ -250,6 +250,9 @@ func (attr *Attr) Unmarshal(buf []byte) {
 	if rb.Left() >= 8 {
 		attr.AccessACL = rb.Get32()
 		attr.DefaultACL = rb.Get32()
+	} else {
+		attr.AccessACL = aclAPI.None
+		attr.DefaultACL = aclAPI.None
 	}
 	if rb.Left() >= 1 {
 		attr.Tier = rb.Get8()
@@ -551,6 +554,8 @@ type Meta interface {
 	Clone(ctx Context, srcParentIno, srcIno, dstParentIno Ino, dstName string, cmode uint8, cumask uint16, concurrency uint8, count, total *uint64) syscall.Errno
 	// GetPaths returns all paths of an inode
 	GetPaths(ctx Context, inode Ino) []string
+	// IsUnderRoot reports whether an inode is the mounted root or inside it
+	IsUnderRoot(ctx Context, inode Ino) bool
 	// Check integrity of an absolute path and repair it if asked
 	Check(ctx Context, fpath string, opt *CheckOpt) error
 	// Change root to a directory specified by subdir; the directory is created

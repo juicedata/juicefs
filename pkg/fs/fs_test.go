@@ -19,10 +19,13 @@ package fs
 import (
 	"fmt"
 	"io"
+	"math"
 	"os"
 	"path"
 	"path/filepath"
+	"runtime"
 	"sort"
+	"strings"
 	"syscall"
 	"testing"
 	"time"
@@ -96,6 +99,15 @@ func TestFileSystem(t *testing.T) {
 	if fi, err := f.Stat(); err != nil || fi.Mode() != 0644 {
 		t.Fatalf("stat: %s %+v", err, fi)
 	}
+	if n, err := f.Pwrite(ctx, []byte("x"), -1); n != 0 || err != syscall.EINVAL {
+		t.Fatalf("pwrite at -1: got (%d, %s), want (0, EINVAL)", n, err)
+	}
+	const limit = int64(meta.ChunkSize) << 31
+	for _, off := range []int64{limit - 1, limit} {
+		if n, err := f.Pwrite(ctx, []byte("x"), off); n != 0 || err != syscall.EFBIG {
+			t.Fatalf("pwrite at %d: got (%d, %s), want (0, EFBIG)", off, n, err)
+		}
+	}
 	if n, err := f.Write(ctx, []byte("world")); err != 0 || n != 5 {
 		t.Fatalf("write 5 bytes: %d %s", n, err)
 	}
@@ -148,8 +160,23 @@ func TestFileSystem(t *testing.T) {
 	} else if fi.Mode() != 0640 || fi.Uid() != 1 || fi.Gid() != 2 || fi.Atime() != 1 || fi.Mtime() != 2 {
 		t.Fatalf("stat /hello: %+v", fi)
 	}
+	f, err = fs.Open(ctx, "/hello", meta.MODE_MASK_W)
+	if err != 0 {
+		t.Fatalf("open /hello: %s", err)
+	}
+	if _, e := f.Pwrite(ctx, []byte("!"), 5); e != 0 {
+		t.Fatalf("pwrite /hello: %s", e)
+	}
 	if e := fs.Truncate(ctx, "/hello", 2); e != 0 {
-		t.Fatalf("truncate : %s", e)
+		t.Fatalf("truncate /hello: %s", e)
+	}
+	if e := f.Close(ctx); e != 0 {
+		t.Fatalf("close /hello after truncate: %s", e)
+	}
+	if fi, e := fs.Stat(ctx, "/hello"); e != 0 {
+		t.Fatalf("stat /hello: %s", e)
+	} else if fi.Size() != 2 {
+		t.Fatalf("size after truncate and close: got %d, want 2", fi.Size())
 	}
 	if n, e := fs.CopyFileRange(ctx, "/hello", 0, "/hello", 5, 5); e != 0 || n != 2 {
 		t.Fatalf("copyfilerange: %s %d", e, n)
@@ -215,6 +242,15 @@ func TestFileSystem(t *testing.T) {
 	if e := fs.Rename(ctx, "/hello", "/d/f", 0); e != 0 {
 		t.Fatalf("rename: %s", e)
 	}
+	if _, err := d.Seek(ctx, 0, io.SeekStart); err != nil {
+		t.Fatalf("seek /: %s", err)
+	}
+	if fis, e := d.Readdir(ctx, 0); e != 0 || len(fis) != 1 || fis[0].Name() != "d" {
+		t.Fatalf("readdir after seek: %s, %+v", e, fis)
+	}
+	if es, e := d.ReaddirPlus(ctx, 0); e != 0 || len(es) != 1 || string(es[0].Name) != "d" {
+		t.Fatalf("readdirplus after seek: %s, %+v", e, es)
+	}
 	if e := fs.Symlink(ctx, "d", "/sd"); e != 0 {
 		t.Fatalf("symlink: %s", e)
 	}
@@ -273,6 +309,73 @@ func TestFileSystem(t *testing.T) {
 	}
 	if _, err := fs.Stat(ctx, "/ttt/"); err != syscall.ENOENT {
 		t.Fatalf("stat /ttt/: %s", err)
+	}
+}
+
+type readdirTestMeta struct{ meta.Meta }
+
+func (readdirTestMeta) Readdir(_ meta.Context, _ Ino, _ uint8, entries *[]*meta.Entry) syscall.Errno {
+	*entries = []*meta.Entry{
+		{Name: []byte("."), Attr: &Attr{Typ: meta.TypeDirectory}},
+		{Name: []byte(".."), Attr: &Attr{Typ: meta.TypeDirectory}},
+		{Name: []byte("b"), Attr: &Attr{Typ: meta.TypeFile}},
+		{Name: []byte("a"), Attr: &Attr{Typ: meta.TypeFile}},
+	}
+	return 0
+}
+
+func TestReaddirSortDir(t *testing.T) {
+	fs := createTestFS(t)
+	fs.conf.Meta.SortDir = true
+	fs.m = readdirTestMeta{fs.m}
+	ctx := meta.Background()
+	d, err := fs.Open(ctx, "/", 0)
+	if err != 0 {
+		t.Fatal(err)
+	}
+	defer d.Close(ctx)
+
+	entries, err := d.Readdir(ctx, 0)
+	if err != 0 {
+		t.Fatal(err)
+	}
+	if len(entries) != 2 {
+		t.Fatalf("Readdir returned %d entries, want 2", len(entries))
+	}
+	if first, second := entries[0].Name(), entries[1].Name(); first != "a" || second != "b" {
+		t.Fatalf("Readdir returned [%q %q], want [a b]", first, second)
+	}
+}
+
+func TestCopyFileRangeFlushesBufferedWrites(t *testing.T) {
+	fs := createTestFS(t)
+	ctx := meta.NewContext(1, 1, []uint32{2})
+	for _, file := range []struct{ path, data string }{
+		{"/src", "SRC"},
+		{"/dst", "abcde"},
+	} {
+		f, err := fs.Create(ctx, file.path, 0644, 0)
+		if err != 0 {
+			t.Fatalf("create %s: %s", file.path, err)
+		}
+		t.Cleanup(func() { _ = f.Close(ctx) })
+		if n, err := f.Write(ctx, []byte(file.data)); n != len(file.data) || err != 0 {
+			t.Fatalf("write %s: %d, %s", file.path, n, err)
+		}
+	}
+
+	if n, err := fs.CopyFileRange(ctx, "/src", 0, "/dst", 1, 3); n != 3 || err != 0 {
+		t.Fatalf("copy: got %d, %s, want 3 bytes and success", n, err)
+	}
+	dst, err := fs.Open(ctx, "/dst", meta.MODE_MASK_R)
+	if err != 0 {
+		t.Fatalf("open /dst: %s", err)
+	}
+	t.Cleanup(func() { _ = dst.Close(ctx) })
+	want := "aSRCe"
+	buf := make([]byte, len(want))
+	if n, err := dst.Read(ctx, buf); n != len(buf) || err != nil || string(buf) != want {
+		t.Fatalf("read /dst: got %q (%d bytes), %v, want %q", buf, n, err, want)
 	}
 }
 
@@ -712,7 +815,9 @@ func TestLastComponent(t *testing.T) {
 		}
 		_ = f.Close(owner)
 	}
-	for link, target := range map[string]string{"/lnd": "d", "/dang": "missing"} {
+	for link, target := range map[string]string{
+		"/lnd": "d", "/lnf": "f", "/dang": "missing", "/lnlocked": "nox/sub",
+	} {
 		if err := fs.Symlink(owner, target, link); err != 0 {
 			t.Fatal(err)
 		}
@@ -797,6 +902,15 @@ func TestLastComponent(t *testing.T) {
 		{`Rename(/, g)`, rename("/", "/g", 0), syscall.EBUSY},
 		{`Rename(f, /)`, rename("/f", "/", 0), syscall.EBUSY},
 		{`Clone(/, g)`, clone("/", "/g"), syscall.EINVAL},
+		// existing target
+		{`MkdirAll(d)`, mkdirAll("/d"), 0},
+		{`MkdirAll(lnd)`, mkdirAll("/lnd"), 0},
+		{`MkdirAll(f)`, mkdirAll("/f"), syscall.ENOTDIR},
+		{`MkdirAll(lnf)`, mkdirAll("/lnf"), syscall.ENOTDIR},
+		{`MkdirAll(dang)`, mkdirAll("/dang"), syscall.EEXIST},
+		{`MkdirAll0(f, existOK=false)`, func(ctx meta.Context) syscall.Errno {
+			return fs.MkdirAll0(ctx, "/f", 0777, 0, false)
+		}, syscall.EEXIST},
 		// "." and ".."
 		{`Rmr(d/.)`, rmr("/d/."), syscall.EINVAL},
 		{`Rmr(d/sub/..)`, rmr("/d/sub/.."), syscall.ENOTEMPTY},
@@ -821,12 +935,15 @@ func TestLastComponent(t *testing.T) {
 		{`Rmdir(f/..)`, rmdir("/f/.."), syscall.ENOTDIR},
 		{`Mkdir(f/.)`, mkdir("/f/."), syscall.ENOTDIR},
 		{`Mkdir(f/..)`, mkdir("/f/.."), syscall.ENOTDIR},
+		{`MkdirAll(f/x)`, mkdirAll("/f/x"), syscall.ENOTDIR},
 		{`Link(f, f/.)`, link("/f", "/f/."), syscall.ENOTDIR},
 		{`Symlink(x, f/.)`, symlink("/f/."), syscall.ENOTDIR},
 		{`Create(f/x/)`, create("/f/x/"), syscall.ENOTDIR},
 		{`Rename(f, f/x)`, rename("/f", "/f/x", 0), syscall.ENOTDIR},
 		{`Rename(f/.., g)`, rename("/f/..", "/g", 0), syscall.ENOTDIR},
 		// trailing slash
+		{`MkdirAll(f/)`, mkdirAll("/f/"), syscall.ENOTDIR},
+		{`MkdirAll(lnd/)`, mkdirAll("/lnd/"), 0},
 		{`Rmr(f/)`, rmr("/f/"), syscall.ENOTDIR},
 		{`Rmr(lnd/)`, rmr("/lnd/"), syscall.ENOTDIR},
 		{`Rename(f/, g)`, rename("/f/", "/g", 0), syscall.ENOTDIR},
@@ -888,6 +1005,7 @@ func TestLastComponent(t *testing.T) {
 		{`Mkdir(now/.)`, mkdir("/now/."), syscall.EEXIST},
 		{`Rmdir(now/.)`, rmdir("/now/."), syscall.EINVAL},
 		{`Mkdir(now/new)`, mkdir("/now/new"), syscall.EACCES},
+		{`MkdirAll(lnlocked)`, mkdirAll("/lnlocked"), syscall.EEXIST},
 		{`Rmr(f/x)`, rmr("/f/x"), syscall.ENOTDIR},
 		{`Rmr(f/..)`, rmr("/f/.."), syscall.ENOTDIR},
 	} {
@@ -937,6 +1055,14 @@ func TestLastComponent(t *testing.T) {
 	}
 	if err := fs.Mkdir(other, "/nox/new", 0777, 0); err != 0 {
 		t.Fatalf("mkdir after granting ACL: %s", err)
+	}
+	noxDir, err := fs.Open(other, "/nox", 0)
+	if err != 0 {
+		t.Fatalf("open /nox after granting ACL: %s", err)
+	}
+	defer noxDir.Close(other)
+	if err := noxDir.Chmod(other, 0777); err != syscall.EPERM {
+		t.Fatalf("non-owner chmod on ACL dir: got %s, want %s", err, syscall.EPERM)
 	}
 }
 
@@ -1052,6 +1178,52 @@ func TestRevalidateStaleCache(t *testing.T) {
 	}
 }
 
+func TestChownStaleAttr(t *testing.T) {
+	fs := createTestFS(t)
+	ctx := meta.NewContext(1, 0, []uint32{0})
+	f, err := fs.Create(ctx, "/chown", 0644, 022)
+	if err != 0 {
+		t.Fatalf("create: %s", err)
+	}
+	_ = f.Close(ctx)
+	check := func(name string, uid, gid uint32) {
+		var attr meta.Attr
+		if st := fs.m.GetAttr(ctx, f.inode, &attr); st != 0 || attr.Uid != uid || attr.Gid != gid {
+			t.Fatalf("%s: uid=%d gid=%d, want %d %d (%s)", name, attr.Uid, attr.Gid, uid, gid, st)
+		}
+	}
+
+	f, _ = fs.Open(ctx, "/chown", 0)
+	defer f.Close(ctx)
+	if e := f.Chown(ctx, 1000, 1000); e != 0 {
+		t.Fatalf("chown: %s", e)
+	}
+	if e := f.Chown(ctx, 0, 0); e != 0 {
+		t.Fatalf("chown back: %s", e)
+	}
+	check("same handle", 0, 0)
+
+	_, _ = fs.Stat(ctx, "/chown")
+	if st := fs.m.SetAttr(ctx, f.inode, meta.SetAttrUID|meta.SetAttrGID, 0, &meta.Attr{Uid: 2000, Gid: 2000}); st != 0 {
+		t.Fatalf("setattr: %s", st)
+	}
+	g, _ := fs.Open(ctx, "/chown", 0)
+	defer g.Close(ctx)
+	if e := g.Chown(ctx, 0, 0); e != 0 {
+		t.Fatalf("chown with stale attr: %s", e)
+	}
+	check("stale attr", 0, 0)
+
+	if e := g.Chown(ctx, math.MaxUint32, 7); e != 0 {
+		t.Fatalf("chown(-1, 7): %s", e)
+	}
+	check("chown(-1, 7)", 0, 7)
+	if e := g.Chown(ctx, math.MaxUint32, math.MaxUint32); e != 0 {
+		t.Fatalf("chown(-1, -1): %s", e)
+	}
+	check("chown(-1, -1)", 0, 7)
+}
+
 func createTestFS(t testing.TB) *FileSystem {
 	m := meta.NewClient("memkv://", nil)
 	format := &meta.Format{
@@ -1084,4 +1256,104 @@ func createTestFS(t testing.TB) *FileSystem {
 	jfs.rotateAccessLog = 500
 	t.Cleanup(func() { _ = jfs.Close() })
 	return jfs
+}
+
+func TestCloseStopsGoroutines(t *testing.T) {
+	countBackground := func() int {
+		buf := make([]byte, 1<<20)
+		for {
+			n := runtime.Stack(buf, true)
+			if n < len(buf) {
+				buf = buf[:n]
+				break
+			}
+			buf = make([]byte, len(buf)*2)
+		}
+		var cnt int
+		for _, fn := range []string{"cleanupAttrCache(", "cleanupEntryCache(", "flushLog("} {
+			cnt += strings.Count(string(buf), fn)
+		}
+		return cnt
+	}
+	before := countBackground()
+	jfs := createTestFS(t)
+	jfs.rotateAccessLog = 1 << 30
+	ctx := meta.NewContext(1, 0, []uint32{0})
+	if _, e := jfs.Stat(ctx, "/"); e != 0 {
+		t.Fatalf("stat /: %s", e)
+	}
+	if err := jfs.Close(); err != nil {
+		t.Fatalf("close: %s", err)
+	}
+	if c := countBackground(); c != before {
+		t.Fatalf("%d background goroutines left after close", c-before)
+	}
+	data, err := os.ReadFile(jfs.conf.AccessLog)
+	if err != nil {
+		t.Fatalf("read access log: %s", err)
+	}
+	if !strings.Contains(string(data), "Stat (/)") {
+		t.Fatalf("access log is not flushed after close: %q", data)
+	}
+	_ = jfs.Close() // closing twice should be safe
+}
+
+func TestXattrChecksPermission(t *testing.T) {
+	jfs := createTestFS(t)
+	owner := meta.NewContext(1, 1, []uint32{2})
+	if _, err := jfs.Create(owner, "/secret", 0600, 022); err != 0 {
+		t.Fatalf("create /secret: %s", err)
+	}
+	if err := jfs.SetXattr(owner, "/secret", "user.k", []byte("v"), 0); err != 0 {
+		t.Fatalf("setxattr /secret: %s", err)
+	}
+	if v, err := jfs.GetXattr(owner, "/secret", "user.k"); err != 0 || string(v) != "v" {
+		t.Fatalf("owner getxattr /secret: %s %q", err, v)
+	}
+	other := meta.NewContext(2, 2, []uint32{3})
+	if _, err := jfs.GetXattr(other, "/secret", "user.k"); err != syscall.EACCES {
+		t.Fatalf("getxattr /secret without read permission: %s", err)
+	}
+	if err := jfs.SetXattr(other, "/secret", "user.k", []byte("x"), 0); err != syscall.EACCES {
+		t.Fatalf("setxattr /secret without write permission: %s", err)
+	}
+	if err := jfs.RemoveXattr(other, "/secret", "user.k"); err != syscall.EACCES {
+		t.Fatalf("removexattr /secret without write permission: %s", err)
+	}
+	if v, err := jfs.GetXattr(owner, "/secret", "user.k"); err != 0 || string(v) != "v" {
+		t.Fatalf("owner getxattr /secret after denied writes: %s %q", err, v)
+	}
+}
+
+func TestCopyFileRangeChecksPermission(t *testing.T) {
+	jfs := createTestFS(t)
+	owner := meta.NewContext(1, 1, []uint32{2})
+	other := meta.NewContext(2, 2, []uint32{3})
+	for _, f := range []struct {
+		ctx  meta.Context
+		path string
+		mode uint16
+	}{
+		{owner, "/secret", 0600},
+		{owner, "/readonly", 0644},
+		{other, "/mine", 0644},
+	} {
+		fh, err := jfs.Create(f.ctx, f.path, f.mode, 022)
+		if err != 0 {
+			t.Fatalf("create %s: %s", f.path, err)
+		}
+		if _, err = fh.Write(f.ctx, []byte("data")); err != 0 {
+			t.Fatalf("write %s: %s", f.path, err)
+		}
+		_ = fh.Close(f.ctx)
+	}
+	if _, err := jfs.CopyFileRange(other, "/secret", 0, "/mine", 0, 4); err != syscall.EACCES {
+		t.Fatalf("copy from unreadable source: %s", err)
+	}
+	if _, err := jfs.CopyFileRange(other, "/mine", 0, "/readonly", 0, 4); err != syscall.EACCES {
+		t.Fatalf("copy into unwritable destination: %s", err)
+	}
+	if n, err := jfs.CopyFileRange(other, "/readonly", 0, "/mine", 4, 4); err != 0 || n != 4 {
+		t.Fatalf("copy readable into writable: %d %s", n, err)
+	}
 }

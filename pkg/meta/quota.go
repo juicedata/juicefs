@@ -197,24 +197,31 @@ func (m *baseMeta) updateDirStat(ctx Context, ino Ino, length, space, inodes int
 	}
 }
 
-func (m *baseMeta) updateParentStat(ctx Context, inode, parent Ino, length, space int64) {
+func (m *baseMeta) updateParentStat(ctx Context, inode, parent Ino, nlink uint32, length, space int64) {
 	if length == 0 && space == 0 {
 		return
 	}
 	m.en.updateStats(space, 0)
-	if !m.getFormat().DirStats {
+	// an open file without links belongs to no directory until Link charges its full length
+	if !m.getFormat().DirStats || nlink == 0 {
 		return
 	}
 	if parent > 0 {
 		m.updateDirStat(ctx, parent, length, space, 0)
 		m.updateDirQuota(ctx, parent, space, 0)
+		return
+	}
+	update := func() {
+		for p, v := range m.en.doGetParents(ctx, inode) {
+			m.updateDirStat(ctx, p, length*int64(v), space*int64(v), 0)
+			m.updateDirQuota(ctx, p, space*int64(v), 0)
+		}
+	}
+	// Replay must apply the update before the next entry, e.g. a DIRSTAT resync.
+	if m.replay.Load() != nil {
+		update()
 	} else {
-		go func() {
-			for p, v := range m.en.doGetParents(ctx, inode) {
-				m.updateDirStat(ctx, p, length*int64(v), space*int64(v), 0)
-				m.updateDirQuota(ctx, p, space*int64(v), 0)
-			}
-		}()
+		go update()
 	}
 }
 
@@ -241,6 +248,21 @@ func (m *baseMeta) doFlushDirStat() {
 	if !m.getFormat().DirStats {
 		return
 	}
+	m.dirStatsFlushLock.Lock()
+	defer m.dirStatsFlushLock.Unlock()
+	m.flushDirStatLocked()
+}
+
+// syncDirStat flushes pending updates before recalculating the stat of ino,
+// so that they are not added again on top of the recalculated value.
+func (m *baseMeta) syncDirStat(ctx Context, ino Ino) (*dirStat, syscall.Errno) {
+	m.dirStatsFlushLock.Lock()
+	defer m.dirStatsFlushLock.Unlock()
+	m.flushDirStatLocked()
+	return m.en.doSyncDirStat(ctx, ino)
+}
+
+func (m *baseMeta) flushDirStatLocked() {
 	m.dirStatsLock.Lock()
 	if len(m.dirStats) == 0 {
 		m.dirStatsLock.Unlock()
@@ -280,7 +302,7 @@ func (m *baseMeta) syncVolumeStat(ctx Context, used, inodes int64) error {
 }
 
 func (m *baseMeta) checkQuota(ctx Context, space, inodes int64, uid, gid uint32, parents ...Ino) syscall.Errno {
-	if space <= 0 && inodes <= 0 {
+	if m.replay.Load() != nil || (space <= 0 && inodes <= 0) {
 		return 0
 	}
 	if m.checkUserQuota(ctx, uint64(uid), space, inodes) {
@@ -393,7 +415,7 @@ func (m *baseMeta) getQuotaParent(ctx Context, inode Ino) (Ino, *Quota) {
 }
 
 func (m *baseMeta) checkDirQuota(ctx Context, inode Ino, space, inodes int64) bool {
-	if !m.getFormat().DirStats {
+	if m.replay.Load() != nil || !m.getFormat().DirStats {
 		return false
 	}
 	var q *Quota
@@ -418,7 +440,7 @@ func (m *baseMeta) checkDirQuota(ctx Context, inode Ino, space, inodes int64) bo
 }
 
 func (m *baseMeta) checkUserQuota(ctx Context, uid uint64, space, inodes int64) bool {
-	if !m.getFormat().UserGroupQuota {
+	if m.replay.Load() != nil || !m.getFormat().UserGroupQuota {
 		return false
 	}
 
@@ -434,7 +456,7 @@ func (m *baseMeta) checkUserQuota(ctx Context, uid uint64, space, inodes int64) 
 }
 
 func (m *baseMeta) checkGroupQuota(ctx Context, gid uint64, space, inodes int64) bool {
-	if !m.getFormat().UserGroupQuota {
+	if m.replay.Load() != nil || !m.getFormat().UserGroupQuota {
 		return false
 	}
 
@@ -599,12 +621,16 @@ func (m *baseMeta) HandleQuota(ctx Context, cmd uint8, qkey string, qtype uint32
 			return errors.New("no quota for any trash directory")
 		}
 		key = uint64(inode)
-	} else if (qtype == UserQuotaType || qtype == GroupQuotaType) && cmd != QuotaCheck {
-		id, err := strconv.ParseUint(qkey, 10, 64)
-		if err != nil {
-			return fmt.Errorf("parse quota key %q: %s: %w", qkey, err, syscall.EINVAL)
+	} else if qtype == UserQuotaType || qtype == GroupQuotaType {
+		if cmd == QuotaCheck && (qkey == "" || repair) {
+			qtype = AllQuotaType
+		} else {
+			id, err := strconv.ParseUint(qkey, 10, 64)
+			if err != nil {
+				return fmt.Errorf("parse quota key %q: %s: %w", qkey, err, syscall.EINVAL)
+			}
+			key = id
 		}
-		key = id
 	}
 
 	switch cmd {
@@ -981,8 +1007,8 @@ func (m *baseMeta) handleQuotaList(ctx Context, qtype uint32, key uint64, quotas
 }
 
 func (m *baseMeta) handleQuotaCheck(ctx Context, qtype uint32, key uint64, dpath string, strict, repair bool, quotas map[string]*Quota) error {
-	if qtype == UserQuotaType || qtype == GroupQuotaType {
-		return m.checkUGUsage(ctx, repair, quotas)
+	if qtype == AllQuotaType || qtype == UserQuotaType || qtype == GroupQuotaType {
+		return m.checkUGUsage(ctx, qtype, key, repair, quotas)
 	}
 	return m.checkDirUsage(ctx, qtype, key, dpath, strict, repair, quotas)
 }
@@ -1033,13 +1059,16 @@ func (m *baseMeta) checkDirUsage(ctx Context, qtype uint32, key uint64, dpath st
 	return fmt.Errorf("quota of %s is inconsistent, please repair it with --repair flag", dpath)
 }
 
-func (m *baseMeta) compareUGUsage(usageMap map[uint64]*Summary, quotaMap map[uint64]*Quota, qtype uint32, retQuotas map[string]*Quota) bool {
+func (m *baseMeta) compareUGUsage(usageMap map[uint64]*Summary, quotaMap map[uint64]*Quota, qtype uint32, onlyID *uint64, retQuotas map[string]*Quota) bool {
 	var hasErr bool
 	idType := "uid"
 	if qtype == GroupQuotaType {
 		idType = "gid"
 	}
 	for id, usage := range usageMap {
+		if onlyID != nil && id != *onlyID {
+			continue
+		}
 		usedSpace := int64(usage.Size)
 		usedInodes := int64(usage.Files)
 		q, ok := quotaMap[id]
@@ -1057,9 +1086,12 @@ func (m *baseMeta) compareUGUsage(usageMap map[uint64]*Summary, quotaMap map[uin
 			hasErr = true
 			continue
 		}
-		retQuotas[fmt.Sprintf("%d", id)] = q
+		retQuotas[fmt.Sprintf("%s:%d", idType, id)] = q
 	}
 	for id, q := range quotaMap {
+		if onlyID != nil && id != *onlyID {
+			continue
+		}
 		if _, ok := usageMap[id]; ok {
 			continue
 		}
@@ -1105,7 +1137,11 @@ func (m *baseMeta) repairUgUsage(ctx Context, qtype uint32, usageMap map[uint64]
 	return nil
 }
 
-func (m *baseMeta) checkUGUsage(ctx Context, repair bool, quotas map[string]*Quota) error {
+func (m *baseMeta) checkUGUsage(ctx Context, qtype uint32, key uint64, repair bool, quotas map[string]*Quota) error {
+	if !m.getFormat().UserGroupQuota {
+		return nil
+	}
+
 	userUsage, groupUsage, err := m.scanGlobalUserGroupUsage(ctx)
 	if err != nil {
 		return fmt.Errorf("scan global user group usage: %w", err)
@@ -1115,8 +1151,17 @@ func (m *baseMeta) checkUGUsage(ctx Context, repair bool, quotas map[string]*Quo
 	if err != nil {
 		return fmt.Errorf("load user/group quotas: %w", err)
 	}
-	hasErr := m.compareUGUsage(userUsage, userQuotas, UserQuotaType, quotas)
-	hasErr = m.compareUGUsage(groupUsage, groupQuotas, GroupQuotaType, quotas) || hasErr
+	var onlyID *uint64
+	if qtype != AllQuotaType {
+		onlyID = &key
+	}
+	var hasErr bool
+	if qtype != GroupQuotaType {
+		hasErr = m.compareUGUsage(userUsage, userQuotas, UserQuotaType, onlyID, quotas)
+	}
+	if qtype != UserQuotaType {
+		hasErr = m.compareUGUsage(groupUsage, groupQuotas, GroupQuotaType, onlyID, quotas) || hasErr
+	}
 
 	if !repair {
 		if hasErr {

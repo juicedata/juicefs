@@ -53,6 +53,7 @@ const (
 	nlocks         = 1024
 	maxSymCacheNum = int32(10000)
 	unknownUsage   = -1
+	maxFileSize    = ChunkSize << 31
 )
 
 var (
@@ -308,8 +309,9 @@ type baseMeta struct {
 	dSliceMu sync.Mutex
 	dSliceWG sync.WaitGroup
 
-	dirStatsLock sync.RWMutex
-	dirStats     map[Ino]dirStat
+	dirStatsLock      sync.RWMutex
+	dirStatsFlushLock sync.Mutex // prevent concurrent doFlushDirStat
+	dirStats          map[Ino]dirStat
 
 	fsStatsLock sync.Mutex
 	*fsStat
@@ -1420,7 +1422,9 @@ func clearSUGID(ctx Context, cur *Attr, set *Attr) {
 	case "linux":
 		// same as ext
 		if cur.Typ != TypeDirectory {
-			if ctx.Uid() != 0 || (cur.Mode>>3)&1 != 0 {
+			// Only permission-checking contexts provide the full supplementary groups.
+			keepSGID := ctx.Uid() == 0 || (ctx.CheckPermission() && containsGid(ctx, cur.Gid))
+			if !keepSGID || (cur.Mode>>3)&1 != 0 {
 				// clear SUID and SGID
 				cur.Mode &= 01777
 				set.Mode &= 01777
@@ -1955,6 +1959,7 @@ func (m *baseMeta) BatchClone(ctx Context, srcParent Ino, dstParent Ino, entries
 	st := m.en.doBatchClone(ctx, srcParent, dstParent, entries, cmode, cumask, &r)
 	if st == 0 {
 		m.en.updateStats(r.space, r.inodes)
+		m.updateDirStat(ctx, dstParent, r.length, r.space, r.inodes)
 		m.updateDirQuota(ctx, dstParent, r.space, r.inodes)
 		for _, q := range r.deltas {
 			m.updateUserGroupStat(ctx, q.Uid, q.Gid, q.Space, q.Inodes)
@@ -2126,16 +2131,21 @@ func (m *baseMeta) Open(ctx Context, inode Ino, flags uint32, attr *Attr) (st sy
 	if m.conf.ReadOnly && flags&(syscall.O_WRONLY|syscall.O_RDWR|syscall.O_TRUNC|syscall.O_APPEND) != 0 {
 		return syscall.EROFS
 	}
+	if attr == nil {
+		attr = &Attr{}
+	}
+	var cached bool
 	defer func() {
 		if st == 0 {
 			m.touchAtime(ctx, inode, attr)
+		} else if cached {
+			_ = m.Close(ctx, inode)
 		}
 	}()
 	if m.conf.OpenCache > 0 && m.of.OpenCheck(inode, attr) {
-		return 0
-	}
-	// attr may be valid, see fs.Open()
-	if attr != nil && !attr.Full {
+		cached = true
+	} else if !attr.Full {
+		// attr may be valid, see fs.Open()
 		if st = m.GetAttr(ctx, inode, attr); st != 0 {
 			return
 		}
@@ -2170,7 +2180,9 @@ func (m *baseMeta) Open(ctx Context, inode Ino, flags uint32, attr *Attr) (st sy
 			return syscall.EPERM
 		}
 	}
-	m.of.Open(inode, attr)
+	if !cached {
+		m.of.Open(inode, attr)
+	}
 	return 0
 }
 
@@ -2272,7 +2284,7 @@ func (m *baseMeta) Write(ctx Context, inode Ino, indx uint32, off uint32, slice 
 	var attr Attr
 	st := m.en.doWrite(ctx, inode, indx, off, slice, mtime, &numSlices, &delta, &attr)
 	if st == 0 {
-		m.updateParentStat(ctx, inode, attr.Parent, delta.length, delta.space)
+		m.updateParentStat(ctx, inode, attr.Parent, attr.Nlink, delta.length, delta.space)
 		m.updateUserGroupStat(ctx, attr.Uid, attr.Gid, delta.space, 0)
 		if numSlices%100 == 99 || numSlices > 350 {
 			if numSlices < maxSlices {
@@ -2286,6 +2298,9 @@ func (m *baseMeta) Write(ctx Context, inode Ino, indx uint32, off uint32, slice 
 }
 
 func (m *baseMeta) Truncate(ctx Context, inode Ino, flags uint8, length uint64, attr *Attr, skipPermCheck bool) syscall.Errno {
+	if length >= maxFileSize {
+		return syscall.EFBIG
+	}
 	defer m.timeit("Truncate", time.Now())
 	f := m.of.find(inode)
 	if f != nil {
@@ -2299,7 +2314,7 @@ func (m *baseMeta) Truncate(ctx Context, inode Ino, flags uint8, length uint64, 
 	var delta dirStat
 	st := m.en.doTruncate(ctx, inode, flags, length, &delta, attr, skipPermCheck)
 	if st == 0 {
-		m.updateParentStat(ctx, inode, attr.Parent, delta.length, delta.space)
+		m.updateParentStat(ctx, inode, attr.Parent, attr.Nlink, delta.length, delta.space)
 		m.updateUserGroupStat(ctx, attr.Uid, attr.Gid, delta.space, 0)
 	}
 	return st
@@ -2321,6 +2336,9 @@ func (m *baseMeta) Fallocate(ctx Context, inode Ino, mode uint8, off uint64, siz
 	if size == 0 {
 		return syscall.EINVAL
 	}
+	if off >= maxFileSize || size >= maxFileSize-off {
+		return syscall.EFBIG
+	}
 	defer m.timeit("Fallocate", time.Now())
 	f := m.of.find(inode)
 	if f != nil {
@@ -2335,7 +2353,7 @@ func (m *baseMeta) Fallocate(ctx Context, inode Ino, mode uint8, off uint64, siz
 		if flength != nil {
 			*flength = attr.Length
 		}
-		m.updateParentStat(ctx, inode, attr.Parent, delta.length, delta.space)
+		m.updateParentStat(ctx, inode, attr.Parent, attr.Nlink, delta.length, delta.space)
 		m.updateUserGroupStat(ctx, attr.Uid, attr.Gid, delta.space, 0)
 	}
 	return st
@@ -2425,6 +2443,27 @@ func (m *baseMeta) GetParents(ctx Context, inode Ino) map[Ino]int {
 	} else {
 		return m.en.doGetParents(ctx, inode)
 	}
+}
+
+func (m *baseMeta) IsUnderRoot(ctx Context, inode Ino) bool {
+	if m.root == RootInode || inode == RootInode || inode == m.root {
+		return true
+	}
+	if inode == 0 { // checkRoot maps 0 to the root of the volume
+		return false
+	}
+	for p := range m.GetParents(ctx, inode) {
+		for p > RootInode && p != m.root {
+			var st syscall.Errno
+			if p, st = m.getDirParent(ctx, p); st != 0 {
+				break
+			}
+		}
+		if p == m.root {
+			return true
+		}
+	}
+	return false
 }
 
 func (m *baseMeta) GetPaths(ctx Context, inode Ino) []string {
@@ -3023,6 +3062,7 @@ func (m *baseMeta) Compact(ctx Context, inode Ino, concurrency int, preFunc, pos
 		logger.Errorf("get attr error [inode %v]: %v", inode, st)
 		return st
 	}
+	inode = m.checkRoot(inode)
 	var wg sync.WaitGroup
 	// compact
 	chunkChan := make(chan cchunk, 10000)
@@ -3078,6 +3118,7 @@ func (m *baseMeta) fileDeleted(opened, force bool, inode Ino, length uint64) {
 }
 
 func (m *baseMeta) tryDeleteFileData(inode Ino, length uint64, force bool) {
+	m.of.Delete(inode)
 	if force {
 		m.maxDeleting <- struct{}{}
 	} else {
@@ -3306,6 +3347,7 @@ func (m *baseMeta) CleanupTrashBefore(ctx Context, edge time.Time, increProgress
 	}
 
 	concurrent := make(chan int, backgroundDeleteThreads)
+	var failed syscall.Errno
 	for len(entries) > 0 {
 		if ctx.Canceled() {
 			return errno(ctx.Err())
@@ -3320,18 +3362,23 @@ func (m *baseMeta) CleanupTrashBefore(ctx Context, edge time.Time, increProgress
 		if !ts.Before(edge) {
 			break
 		}
-		if st = m.emptyDir(ctx, e.Inode, true, &count, concurrent); st != 0 {
+		entries = entries[1:]
+		// emptyDir cancels ctx on failure; keep that within this subTrash.
+		sCtx := WrapWithCancel(ctx, ctx.Pid(), ctx.Uid(), ctx.Gids())
+		st = m.emptyDir(sCtx, e.Inode, true, &count, concurrent)
+		sCtx.Cancel()
+		if st != 0 {
 			if st != syscall.ETIMEDOUT && st != syscall.EINTR {
 				logger.Warnf("empty subTrash %d/%s: %s", e.Inode, e.Name, st)
 			}
-		} else {
-			entries = entries[1:]
-			if st = m.en.doRmdir(ctx, TrashInode, string(e.Name), nil, nil); st != 0 {
-				logger.Warnf("rmdir subTrash %s: %s", e.Name, st)
+			if failed == 0 {
+				failed = st
 			}
+		} else if st = m.en.doRmdir(ctx, TrashInode, string(e.Name), nil, nil); st != 0 {
+			logger.Warnf("rmdir subTrash %s: %s", e.Name, st)
 		}
 	}
-	return 0
+	return failed
 }
 
 func (m *baseMeta) scanTrashFiles(ctx Context, scan trashFileScan) error {
@@ -3467,6 +3514,8 @@ func (m *baseMeta) ScanDeletedObject(ctx Context, tss trashSliceScan, pss pendin
 func (m *baseMeta) Clone(ctx Context, srcParentIno, srcIno, parent Ino, name string, cmode uint8, cumask uint16, concurrency uint8, count, total *uint64) syscall.Errno {
 
 	parent = m.checkRoot(parent)
+	srcIno = m.checkRoot(srcIno)
+	srcParentIno = m.checkRoot(srcParentIno)
 	if srcIno.IsTrash() || srcParentIno.IsTrash() || parent.IsTrash() || (parent == RootInode && name == TrashName) {
 		return syscall.EPERM
 	}
@@ -3524,20 +3573,29 @@ func (m *baseMeta) Clone(ctx Context, srcParentIno, srcIno, parent Ino, name str
 	} else {
 		eno = m.cloneEntry(ctx, srcIno, parent, name, nil, cmode, cumask, count, true, concurrent)
 	}
-	if eno == 0 {
-		var length uint64
-		if attr.Typ == TypeFile {
-			length = attr.Length
-		}
-		m.updateDirStat(ctx, parent, int64(length), align4K(attr.Length), 1)
-		if attr.Typ == TypeDirectory {
-			// the entries inside were counted while they were cloned
-			m.updateDirQuota(ctx, parent, align4K(attr.Length), 1)
-		} else {
-			m.updateDirQuota(ctx, parent, int64(sum.Size), int64(sum.Dirs)+int64(sum.Files))
-		}
+	if eno == 0 && attr.Typ == TypeDirectory {
+		// the entries inside were counted while they were cloned
+		m.updateDirStat(ctx, parent, 0, align4K(attr.Length), 1)
+		m.updateDirQuota(ctx, parent, align4K(attr.Length), 1)
 	}
 	return eno
+}
+
+// updateCloneStats counts a cloned entry; a top directory is counted in its parent after it's attached.
+func (m *baseMeta) updateCloneStats(ctx Context, parent Ino, attr *Attr, top bool) {
+	space := align4K(attr.Length)
+	m.en.updateStats(space, 1)
+	m.updateUserGroupStat(ctx, attr.Uid, attr.Gid, space, 1)
+	if top && attr.Typ == TypeDirectory {
+		return
+	}
+	var length int64
+	if attr.Typ == TypeFile {
+		length = int64(attr.Length)
+	}
+	// Count each entry as it's cloned, so that cleaning up a failed clone balances the usage.
+	m.updateDirStat(ctx, parent, length, space, 1)
+	m.updateDirQuota(ctx, parent, space, 1)
 }
 
 func (m *baseMeta) cloneEntry(ctx Context, srcIno Ino, parent Ino, name string, dstIno *Ino, cmode uint8, cumask uint16, count *uint64, top bool, concurrent chan struct{}) syscall.Errno {
@@ -3553,13 +3611,8 @@ func (m *baseMeta) cloneEntry(ctx Context, srcIno Ino, parent Ino, name string, 
 	if eno != 0 {
 		return eno
 	}
-	m.en.updateStats(align4K(attr.Length), 1)
+	m.updateCloneStats(ctx, parent, &attr, top)
 	atomic.AddUint64(count, 1)
-	m.updateUserGroupStat(ctx, attr.Uid, attr.Gid, align4K(attr.Length), 1)
-	if attr.Typ == TypeDirectory && !top {
-		// Count subdirectories now so failed-clone cleanup balances quota usage.
-		m.updateDirQuota(ctx, parent, align4K(attr.Length), 1)
-	}
 	if attr.Typ != TypeDirectory {
 		return 0
 	}
@@ -3693,15 +3746,22 @@ func (m *baseMeta) mergeAttr(ctx Context, inode Ino, set uint16, cur, attr *Attr
 			changed = true
 		}
 	}
-	if set&SetAttrUID != 0 && cur.Uid != attr.Uid {
-		if m.checkPermission(ctx) && ctx.Uid() != 0 {
+	if set&SetAttrUID != 0 {
+		if m.checkPermission(ctx) && ctx.Uid() != 0 && (ctx.Uid() != cur.Uid || attr.Uid != cur.Uid) {
 			return nil, syscall.EPERM
 		}
-		dirtyAttr.Uid = attr.Uid
-		changed = true
+		if cur.Uid != attr.Uid {
+			dirtyAttr.Uid = attr.Uid
+			changed = true
+		}
 	}
 	if set&SetAttrMode != 0 {
-		if m.checkPermission(ctx) && ctx.Uid() != 0 && (attr.Mode&02000) != 0 {
+		// Allow non-owner only when kernel write clears SUID/SGID on a regular file (including idempotent retries).
+		if ctx.Uid() != 0 && ctx.Uid() != cur.Uid &&
+			(cur.Typ != TypeFile || cur.Mode&01777 != attr.Mode&01777 || attr.Mode&^cur.Mode != 0) {
+			return nil, syscall.EPERM
+		}
+		if m.checkPermission(ctx) && ctx.Uid() == cur.Uid && ctx.Uid() != 0 && (attr.Mode&02000) != 0 {
 			if !containsGid(ctx, cur.Gid) {
 				attr.Mode &= 05777
 			}
@@ -3712,10 +3772,6 @@ func (m *baseMeta) mergeAttr(ctx Context, inode Ino, set uint16, cur, attr *Attr
 			dirtyAttr.Mode = attr.Mode&07000 | rule.GetMode()
 			changed = true
 		} else if attr.Mode != cur.Mode {
-			if ctx.Uid() != 0 && ctx.Uid() != cur.Uid &&
-				(cur.Mode&01777 != attr.Mode&01777 || attr.Mode&02000 > cur.Mode&02000 || attr.Mode&04000 > cur.Mode&04000) {
-				return nil, syscall.EPERM
-			}
 			dirtyAttr.Mode = attr.Mode
 			changed = true
 		}

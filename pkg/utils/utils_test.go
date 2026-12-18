@@ -18,6 +18,7 @@ package utils
 
 import (
 	"context"
+	"math"
 	"strings"
 	"testing"
 	"time"
@@ -176,5 +177,119 @@ func TestRemovePassword(t *testing.T) {
 	}
 	for _, tc := range testCase {
 		assertEqual(t, RemovePassword(tc.uri), tc.expected)
+	}
+}
+
+func TestLookupUserGroupBounds(t *testing.T) {
+	maxValid := uint64(math.MaxUint32)
+	wantHighOK := maxValid <= math.MaxInt
+
+	parseCases := []struct {
+		input  string
+		wantID int
+		wantOK bool
+	}{
+		{"0", 0, true},
+		{"1000", 1000, true},
+		{"2147483647", math.MaxInt32, true},
+		{"4294967294", func() int {
+			if wantHighOK {
+				return int(maxValid - 1)
+			}
+			return -1
+		}(), wantHighOK},
+		{"4294967295", func() int {
+			if wantHighOK {
+				return int(maxValid)
+			}
+			return -1
+		}(), wantHighOK},
+		{"4294967296", -1, false},
+		{"99999999999999999999", -1, false},
+		{"-1", -1, false},
+		{"-2", -1, false},
+		{"-4294967296", -1, false},
+		{"", -1, false},
+		{"S-1-5-21-1234", -1, false},
+		{"notanumber", -1, false},
+	}
+	for _, tc := range parseCases {
+		gotID, gotOK := parseID(tc.input)
+		if gotID != tc.wantID || gotOK != tc.wantOK {
+			t.Fatalf("parseID(%q) = (%d, %v), want (%d, %v)", tc.input, gotID, gotOK, tc.wantID, tc.wantOK)
+		}
+	}
+
+	keys := []string{"123456", "4294967296", "-2", "-4294967296", "nonexistent_jfs_test_id"}
+	t.Cleanup(func() {
+		mutex.Lock()
+		defer mutex.Unlock()
+		for _, k := range keys {
+			delete(users, k)
+			delete(groups, k)
+		}
+	})
+
+	lookupCases := []struct {
+		name string
+		want int
+	}{
+		{"123456", 123456},
+		{"4294967296", -1},
+		{"-2", -1},
+		{"-4294967296", -1},
+		{"nonexistent_jfs_test_id", -1},
+	}
+	for _, tc := range lookupCases {
+		if got := LookupUser(tc.name); got != tc.want {
+			t.Fatalf("LookupUser(%q) = %d, want %d", tc.name, got, tc.want)
+		}
+		if got := LookupGroup(tc.name); got != tc.want {
+			t.Fatalf("LookupGroup(%q) = %d, want %d", tc.name, got, tc.want)
+		}
+	}
+}
+
+func TestDuration(t *testing.T) {
+	cases := []struct {
+		input string
+		want  time.Duration
+	}{
+		{"", 0},
+		{"60", time.Minute},
+		{"0.5", 500 * time.Millisecond},
+		{"0.0000006", 600 * time.Nanosecond},
+		{"-0.0000006", -600 * time.Nanosecond},
+		{"2h", 2 * time.Hour},
+		{"1d", 24 * time.Hour},
+		{"1.5d", 36 * time.Hour},
+		{"0.1d", 2*time.Hour + 24*time.Minute},
+		{"0.01d", 14*time.Minute + 24*time.Second},
+		{"1.1d", 26*time.Hour + 24*time.Minute},
+		{"0.1d30m", 2*time.Hour + 54*time.Minute},
+		{"1d2h", 26 * time.Hour},
+		{"invalid", 0},
+		{"d", 0},
+		{"NaN", 0},
+		{"Inf", 0},
+		{"-Inf", 0},
+		{"NaNd", 0},
+		{"Infd", 0},
+		{"1e30", 0},
+		{"-1e30", 0},
+		{"1e400", 0},
+		{"1e30d", 0},
+		{"-1e30d", 0},
+		{"106752d", 0},
+		{"-106752d", 0},
+		{"106751d24h", 0},
+		{"-106751d-24h", 0},
+		{"9223372036.854775807", 0},
+		{"-9223372036.854776", math.MinInt64},
+	}
+	for _, tc := range cases {
+		if got := Duration(tc.input); got != tc.want {
+			t.Errorf("Duration(%q) = %v, want %v", tc.input, got, tc.want)
+		}
 	}
 }
