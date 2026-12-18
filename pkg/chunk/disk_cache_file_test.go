@@ -378,3 +378,29 @@ func TestStageFooterRoundTrip(t *testing.T) {
 		}
 	}
 }
+
+func TestDiskCacheFlushPageHonorsCacheModeUnderUmask(t *testing.T) {
+	if os.PathSeparator == '\\' {
+		t.Skip("POSIX file modes do not apply on Windows")
+	}
+	oldUmask := utils.SetUmask(0o022)
+	t.Cleanup(func() { utils.SetUmask(oldUmask) })
+
+	dir := t.TempDir()
+	m := new(cacheManagerMetrics)
+	m.initMetrics()
+	s := &diskCache{
+		dir:      dir,
+		mode:     0o666,
+		checksum: CsNone,
+		opTs:     make(map[time.Duration]func() error),
+		m:        m,
+	}
+	s.state = newDCState(dcNormal, s)
+
+	path := filepath.Join(dir, cacheDir, "0", "0", "1_0_4")
+	require.NoError(t, s.flushPage(path, []byte("test"), false, 0))
+	fi, err := os.Stat(path)
+	require.NoError(t, err)
+	require.Equal(t, os.FileMode(0o666), fi.Mode().Perm())
+}

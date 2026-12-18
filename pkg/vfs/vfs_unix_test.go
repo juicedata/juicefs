@@ -20,6 +20,8 @@
 package vfs
 
 import (
+	"encoding/json"
+	"os"
 	"path/filepath"
 	"syscall"
 	"testing"
@@ -27,6 +29,7 @@ import (
 
 	"github.com/juicedata/juicefs/pkg/meta"
 	"github.com/juicedata/juicefs/pkg/utils"
+	"github.com/stretchr/testify/require"
 )
 
 const (
@@ -317,4 +320,144 @@ func TestIoctlSetFlagsKeepsUnmappedFlagsFromStaleCache(t *testing.T) {
 	if flags := testMetaFlags(t, v, fe.Inode); flags != current.Flags {
 		t.Fatalf("cached flags = %x, want %x", flags, current.Flags)
 	}
+}
+
+func TestHandleStateSecurity(t *testing.T) {
+	t.Run("dump mode 0600 symlink safety and delete without bak", func(t *testing.T) {
+		v, _ := createTestVFS(nil, "")
+		t.Cleanup(func() { require.NoError(t, v.Meta.Shutdown()) })
+
+		ctx := NewLogContext(meta.Background())
+		entry, fh, st := v.Create(ctx, 1, "state-file", 0o600, 0, syscall.O_RDWR)
+		require.Zero(t, st)
+		t.Cleanup(func() {
+			_ = v.Meta.Close(ctx, entry.Inode)
+			v.ReleaseHandler(entry.Inode, fh)
+		})
+
+		dir := t.TempDir()
+		victim := filepath.Join(dir, "victim")
+		require.NoError(t, os.WriteFile(victim, []byte("untouched"), 0o600))
+		statePath := filepath.Join(dir, "state.json")
+		require.NoError(t, os.Symlink(victim, statePath))
+
+		// Even under umask 0, dumpAllHandles writes 0600 atomically without following symlinks.
+		oldUmask := syscall.Umask(0)
+		err := v.dumpAllHandles(statePath)
+		syscall.Umask(oldUmask)
+		require.NoError(t, err)
+
+		victimData, err := os.ReadFile(victim)
+		require.NoError(t, err)
+		require.Equal(t, "untouched", string(victimData))
+
+		fi, err := os.Lstat(statePath)
+		require.NoError(t, err)
+		require.True(t, fi.Mode().IsRegular())
+		require.Equal(t, os.FileMode(0o600), fi.Mode().Perm())
+
+		// Reloading restores handles, removes state.json, and leaves no .bak file.
+		v2, _ := createTestVFS(nil, "")
+		t.Cleanup(func() { require.NoError(t, v2.Meta.Shutdown()) })
+		require.NoError(t, v2.loadAllHandles(statePath))
+		require.Equal(t, entry.Inode, v2.handleIno[fh])
+		v2.ReleaseHandler(entry.Inode, fh)
+
+		_, err = os.Lstat(statePath)
+		require.True(t, os.IsNotExist(err), "state file must be removed after load")
+		_, err = os.Lstat(statePath + ".bak")
+		require.True(t, os.IsNotExist(err), "state .bak file must not be created")
+	})
+
+	t.Run("reject untrusted mode symlink and foreign uid", func(t *testing.T) {
+		dir := t.TempDir()
+		payload := []byte(`{"Handler":{"2":{"Inode":10,"Length":16,"Flags":2}},"NextFh":4}`)
+
+		for _, tc := range []struct {
+			name string
+			mode os.FileMode
+		}{
+			{"world-writable", 0o666},
+			{"group-writable", 0o620},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				p := filepath.Join(dir, tc.name+".json")
+				oldUmask := syscall.Umask(0)
+				err := os.WriteFile(p, payload, tc.mode)
+				syscall.Umask(oldUmask)
+				require.NoError(t, err)
+
+				v, _ := createTestVFS(nil, "")
+				t.Cleanup(func() { require.NoError(t, v.Meta.Shutdown()) })
+				require.Error(t, v.loadAllHandles(p))
+				require.Empty(t, v.handleIno)
+				// Rejected file should not be silently unlinked.
+				_, err = os.Lstat(p)
+				require.NoError(t, err)
+			})
+		}
+
+		// Symlink must be rejected via O_NOFOLLOW without removing it.
+		target := filepath.Join(dir, "real.json")
+		require.NoError(t, os.WriteFile(target, payload, 0o600))
+		link := filepath.Join(dir, "link.json")
+		require.NoError(t, os.Symlink(target, link))
+
+		v, _ := createTestVFS(nil, "")
+		t.Cleanup(func() { require.NoError(t, v.Meta.Shutdown()) })
+		require.Error(t, v.loadAllHandles(link))
+		require.Empty(t, v.handleIno)
+		_, err := os.Lstat(link)
+		require.NoError(t, err)
+
+		// Foreign UID must be rejected without removing the file.
+		require.Error(t, v.loadAllHandlesForUID(target, currentEUID()+1))
+		require.Empty(t, v.handleIno)
+		_, err = os.Lstat(target)
+		require.NoError(t, err)
+	})
+
+	t.Run("skip invalid and writable special handles", func(t *testing.T) {
+		dir := t.TempDir()
+		statePath := filepath.Join(dir, "invalid.json")
+		raw, err := json.Marshal(state{
+			Handler: map[uint64]saveHandle{
+				0:  {Inode: 10, Flags: syscall.O_RDONLY},
+				2:  {Inode: 0, Flags: syscall.O_RDWR},
+				4:  {Inode: uint64(controlInode), Flags: syscall.O_RDWR},
+				6:  {Inode: uint64(StatsInode), Flags: syscall.O_RDWR},
+				8:  {Inode: uint64(minInternalNode + 999), Flags: syscall.O_RDONLY},
+				10: {Inode: uint64(StatsInode), Flags: syscall.O_RDONLY, Data: "6f6b"},
+				12: {Inode: 42, Length: 64, Flags: syscall.O_RDWR},
+			},
+			NextFh: 14,
+		})
+		require.NoError(t, err)
+		require.NoError(t, os.WriteFile(statePath, raw, 0o600))
+
+		v, _ := createTestVFS(nil, "")
+		t.Cleanup(func() { require.NoError(t, v.Meta.Shutdown()) })
+		require.NoError(t, v.loadAllHandles(statePath))
+
+		require.Len(t, v.handleIno, 2)
+		require.Equal(t, Ino(StatsInode), v.handleIno[10])
+		require.Equal(t, Ino(42), v.handleIno[12])
+		require.NotContains(t, v.handleIno, uint64(0))
+		require.NotContains(t, v.handleIno, uint64(2))
+		require.NotContains(t, v.handleIno, uint64(4))
+		require.NotContains(t, v.handleIno, uint64(6))
+		require.NotContains(t, v.handleIno, uint64(8))
+
+		statsH := v.findHandle(StatsInode, 10)
+		require.NotNil(t, statsH)
+		require.Nil(t, statsH.reader)
+		require.Nil(t, statsH.writer)
+		require.Equal(t, []byte("ok"), statsH.data)
+
+		fileH := v.findHandle(42, 12)
+		require.NotNil(t, fileH)
+		require.NotNil(t, fileH.reader)
+		require.NotNil(t, fileH.writer)
+		v.ReleaseHandler(42, 12)
+	})
 }
