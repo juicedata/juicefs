@@ -864,9 +864,9 @@ func testCleanupOrphanXattrs(t *testing.T, m Meta) {
 	require.NoError(t, readOnly.CleanupOrphanXattrs(ctx, false, progress))
 	require.Equal(t, count, observed)
 	require.ErrorIs(t, readOnly.CleanupOrphanXattrs(ctx, true, nil), syscall.EROFS)
-	cancelled, cancel := context.WithCancel(context.Background())
-	cancel()
-	require.ErrorIs(t, m.CleanupOrphanXattrs(WrapContext(cancelled), true, nil), context.Canceled)
+	cancelled := NewContext(1, 0, []uint32{0})
+	cancelled.Cancel()
+	require.ErrorIs(t, m.CleanupOrphanXattrs(cancelled, true, nil), context.Canceled)
 	check(0)
 	observed = 0
 	require.NoError(t, m.CleanupOrphanXattrs(ctx, true, progress))
