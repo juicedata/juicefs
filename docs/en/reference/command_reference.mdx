@@ -366,6 +366,8 @@ juicefs gc redis://localhost --delete
 
 Check consistency of file system.
 
+Use `--path /.trash --recursive` to check the hourly trash directories and their files. JuiceFS skips link count and usage checks for the special `/.trash` root itself.
+
 #### Synopsis
 
 ```shell

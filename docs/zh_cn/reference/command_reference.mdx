@@ -363,6 +363,8 @@ juicefs gc redis://localhost --delete
 
 检查文件系统一致性。
 
+使用 `--path /.trash --recursive` 可检查回收站内按小时创建的目录及其文件。JuiceFS 仅跳过对特殊目录 `/.trash` 本身的链接数和用量统计检查。
+
 #### 概览
 
 ```shell
