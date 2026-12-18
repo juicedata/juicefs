@@ -3951,44 +3951,16 @@ func (m *kvMeta) dumpDir(ctx Context, inode Ino, tree *DumpedEntry, bw *bufio.Wr
 	sort.Slice(entries, func(i, j int) bool { return entries[i].Name < entries[j].Name })
 	_ = tree.writeJsonWithOutEntry(bw, depth)
 
-	ms := make([]sync.Mutex, threads)
-	conds := make([]*sync.Cond, threads)
-	ready := make([]bool, threads)
-	var err error
-	for c := 0; c < threads; c++ {
-		conds[c] = sync.NewCond(&ms[c])
-		if c < len(entries) {
-			go func(c int) {
-				for i := c; i < len(entries) && err == nil; i += threads {
-					e := entries[i]
-					er := m.dumpEntry(e.Attr.Inode, e, showProgress)
-					ms[c].Lock()
-					ready[c] = true
-					if er != nil {
-						err = er
-					}
-					conds[c].Signal()
-					for ready[c] && err == nil {
-						conds[c].Wait()
-					}
-					ms[c].Unlock()
-				}
-			}(c)
-		}
-	}
-
+	wait, stop := prefetchDumpEntries(entries, threads, 1, func(es []*DumpedEntry) error {
+		e := es[0]
+		return m.dumpEntry(e.Attr.Inode, e, showProgress)
+	})
+	defer stop()
 	for i, e := range entries {
-		c := i % threads
-		ms[c].Lock()
-		for !ready[c] && err == nil {
-			conds[c].Wait()
-		}
-		ready[c] = false
-		conds[c].Signal()
-		ms[c].Unlock()
-		if err != nil {
+		if err := wait(i); err != nil {
 			return err
 		}
+		var err error
 		if e.Attr.Type == "directory" {
 			err = m.dumpDir(ctx, e.Attr.Inode, e, bw, depth+2, threads, showProgress)
 		} else {
@@ -4382,11 +4354,7 @@ func (m *kvMeta) DumpMeta(w io.Writer, root Ino, threads int, keepSecret, fast, 
 			}
 		}
 	}
-	if _, err = bw.WriteString("\n}\n"); err != nil {
-		return err
-	}
-
-	return bw.Flush()
+	return m.finishJSONDump(ctx, bw, useTotal)
 }
 
 type pair struct {
@@ -4496,8 +4464,11 @@ func (m *kvMeta) LoadMeta(r io.Reader) error {
 	}
 
 	var aclMaxId uint32
-	dm, counters, parents, refs, err := loadEntries(r, func(e *DumpedEntry) { m.loadEntry(e, kv, &aclMaxId) }, nil)
+	dm, counters, parents, refs, err := m.loadEntries(r, func(e *DumpedEntry) { m.loadEntry(e, kv, &aclMaxId) }, nil,
+		func(id uint64, deleted int64, slices []byte) { kv <- &pair{m.delSliceKey(deleted, id), slices} })
 	if err != nil {
+		close(kv)
+		wg.Wait()
 		return err
 	}
 	m.setFormat(&dm.Setting)

@@ -19,14 +19,18 @@ package meta
 import (
 	"bytes"
 	"encoding/binary"
+	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/juicedata/juicefs/pkg/meta/pb"
+	"github.com/stretchr/testify/require"
 	"google.golang.org/protobuf/proto"
 )
 
@@ -74,6 +78,135 @@ func TestDumpMetaV2RecordsSource(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestDelayedSlicesRoundTrip(t *testing.T) {
+	for _, driver := range []string{"badger", "sqlite3", "redis"} {
+		for _, format := range []string{"binary", "json"} {
+			t.Run(driver+"/"+format, func(t *testing.T) {
+				src := newBackupTestMeta(t, driver)
+				f := testFormat()
+				f.TrashDays, f.BlockSize = 1, 4096
+				require.NoError(t, src.Init(f, false))
+				ctx := Background()
+				var ino Ino
+				require.Zero(t, src.Create(ctx, RootInode, "f", 0644, 0, 0, &ino, &Attr{}))
+				for i := uint32(0); i < 2; i++ {
+					var id uint64
+					require.Zero(t, src.NewSlice(ctx, &id))
+					require.Zero(t, src.Write(ctx, ino, 0, i*4096, Slice{Id: id, Size: 4096, Len: 4096}, time.Now()))
+				}
+				require.Zero(t, src.Close(ctx, ino))
+				// The first old slice is still live through a second inode.
+				var linked Ino
+				require.Zero(t, src.Create(ctx, RootInode, "shared", 0644, 0, 0, &linked, &Attr{}))
+				var copied, length uint64
+				require.Zero(t, src.CopyFileRange(ctx, ino, 0, linked, 0, 4096, 0, &copied, &length))
+				require.EqualValues(t, 4096, copied)
+				require.Zero(t, src.Close(ctx, linked))
+				src.OnMsg(CompactChunk, func(...interface{}) error { return nil })
+				src.getBase().compactChunk(ino, 0, false, true, 0)
+				list := func(m Meta) map[Ino][]Slice {
+					out := make(map[Ino][]Slice)
+					require.Zero(t, m.ScanSlices(ctx, &ScanSlicesOption{}, func(ino Ino, s Slice) error {
+						out[ino] = append(out[ino], s)
+						return nil
+					}))
+					return out
+				}
+				timestamp := func(m Meta) int64 {
+					var deleted int64
+					require.NoError(t, m.getBase().en.scanTrashSlices(ctx, func(ss []Slice, ts int64) (bool, error) {
+						deleted = ts
+						return false, nil
+					}))
+					return deleted
+				}
+				before := list(src)
+				require.Len(t, before[ino], 1)
+				require.Len(t, before[RootInode], 2)
+				require.Equal(t, before[linked][0].Id, before[RootInode][0].Id)
+				deleted := timestamp(src)
+				require.Positive(t, deleted)
+				var buf bytes.Buffer
+				if format == "binary" {
+					require.NoError(t, src.DumpMetaV2(ctx, &buf, &DumpOption{Threads: 1, KeepSecret: true}))
+				} else {
+					require.NoError(t, src.DumpMeta(&buf, RootInode, 1, true, false, true))
+					require.NotContains(t, buf.String(), "DelayedSlices")
+					buf.Reset()
+					require.NoError(t, src.DumpMeta(&buf, RootInode, 1, true, false, false))
+				}
+
+				dst := newBackupTestMeta(t, driver)
+				if format == "binary" {
+					require.NoError(t, dst.LoadMetaV2(ctx, &buf, &LoadOption{Threads: 2}))
+				} else {
+					require.NoError(t, dst.LoadMeta(&buf))
+				}
+				_, err := dst.Load(true)
+				require.NoError(t, err)
+				after := list(dst)
+				t.Logf("active=%d->%d delayed=%d->%d", len(before[ino]), len(after[ino]), len(before[RootInode]), len(after[RootInode]))
+				require.Equal(t, before, after)
+				require.Equal(t, deleted, timestamp(dst))
+				// Expiring the restored record must never delete the shared slice.
+				var removed []uint64
+				dst.OnMsg(DeleteSlice, func(args ...interface{}) error { removed = append(removed, args[0].(uint64)); return nil })
+				_, err = dst.getBase().en.doCleanupDelayedSlices(ctx, deleted)
+				require.NoError(t, err)
+				require.Empty(t, removed)
+				require.Equal(t, deleted, timestamp(dst))
+				_, err = dst.getBase().en.doCleanupDelayedSlices(ctx, deleted+1)
+				require.NoError(t, err)
+				require.Equal(t, []uint64{before[RootInode][1].Id}, removed)
+				require.Empty(t, list(dst)[RootInode])
+			})
+		}
+	}
+}
+
+func TestDelayedSliceValidation(t *testing.T) {
+	m := &baseMeta{}
+	ref := m.encodeDelayedSlice(9, 4096)
+	good := &pb.DelayedSlice{Id: 12, Deleted: 1700000000, Slices: ref}
+	bad := []*pb.DelayedSlice{
+		{Id: 0, Deleted: 1, Slices: ref}, {Id: 12, Deleted: 0, Slices: ref},
+		{Id: 12, Deleted: 1, Slices: ref[:11]}, {Id: 12, Deleted: 1},
+		{Id: 12, Deleted: 1, Slices: m.encodeDelayedSlice(0, 4096)},
+		{Id: 12, Deleted: 1, Slices: m.encodeDelayedSlice(9, 0)},
+	}
+	readJSON := func(rows ...*pb.DelayedSlice) (*DumpedCounters, map[chunkKey]int64, error) {
+		data, err := json.Marshal(rows)
+		require.NoError(t, err)
+		r := bytes.NewBufferString(fmt.Sprintf("{\"Counters\":{},\"DelayedSlices\":%s}", data))
+		_, cs, _, refs, err := m.loadEntries(r, nil, nil, func(uint64, int64, []byte) {})
+		return cs, refs, err
+	}
+	for _, d := range bad {
+		var buf bytes.Buffer
+		seg := newBakSegment(&pb.Batch{DelayedSlices: []*pb.DelayedSlice{d}})
+		_, err := seg.Marshal(&buf)
+		require.NoError(t, err)
+		require.Error(t, new(BakSegment).Unmarshal(&buf))
+		_, _, err = readJSON(d)
+		require.Error(t, err)
+	}
+	_, _, err := readJSON(good, good)
+	require.Error(t, err)
+	// Neither the old slice nor the compaction output need be in the live tree.
+	cs, refs, err := readJSON(good)
+	require.NoError(t, err)
+	require.EqualValues(t, 13, cs.NextChunk)
+	require.EqualValues(t, 1, refs[chunkKey{9, 4096}])
+
+	// A retained reference can outlive the inode and its compaction output.
+	seg := newBakSegment(&pb.Batch{DelayedSlices: []*pb.DelayedSlice{
+		good, {Id: 13, Deleted: 1700000000, Slices: m.encodeDelayedSlice(15, 4096)},
+	}})
+	var counters DumpedCounters
+	counters.updateFromSegment(seg, nil)
+	require.EqualValues(t, 16, counters.NextChunk)
 }
 
 func makeCounterBackup(t *testing.T, source pb.Footer_Engine) []byte {

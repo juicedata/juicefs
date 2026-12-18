@@ -47,6 +47,7 @@ func (m *kvMeta) dump(ctx Context, opt *DumpOption, ch chan<- *dumpedResult) err
 		m.dumpMix, // node, edge, chunk, symlink, xattr, parent
 		m.dumpSustained,
 		m.dumpDelFiles,
+		m.dumpDelayedSlices,
 		m.dumpSliceRef,
 		m.dumpACL,
 		m.dumpQuota,
@@ -380,6 +381,25 @@ func (m *kvMeta) dumpDelFiles(ctx Context, opt *DumpOption, ch chan<- *dumpedRes
 		})
 		return dumpResult(ctx, ch, &dumpedResult{msg: &pb.Batch{Delfiles: delFiles}})
 	})
+}
+
+func (m *kvMeta) scanDelayedSlices(ctx Context, visit delayedSliceVisitor) error {
+	// Use the same snapshot as the chunks. Do not retry a partially streamed scan.
+	return m.client.txn(ctx, func(tx *kvTxn) error {
+		var err error
+		prefix := m.fmtKey("L")
+		tx.scan(prefix, nextKey(prefix), false, func(k, v []byte) bool {
+			if len(k) != 17 {
+				err = fmt.Errorf("invalid delayed slice key length %d", len(k))
+				return false
+			}
+			b := utils.ReadBuffer(k[1:])
+			deleted := int64(b.Get64())
+			err = visit(&pb.DelayedSlice{Id: b.Get64(), Deleted: deleted, Slices: bytes.Clone(v)})
+			return err == nil
+		})
+		return err
+	}, 0)
 }
 
 func (m *kvMeta) dumpSliceRef(ctx Context, opt *DumpOption, ch chan<- *dumpedResult) error {
@@ -747,6 +767,10 @@ func (m *kvMeta) LoadMetaV2(ctx Context, r io.Reader, opt *LoadOption) error {
 				m.loadSustained(ctx, task.msg, &pairs)
 			case segTypeDelFile:
 				m.loadDelFiles(ctx, task.msg, &pairs)
+			case segTypeDelayedSlice:
+				for _, d := range task.msg.(*pb.Batch).DelayedSlices {
+					pairs = append(pairs, &pair{m.delSliceKey(d.Deleted, d.Id), d.Slices})
+				}
 			case segTypeSliceRef:
 				m.loadSliceRefs(ctx, task.msg, &pairs)
 			case segTypeAcl:
@@ -756,7 +780,7 @@ func (m *kvMeta) LoadMetaV2(ctx Context, r io.Reader, opt *LoadOption) error {
 			case segTypeStat:
 				m.loadDirStats(ctx, task.msg, &pairs)
 			}
-			if len(pairs) >= maxNum {
+			if len(pairs) >= maxNum || task.typ == segTypeDelayedSlice {
 				if err := m.insertKVs(ctx, pairs, opt.Threads); err != nil {
 					logger.Errorf("insert kvs failed: %v", err)
 					ctx.Cancel()
