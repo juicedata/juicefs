@@ -76,8 +76,9 @@ Data files are resolved through the manifest's `base_paths` when they carry a
 directory): dataset-root bases keep files under `data/`, direct-file bases use
 the base path as-is, and the base paths must point into the JuiceFS mount for
 warmup to reach them. A deletion file with a `base_id` resolves against that
-base's dataset root and fails resolution if the base is missing or is not a
-dataset-root base.
+base's dataset root; if the base is missing or is not a dataset-root base, the
+resolver warns and falls back to the current dataset root, keeping the rest of
+the warmup plan intact.
 
 ## Examples
 
