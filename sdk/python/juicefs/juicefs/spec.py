@@ -128,13 +128,39 @@ class JuiceFS(AbstractFileSystem):
             self.mkdirs(path2, exist_ok=True)
 
     def rm(self, path, recursive=False, maxdepth=None):
+        """Remove paths, optionally descending at most maxdepth levels.
+
+        With bounded recursion, direct children are at depth 1. Nonempty
+        directories at the limit are left intact. If a child removal fails,
+        try the remaining siblings before raising the first OSError.
+        """
+        if maxdepth is not None and maxdepth < 1:
+            raise ValueError("maxdepth must be at least 1")
         if not isinstance(path, list):
             path = [path]
         for p in path:
-            if recursive:
-                self.fs.rmr(self._strip_protocol(p))
+            p = self._strip_protocol(p)
+            if recursive and maxdepth is not None and S_ISDIR(self.fs.lstat(p).st_mode):
+                first_error = None
+                for name, st in self.fs.listdir(p, detail=True):
+                    child = p.rstrip("/") + "/" + name
+                    try:
+                        if not S_ISDIR(st.st_mode):
+                            self.fs.remove(child)
+                        elif maxdepth > 1:
+                            self.rm(child, recursive=True, maxdepth=maxdepth - 1)
+                        else:
+                            self.fs.rmdir(child)
+                    except OSError as exc:
+                        if first_error is None:
+                            first_error = exc
+                if first_error is not None:
+                    raise first_error
+                self.fs.rmdir(p)
+            elif recursive:
+                self.fs.rmr(p)
             else:
-                self.fs.remove(self._strip_protocol(p))
+                self.fs.remove(p)
 
     def _rm(self, path):
         self.fs.remove(self._strip_protocol(path))
