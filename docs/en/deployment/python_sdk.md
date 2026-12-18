@@ -119,9 +119,9 @@ jfs = fsspec.filesystem('jfs', name='', meta='redis://192.168.1.8/0')
 jfs.ls('/')
 ```
 
-`jfs.du(path)` recursively sums the logical sizes of files under a directory,
-not its own metadata size or the physical space used in object storage.
-Use `maxdepth=1` to count only immediate files, `total=False` for per-path sizes,
+`jfs.du(path)` recursively calculates the total logical size of files under a directory,
+excluding the directory's own metadata size and the physical space they occupy in object storage.
+Use `maxdepth=1` to include only files in the immediate directory, `total=False` to return sizes for individual paths,
 or `withdirs=True` to also include directories' own sizes.
 
 ### Getting Help Information
