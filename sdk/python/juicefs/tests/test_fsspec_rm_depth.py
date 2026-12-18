@@ -14,6 +14,7 @@
 
 import errno
 import os
+import stat
 import uuid
 
 import pytest
@@ -37,6 +38,36 @@ def tree():
         if fs.exists(root):
             fs.fs.rmr(root)
         fs.fs.close(terminate=True)
+
+
+@pytest.mark.parametrize("order", [("a", "direct", "b"), ("b", "direct", "a")])
+def test_rm_maxdepth_continues_after_nonempty_directory(order):
+    directory = os.stat_result((stat.S_IFDIR,) + (0,) * 9)
+    regular = os.stat_result((stat.S_IFREG,) + (0,) * 9)
+    files = {"/root/direct", "/root/a/keep", "/root/b/keep"}
+    errors = {path: OSError(errno.ENOTEMPTY, "Directory not empty", path)
+              for path in ("/root/a", "/root/b")}
+
+    class Client:
+        def lstat(self, path):
+            return directory
+
+        def listdir(self, path, detail):
+            assert path == "/root"
+            return [(name, regular if name == "direct" else directory) for name in order]
+
+        def remove(self, path):
+            files.remove(path)
+
+        def rmdir(self, path):
+            raise errors[path]
+
+    fs = JuiceFS.__new__(JuiceFS)
+    fs.fs = Client()
+    with pytest.raises(OSError) as exc:
+        fs.rm("/root", recursive=True, maxdepth=1)
+    assert exc.value is errors["/root/" + order[0]]
+    assert files == {"/root/a/keep", "/root/b/keep"}
 
 
 @pytest.mark.parametrize("depth", [1, 2])
