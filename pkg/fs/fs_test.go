@@ -656,6 +656,62 @@ func TestResolveDotDot(t *testing.T) {
 	}
 }
 
+// fastResolveMeta resolves paths like the Redis Lua script: only real entries are found.
+type fastResolveMeta struct {
+	meta.Meta
+}
+
+func (m fastResolveMeta) Resolve(ctx meta.Context, parent Ino, p string, inode *Ino, attr *Attr, force bool) syscall.Errno {
+	return m.Meta.Resolve(ctx, parent, p, inode, attr, true)
+}
+
+func TestResolveSpecialNames(t *testing.T) {
+	fs := createTestFS(t)
+	ctx := meta.Background()
+	format := fs.m.GetFormat()
+	format.TrashDays = 1
+	if err := fs.m.Init(&format, true); err != nil {
+		t.Fatal(err)
+	}
+	if err := fs.Mkdir(ctx, "/d", 0777, 0); err != 0 {
+		t.Fatal(err)
+	}
+	for _, name := range []string{"/d/f", "/x"} {
+		f, err := fs.Create(ctx, name, 0666, 0)
+		if err != 0 {
+			t.Fatal(err)
+		}
+		_ = f.Close(ctx)
+	}
+	if err := fs.Delete(ctx, "/x"); err != 0 {
+		t.Fatal(err)
+	}
+	var entries []*meta.Entry
+	if err := fs.m.Readdir(ctx, meta.TrashInode, 0, &entries); err != 0 || len(entries) != 3 {
+		t.Fatalf("readdir trash: %d entries, %s", len(entries), err)
+	}
+	fs.m = fastResolveMeta{fs.m}
+	fs.conf.FastResolve = true
+	for _, tc := range []struct {
+		path string
+		err  syscall.Errno
+	}{
+		{"/.trash", 0},
+		{"/.trash/" + string(entries[2].Name), 0},
+		{"/.stats", 0},
+		{"/.control", 0},
+		{"/.config", 0},
+		{"/.accesslog", 0},
+		{"/d/f", 0},
+		{"/none", syscall.ENOENT},
+		{"/.none", syscall.ENOENT},
+	} {
+		if _, err := fs.Stat(ctx, tc.path); err != tc.err {
+			t.Errorf("Stat(%q): got %s, want %s", tc.path, err, tc.err)
+		}
+	}
+}
+
 func TestResolveSubdir(t *testing.T) {
 	fs := createTestFS(t)
 	ctx := meta.Background()
