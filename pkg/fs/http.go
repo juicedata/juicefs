@@ -24,6 +24,7 @@ import (
 	"errors"
 	"io"
 	"net/http"
+	"net/url"
 	"os"
 	"slices"
 	"strings"
@@ -291,7 +292,7 @@ type indexHandler struct {
 func (h *indexHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 
 	// http://www.webdav.org/specs/rfc4918.html#n-guidance-for-clients-desiring-to-authenticate
-	if h.Username != "" && h.Password != "" {
+	if h.Username != "" || h.Password != "" {
 		userName, pwd, ok := r.BasicAuth()
 		if !ok {
 			w.Header().Set("WWW-Authenticate", `Basic realm="Restricted"`)
@@ -370,6 +371,31 @@ func (h *indexHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if !h.EnableProppatch && r.Method == "PROPPATCH" {
 		http.Error(w, "The PROPPATCH method is not currently enabled,please add the --enable-proppatch parameter and run it again", http.StatusNotImplemented)
 		return
+	}
+
+	// x/net/webdav compares raw paths to reject self-copy, so "/a" vs "/a/"
+	// (or via symlinks) passes and COPY/MOVE removes the source as the destination.
+	// Compare the source it opens (trimming trailing slashes and following symlinks,
+	// plus the source entry itself for MOVE) with the destination entry it removes.
+	if hfs, ok := h.Handler.FileSystem.(*webdavFS); ok && (r.Method == "COPY" || r.Method == "MOVE") {
+		if u, err := url.Parse(r.Header.Get("Destination")); err == nil && u.Path != "" && (u.Host == "" || u.Host == r.Host) {
+			if dst, e := hfs.fs.Lstat(hfs.ctx, u.Path); e == 0 {
+				srcPath := r.URL.Path
+				if trimmed := strings.TrimRight(srcPath, "/"); trimmed != "" {
+					srcPath = trimmed
+				}
+				if src, e := hfs.fs.Stat(hfs.ctx, srcPath); e == 0 && src.inode == dst.inode {
+					http.Error(w, "Forbidden", http.StatusForbidden)
+					return
+				}
+				if r.Method == "MOVE" {
+					if src, e := hfs.fs.Lstat(hfs.ctx, srcPath); e == 0 && src.inode == dst.inode {
+						http.Error(w, "Forbidden", http.StatusForbidden)
+						return
+					}
+				}
+			}
+		}
 	}
 
 	if r.Method == "PROPFIND" {

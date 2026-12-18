@@ -96,13 +96,17 @@ func webdav(c *cli.Context) error {
 	setup(c, 2)
 	metaUrl := c.Args().Get(0)
 	listenAddr := c.Args().Get(1)
+	username, password := os.Getenv("WEBDAV_USER"), os.Getenv("WEBDAV_PASSWORD")
+	if (username == "") != (password == "") {
+		logger.Fatalf("WEBDAV_USER and WEBDAV_PASSWORD must be set together")
+	}
 	_, jfs := initForSvc(c, c.String("mountpoint"), "webdav", metaUrl, listenAddr)
 	fs.StartHTTPServer(jfs, fs.WebdavConfig{
 		Addr:            listenAddr,
 		DisallowList:    c.Bool("disallowList"),
 		EnableGzip:      c.Bool("gzip"),
-		Username:        os.Getenv("WEBDAV_USER"),
-		Password:        os.Getenv("WEBDAV_PASSWORD"),
+		Username:        username,
+		Password:        password,
 		CertFile:        c.String("cert-file"),
 		KeyFile:         c.String("key-file"),
 		EnableProppatch: c.Bool("enable-proppatch"),
