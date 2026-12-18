@@ -76,6 +76,8 @@ It is worth mentioning that the time cost of backup will increase with the numbe
 
 For reference, when using Redis as the metadata engine, backing up the metadata for one million files takes about 1 minute and consumes about 1GB of memory.
 
+For PostgreSQL, automatic backups also check estimated row counts and sizes of the node, delfile, chunk and chunk_ref tables. This reads PostgreSQL statistics without counting every row. Fast mode requires fewer than 100,000 active plus pending files, fewer than 100,000 rows in each checked table, and less than 100 MiB of table data (including TOAST). If statistics are unavailable, the backup uses normal mode. With a backup interval of one hour or less, an estimate above one million files or rows in any checked table skips the backup; a longer interval enables normal-mode backups. Table size alone never skips a backup, because PostgreSQL can retain unused space after deletion. Estimates can lag behind changes and do not guarantee that a backup fits in RAM.
+
 :::caution
    When using `--read-only` mount, metadata will not be automatically backed up.
 :::

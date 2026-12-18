@@ -5103,6 +5103,52 @@ func (m *dbMeta) dumpDirFast(inode Ino, tree *DumpedEntry, bw *bufio.Writer, dep
 	return nil
 }
 
+func (m *dbMeta) GetBackupStats(ctx Context) (*BackupStats, error) {
+	if m.Name() != "postgres" {
+		return nil, nil
+	}
+	ctx = WrapWithTimeout(ctx, 5*time.Second)
+	defer ctx.Cancel()
+	// Resolve the actual relations through the connection's search_path, including
+	// custom table prefixes. Only catalog statistics and file sizes are read.
+	tables := []string{"node", "delfile", "chunk", "chunk_ref"}
+	args := make([]interface{}, len(tables))
+	for i, name := range tables {
+		args[i] = m.db.Quote(m.tablePrefix + name)
+	}
+	var rows []struct {
+		Relname       string
+		EstimatedRows uint64
+		DataBytes     uint64
+	}
+	s := m.db.NewSession()
+	defer s.Close()
+	err := s.Context(ctx).SQL("SELECT relname, n_live_tup AS estimated_rows, pg_table_size(relid) AS data_bytes "+
+		"FROM pg_catalog.pg_stat_user_tables WHERE relid IN ("+
+		strings.TrimSuffix(strings.Repeat("to_regclass(?),", len(tables)), ",")+")", args...).Find(&rows)
+	if err != nil {
+		return nil, err
+	}
+	if len(rows) != len(tables) {
+		return nil, fmt.Errorf("incomplete PostgreSQL backup statistics: got %d tables, want %d", len(rows), len(tables))
+	}
+	stats := &BackupStats{}
+	for _, row := range rows {
+		switch row.Relname {
+		case m.tablePrefix + "node":
+			stats.Inodes = row.EstimatedRows
+		case m.tablePrefix + "delfile":
+			stats.PendingFiles = row.EstimatedRows
+		}
+		stats.MaxTableRows = max(stats.MaxTableRows, row.EstimatedRows)
+		stats.DataBytes += row.DataBytes
+	}
+	if stats.Inodes == 0 {
+		return nil, fmt.Errorf("PostgreSQL inode statistics are not available")
+	}
+	return stats, nil
+}
+
 func (m *dbMeta) makeSnap(ses *xorm.Session, bar *utils.Bar) error {
 	snap := &dbSnap{
 		node:    make(map[Ino]*node),
