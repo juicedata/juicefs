@@ -1,3 +1,6 @@
+//go:build !noredis
+// +build !noredis
+
 /*
  * JuiceFS, Copyright 2020 Juicedata, Inc.
  *
