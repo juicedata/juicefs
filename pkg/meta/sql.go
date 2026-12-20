@@ -5202,8 +5202,10 @@ func (m *dbMeta) makeSnap(ses *xorm.Session, bar *utils.Bar) error {
 
 	if err := ses.Table(&chunk{}).Iterate(new(chunk), func(idx int, bean interface{}) error {
 		c := bean.(*chunk)
-		snap.chunk[fmt.Sprintf("%d-%d", c.Inode, c.Indx)] = c
 		bar.Increment()
+		if _, ok := snap.node[c.Inode]; ok {
+			snap.chunk[fmt.Sprintf("%d-%d", c.Inode, c.Indx)] = c
+		}
 		return nil
 	}); err != nil {
 		return err
@@ -5237,8 +5239,9 @@ func (m *dbMeta) DumpMeta(w io.Writer, root Ino, threads int, keepSecret, fast, 
 	progress := utils.NewProgress(false)
 	defer progress.Done()
 	var tree, trash *DumpedEntry
+	var dumpErr error
 	root = m.checkRoot(root)
-	return m.roTxn(Background(), func(s *xorm.Session) error {
+	err = m.roTxn(Background(), func(s *xorm.Session) (err error) {
 		var lastChangelog int64
 		var changeLogs []*DumpedChangeLog
 		if m.getFormat().ChangeLog {
@@ -5413,6 +5416,14 @@ func (m *dbMeta) DumpMeta(w io.Writer, root Ino, threads int, keepSecret, fast, 
 			dm.Setting.SessionToken = "removed"
 			logger.Warnf("Session token is removed for the sake of safety")
 		}
+		// Output may already have reached the writer, so retries would append
+		// another dump. Return the original error after stopping roTxn retries.
+		defer func() {
+			if err != nil {
+				dumpErr = err
+				err = syscall.EIO
+			}
+		}()
 		bw, err := dm.writeJsonWithOutTree(w)
 		if err != nil {
 			return err
@@ -5466,6 +5477,10 @@ func (m *dbMeta) DumpMeta(w io.Writer, root Ino, threads int, keepSecret, fast, 
 		}
 		return bw.Flush()
 	})
+	if dumpErr != nil {
+		return dumpErr
+	}
+	return err
 }
 
 func (m *dbMeta) loadEntry(e *DumpedEntry, chs []chan interface{}, aclMaxId *uint32) {
