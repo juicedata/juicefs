@@ -13,7 +13,9 @@ attempt=1
 max_attempts=3
 
 while [ $attempt -le $max_attempts ]; do
-  response=$(curl -w '%{http_code}' -s -o /dev/null --form "file=@${COVERAGE_FILE}" "https://juicefs.com/upload-file-u80sdvuke/${UPLOAD_PATH}?token=${TOKEN}")
+  response=$(curl -w '%{http_code}' -s -o /dev/null \
+    --form "file=@${COVERAGE_FILE}" --form-string "token=${TOKEN}" \
+    "https://juicefs.com/upload-file-u80sdvuke/${UPLOAD_PATH}")
   if [ "$response" -eq 200 ]; then
     echo "Coverage Report: https://i.juicefs.io/ci-coverage/${UPLOAD_PATH}"
     break
