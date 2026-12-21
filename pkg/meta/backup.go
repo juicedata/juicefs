@@ -25,6 +25,7 @@ import (
 	"io"
 	"os"
 	"slices"
+	"syscall"
 
 	"github.com/juicedata/juicefs/pkg/meta/pb"
 	"google.golang.org/protobuf/encoding/protojson"
@@ -831,15 +832,19 @@ func (u *backupUsage) rebuild(ctx Context, en engine) error {
 	hasTrash := format.TrashDays > 0 || stats[TrashInode] != nil || quotas[DirQuotaType][uint64(TrashInode)] != nil
 	if !hasTrash {
 		var trashAttr Attr
-		if en.doGetAttr(ctx, TrashInode, &trashAttr) == 0 {
+		switch st := en.doGetAttr(ctx, TrashInode, &trashAttr); st {
+		case 0:
 			hasTrash = true
-		} else {
+		case syscall.ENOENT:
 			h := en.newDirHandler(TrashInode, false, nil)
 			entries, st := h.List(ctx, 0)
 			h.Close()
-			if st == 0 && len(entries) > 0 {
-				hasTrash = true
+			if st != 0 {
+				return fmt.Errorf("list trash directory: %w", st)
 			}
+			hasTrash = len(entries) > 0
+		default:
+			return fmt.Errorf("get trash attribute: %w", st)
 		}
 	}
 	if hasTrash {
@@ -868,24 +873,24 @@ func (u *backupUsage) rebuild(ctx Context, en engine) error {
 			dirs[i].space += align4K(a.Length)
 			dirs[i].inodes++
 
-			// Like scanGlobalUserGroupUsage, count files once per
-			// inode for owners, but once per name for directories.
+			// Charge owners once per inode. As in Mknod, symlinks
+			// and special nodes cost align4K(0) and one inode.
 			switch a.Typ {
 			case TypeDirectory:
 				if seen[e.Inode] {
-					return fmt.Errorf("repeated directory inode %d", e.Inode)
+					// A multi-threaded dump can capture both edges of a rename.
+					logger.Warnf("Skip revisited directory inode %d under %d", e.Inode, ino)
+					return nil
 				}
 				seen[e.Inode] = true
 				dirs = append(dirs, directory{ino: e.Inode, parent: i})
-			case TypeFile:
+			default:
 				if owners && a.Nlink > 1 {
 					if seen[e.Inode] {
 						return nil
 					}
 					seen[e.Inode] = true
 				}
-			default:
-				return nil
 			}
 			if owners {
 				return chargeOwner(a.Uid, a.Gid, length)
@@ -912,8 +917,12 @@ func (u *backupUsage) rebuild(ctx Context, en engine) error {
 			if err := ctx.Err(); err != nil {
 				return err
 			}
-			if st := en.doGetAttr(ctx, ino, &attr); st != 0 || attr.Nlink > 0 {
+			st := en.doGetAttr(ctx, ino, &attr)
+			if st == syscall.ENOENT || (st == 0 && attr.Nlink > 0) {
 				continue
+			}
+			if st != 0 {
+				return fmt.Errorf("get sustained inode %d: %w", ino, st)
 			}
 			if err := chargeOwner(attr.Uid, attr.Gid, attr.Length); err != nil {
 				return err

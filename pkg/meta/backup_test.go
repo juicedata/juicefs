@@ -386,16 +386,16 @@ func TestLoadMetaV2Usage(t *testing.T) {
 						}
 						checkBackupStat(t, m, ino, want)
 					}
-					// Directory usage counts each link. Owners count the file once,
-					// include trash and sustained files, and exclude symlinks.
+					// Directory usage counts each link. Owners count each inode once,
+					// including trash, sustained files and symlinks.
 					for _, q := range []struct {
 						typ           uint32
 						key           uint64
 						space, inodes int64
 					}{
 						{DirQuotaType, 1, 10 * 4096, 7}, {DirQuotaType, 2, 6 * 4096, 4}, {DirQuotaType, 3, 0, 0},
-						{UserQuotaType, 10, 8 * 4096, 6}, {UserQuotaType, 11, 0, 0},
-						{GroupQuotaType, 20, 8 * 4096, 6}, {GroupQuotaType, 21, 0, 0},
+						{UserQuotaType, 10, 9 * 4096, 7}, {UserQuotaType, 11, 0, 0},
+						{GroupQuotaType, 20, 9 * 4096, 7}, {GroupQuotaType, 21, 0, 0},
 					} {
 						if source == pb.Footer_REDIS {
 							q.space, q.inodes = 7, 8
