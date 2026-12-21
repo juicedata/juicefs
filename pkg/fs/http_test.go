@@ -573,9 +573,9 @@ func TestWebdavConfigValidate(t *testing.T) {
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			err := tc.config.validate()
+			err := tc.config.Validate()
 			if (err != nil) != tc.wantErr {
-				t.Fatalf("validate() = %v, wantErr %v", err, tc.wantErr)
+				t.Fatalf("Validate() = %v, wantErr %v", err, tc.wantErr)
 			}
 		})
 	}
