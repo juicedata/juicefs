@@ -23,7 +23,6 @@ import (
 
 	"github.com/juicedata/juicefs/pkg/chunk"
 	"github.com/juicedata/juicefs/pkg/meta"
-	"github.com/juicedata/juicefs/pkg/utils"
 	"github.com/stretchr/testify/require"
 )
 
@@ -112,86 +111,4 @@ func TestFlushAfterAsyncSliceID(t *testing.T) {
 			require.Equal(t, syscall.Errno(0), fw.Close(ctx))
 		})
 	}
-}
-
-func TestWriteThrottleExcludesReadBuffer(t *testing.T) {
-	const (
-		blockSize  = 64 << 10
-		bufferSize = 1 << 20
-	)
-	newWriter := func() (FileWriter, func()) {
-		release := make(chan struct{})
-		close(release)
-		m := &slowSliceMeta{release: release}
-		store := &flushRecorder{flushed: make(chan int, 16)}
-		dw := &dataWriter{
-			m:          m,
-			store:      store,
-			reader:     nopDataReader{},
-			conf:       &Config{Meta: meta.DefaultConf(), Chunk: &chunk.Config{BlockSize: blockSize, BufferSize: bufferSize}},
-			blockSize:  blockSize,
-			bufferSize: bufferSize,
-			files:      make(map[Ino]*fileWriter),
-			maxRetries: 1,
-		}
-		fw := dw.Open(1, 0, 0)
-		return fw, func() { require.Equal(t, syscall.Errno(0), fw.Close(meta.Background())) }
-	}
-
-	// Read buffers exceeding 2*bufferSize should not stall writes when write buffers are below bufferSize/2.
-	t.Run("read_buffer_does_not_block_write", func(t *testing.T) {
-		fw, cleanup := newWriter()
-		defer cleanup()
-
-		rbuf := utils.Alloc(3 * bufferSize)
-		readBufferUsed.Add(int64(cap(rbuf)))
-		defer func() {
-			readBufferUsed.Add(-int64(cap(rbuf)))
-			utils.Free(rbuf)
-		}()
-
-		done := make(chan syscall.Errno, 1)
-		go func() {
-			done <- fw.Write(meta.Background(), 0, make([]byte, 4<<10))
-		}()
-		select {
-		case eno := <-done:
-			require.Equal(t, syscall.Errno(0), eno)
-		case <-time.After(500 * time.Millisecond):
-			t.Fatal("Write stalled on read buffer usage")
-		}
-	})
-
-	// Write buffers exceeding 2*bufferSize should still block until memory is released.
-	t.Run("write_buffer_still_throttles", func(t *testing.T) {
-		fw, cleanup := newWriter()
-		defer cleanup()
-
-		wbuf := utils.Alloc(3 * bufferSize)
-		freed := false
-		defer func() {
-			if !freed {
-				utils.Free(wbuf)
-			}
-		}()
-
-		done := make(chan syscall.Errno, 1)
-		go func() {
-			done <- fw.Write(meta.Background(), 0, make([]byte, 4<<10))
-		}()
-		select {
-		case <-done:
-			t.Fatal("Write should have blocked while write buffer exceeded 2*bufferSize")
-		case <-time.After(80 * time.Millisecond):
-		}
-
-		freed = true
-		utils.Free(wbuf)
-		select {
-		case eno := <-done:
-			require.Equal(t, syscall.Errno(0), eno)
-		case <-time.After(500 * time.Millisecond):
-			t.Fatal("Write did not resume after write buffer was freed")
-		}
-	})
 }

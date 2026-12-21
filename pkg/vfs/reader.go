@@ -679,8 +679,8 @@ func (f *fileReader) Read(ctx meta.Context, offset uint64, buf []byte) (int, sys
 		for _, req := range reqs {
 			s := req.s
 			s.refs--
-			if s.refs == 0 && s.state == INVALID {
-				s.delete()
+			if s.refs == 0 && (s.state == INVALID || f.r.readAheadMax == 0) {
+				s.drop()
 			}
 		}
 	}()

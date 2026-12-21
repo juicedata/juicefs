@@ -384,3 +384,33 @@ func TestReaderWaitForIORechecksRefreshedSlice(t *testing.T) {
 	require.Equal(t, 2*readerTestSize, n)
 	require.Equal(t, append(bytes.Repeat([]byte{'b'}, readerTestSize), bytes.Repeat([]byte{'c'}, readerTestSize)...), buf)
 }
+
+func TestReaderReleasesBufferWithoutReadahead(t *testing.T) {
+	m := &readerTestMeta{read: func() ([]meta.Slice, syscall.Errno) { return readerTestSlices(), 0 }}
+	store := &readerTestStore{read: func(p *chunk.Page, _ int) (int, error) {
+		copy(p.Data, bytes.Repeat([]byte{'a'}, len(p.Data)))
+		return len(p.Data), nil
+	}}
+
+	for _, tc := range []struct {
+		name         string
+		readAheadMax uint64
+		wantRetained int64
+	}{
+		{"no_readahead", 0, 0},
+		{"with_readahead", readerTestSize, readerTestSize},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			before := readBufferUsed.Load()
+			f, closeFile := newReaderTestFile(t, m, store, readerTestSize)
+			f.r.readAheadMax = tc.readAheadMax
+			buf := make([]byte, readerTestSize)
+			n, err := f.Read(meta.Background(), 0, buf)
+			require.Zero(t, err)
+			require.Equal(t, readerTestSize, n)
+			require.Equal(t, before+tc.wantRetained, readBufferUsed.Load())
+			closeFile()
+			require.Equal(t, before, readBufferUsed.Load())
+		})
+	}
+}
