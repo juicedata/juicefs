@@ -2315,22 +2315,53 @@ func testCopyFileRange(t *testing.T, m Meta) {
 }
 
 func TestCloseSessionWaitsForCompaction(t *testing.T) {
+	for _, engine := range []string{"badger", "sqlite3", "redis"} {
+		t.Run(engine, func(t *testing.T) {
+			testCloseSessionWaitsForCompaction(t, engine)
+		})
+	}
+}
+
+func testCloseSessionWaitsForCompaction(t *testing.T, engine string) {
 	for _, tc := range []struct {
 		name  string
 		count uint32
 		fail  bool
 	}{
-		{"read", 5, false}, {"write", 99, false}, {"failed", 5, true}, {"reopen", 5, false},
+		{"read", 5, false}, {"write", 99, false}, {"failed", 5, true}, {"reopen", 5, false}, {"no-trash", 5, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			conf := testConfig()
 			conf.NoBGJob = true
-			client, err := newKVMeta("badger", t.TempDir(), conf)
+			conf.MaxDeletes = 1
+			var m Meta
+			var err error
+			switch engine {
+			case "badger":
+				m, err = newKVMeta(engine, t.TempDir(), conf)
+			case "sqlite3":
+				m, err = newSQLMeta(engine, t.TempDir()+"/test.db", conf)
+			case "redis":
+				m, err = newRedisMeta(engine, "127.0.0.1:6379/10", conf)
+			}
 			require.NoError(t, err)
-			m := client.(*kvMeta)
-			defer client.Shutdown()
+			defer m.Shutdown()
+			if r, ok := m.(*redisMeta); ok {
+				// Only remove keys owned by this subtest, even on a standalone Redis.
+				r.prefix = fmt.Sprintf("{compaction-%d}", time.Now().UnixNano())
+				defer func() { require.NoError(t, r.Reset()) }()
+			}
+			base := m.getBase()
 			f := testFormat()
 			f.TrashDays, f.BlockSize = 1, 4096
+			if tc.name == "no-trash" {
+				f.TrashDays = 0
+			}
+			var deleted []uint64
+			m.OnMsg(DeleteSlice, func(args ...interface{}) error {
+				deleted = append(deleted, args[0].(uint64))
+				return nil
+			})
 			require.NoError(t, m.Init(f, false))
 			require.NoError(t, m.NewSession(true))
 			if tc.name == "reopen" {
@@ -2352,9 +2383,11 @@ func TestCloseSessionWaitsForCompaction(t *testing.T) {
 			var ino Ino
 			require.Zero(t, m.Create(ctx, RootInode, "f", 0644, 0, 0, &ino, &Attr{}))
 			// Reads trigger compaction at five slices and writes at 99.
+			var ids []uint64
 			for i := uint32(0); i < tc.count; i++ {
 				var id uint64
 				require.Zero(t, m.NewSlice(ctx, &id))
+				ids = append(ids, id)
 				require.Zero(t, m.Write(ctx, ino, 0, i*4096, Slice{Id: id, Size: 4096, Len: 4096}, time.Now()))
 			}
 			require.Zero(t, m.Close(ctx, ino))
@@ -2370,7 +2403,7 @@ func TestCloseSessionWaitsForCompaction(t *testing.T) {
 			closed := make(chan error, 1)
 			go func() { closed <- m.CloseSession() }()
 			select {
-			case <-m.sessCtx.Done():
+			case <-base.sessCtx.Done():
 			case <-time.After(5 * time.Second):
 				t.Fatal("session not closing")
 			}
@@ -2378,9 +2411,9 @@ func TestCloseSessionWaitsForCompaction(t *testing.T) {
 			case err := <-closed:
 				release()
 				require.Eventually(t, func() bool {
-					m.Lock()
-					defer m.Unlock()
-					return len(m.compacting) == 0
+					base.Lock()
+					defer base.Unlock()
+					return len(base.compacting) == 0
 				}, 5*time.Second, time.Millisecond)
 				t.Fatalf("CloseSession returned during upload: %v", err)
 			case <-time.After(50 * time.Millisecond):
@@ -2402,9 +2435,63 @@ func TestCloseSessionWaitsForCompaction(t *testing.T) {
 				require.Empty(t, out[RootInode])
 			} else {
 				require.Len(t, out[ino], 1)
-				require.Len(t, out[RootInode], int(tc.count))
+				if f.TrashDays == 0 {
+					require.ElementsMatch(t, ids, deleted)
+					require.Empty(t, out[RootInode])
+				} else {
+					require.Len(t, out[RootInode], int(tc.count))
+					require.Empty(t, deleted)
+				}
 			}
 		})
+	}
+}
+
+func TestCloseSessionWaitsForReload(t *testing.T) {
+	conf := testConfig()
+	conf.Heartbeat = 10 * time.Millisecond
+	m, err := newKVMeta("badger", t.TempDir(), conf)
+	require.NoError(t, err)
+	defer m.Shutdown()
+	require.NoError(t, m.Init(testFormat(), false))
+	base := m.getBase()
+	started, gate := make(chan struct{}), make(chan struct{})
+	release := sync.OnceFunc(func() { close(gate) })
+	defer release()
+	conf.ReadOnly = true
+	// Make the first refresh observe a change in the stored format.
+	stale := m.GetFormat()
+	stale.TrashDays++
+	base.setFormat(&stale)
+	m.OnReload(func(*Format) error {
+		close(started)
+		<-gate
+		return nil
+	})
+	require.NoError(t, m.NewSession(false))
+	select {
+	case <-started:
+	case <-time.After(5 * time.Second):
+		t.Fatal("reload did not start")
+	}
+	closed := make(chan error, 1)
+	go func() { closed <- m.CloseSession() }()
+	select {
+	case <-base.sessCtx.Done():
+	case <-time.After(5 * time.Second):
+		t.Fatal("session not closing")
+	}
+	select {
+	case <-closed:
+		t.Fatal("session closed during reload")
+	case <-time.After(50 * time.Millisecond):
+	}
+	release()
+	select {
+	case err := <-closed:
+		require.NoError(t, err)
+	case <-time.After(5 * time.Second):
+		t.Fatal("session did not drain")
 	}
 }
 

@@ -806,7 +806,7 @@ func (m *baseMeta) NewSession(record bool) error {
 	m.sessCtx = Background()
 	ctx := m.sessCtx
 	m.sesMu.Unlock()
-	go m.refresh(ctx)
+	m.sessWG.Go(func() { m.refresh(ctx) })
 
 	if err := m.en.cacheACLs(ctx); err != nil {
 		return err
@@ -869,23 +869,14 @@ func (m *baseMeta) startDeleteSliceTasks() {
 	if m.conf.MaxDeletes <= 0 || m.dslices != nil {
 		return
 	}
-	m.sessWG.Add(m.conf.MaxDeletes)
 	m.dSliceWG.Add(m.conf.MaxDeletes)
 	m.dslices = make(chan Slice, m.conf.MaxDeletes*10240)
 	for i := 0; i < m.conf.MaxDeletes; i++ {
 		go func(dslices chan Slice) {
-			defer m.sessWG.Done()
 			defer m.dSliceWG.Done()
-			for {
-				select {
-				case <-m.sessCtx.Done():
-					return
-				case s, ok := <-dslices:
-					if !ok {
-						return
-					}
-					m.deleteSlice_(s.Id, s.Size)
-				}
+			// Compactions may enqueue slices after session cancellation.
+			for s := range dslices {
+				m.deleteSlice_(s.Id, s.Size)
 			}
 		}(m.dslices)
 	}
@@ -963,14 +954,15 @@ func runReloadCbs(cbs []func(*Format) error, format *Format) (failed []func(*For
 }
 
 func (m *baseMeta) refresh(ctx Context) {
+	heartbeat := m.conf.Heartbeat
+	if heartbeat <= 0 {
+		heartbeat = 12 * time.Second
+	}
 	for {
-		if ctx.Canceled() {
+		select {
+		case <-ctx.Done():
 			return
-		}
-		if m.conf.Heartbeat > 0 {
-			utils.SleepWithJitter(m.conf.Heartbeat)
-		} else { // use default value
-			utils.SleepWithJitter(time.Second * 12)
+		case <-time.After(utils.JitterIt(heartbeat)):
 		}
 		m.sesMu.RLock()
 		if m.umounting || ctx.Canceled() {
@@ -3167,10 +3159,7 @@ func (m *baseMeta) deleteSlice(id uint64, size uint32) {
 		m.deleteSlice_(id, size)
 		return
 	}
-	select {
-	case <-m.sessCtx.Done():
-	case m.dslices <- Slice{Id: id, Size: size}:
-	}
+	m.dslices <- Slice{Id: id, Size: size}
 	m.dSliceMu.Unlock()
 }
 
