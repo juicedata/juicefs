@@ -22,12 +22,11 @@ import (
 	"path/filepath"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 
-	"github.com/stretchr/testify/require"
-
-	. "github.com/bytedance/mockey"
 	. "github.com/smartystreets/goconvey/convey"
+	"github.com/stretchr/testify/require"
 )
 
 func testConf() Config {
@@ -38,12 +37,14 @@ func testConf() Config {
 
 func TestNewCacheStore(t *testing.T) {
 	conf := testConf()
+	conf.CacheExpire = time.Hour
 	defer os.RemoveAll(conf.CacheDir)
 	s := newDiskCache(nil, conf.CacheDir, 1<<30, conf.CacheItems, 1, &conf, nil)
 	shutdownOnCleanup(t, s)
 	if s == nil {
 		t.Fatalf("Create new cache store failed")
 	}
+	require.Equal(t, conf.CacheExpire/2, s.stagedBlockCooldown)
 }
 
 func TestScanCached(t *testing.T) {
@@ -139,29 +140,34 @@ func TestCheckPath(t *testing.T) {
 }
 
 func TestCleanupFullDoesNotBlockLoad(t *testing.T) {
-	PatchConvey("test getDiskUsage", t, func() {
-		conf := defaultConf
-		conf.CacheEviction = EvictionNone
-		s := newTestCacheStore(t.TempDir()+"/", &conf, nil)
-		Mock(getDiskUsage).To(func(path string) (uint64, uint64, uint64, uint64) {
-			time.Sleep(time.Second * 10)
-			return 1, 1, 1, 1
-		}).Build()
+	conf := defaultConf
+	conf.CacheEviction = EvictionNone
+	s := newTestCacheStore(t.TempDir(), &conf, nil)
 
-		var wg sync.WaitGroup
-		wg.Add(1)
-		go func() {
-			s.Lock()
-			wg.Done()
-			s.cleanupFull()
-			s.Unlock()
-		}()
-
+	// Block curFreeRatio in checkErr until load has acquired the cache lock.
+	var wg sync.WaitGroup
+	s.opMu.Lock()
+	defer func() {
+		s.opMu.Unlock()
 		wg.Wait()
-		start := time.Now()
-		_, _ = s.load("1_1_1")
-		So(time.Since(start), ShouldBeLessThan, time.Second*3)
+	}()
+
+	s.Lock()
+	wg.Go(func() {
+		s.cleanupFull()
+		s.Unlock()
 	})
+	loaded := make(chan error, 1)
+	wg.Go(func() {
+		_, err := s.load("1_1_1")
+		loaded <- err
+	})
+	select {
+	case err := <-loaded:
+		require.ErrorIs(t, err, errNotCached)
+	case <-time.After(3 * time.Second):
+		t.Fatal("load blocked while cleanupFull was checking disk usage")
+	}
 }
 
 func TestAtimeNotLost(t *testing.T) {
@@ -364,31 +370,28 @@ func TestLruEviction(t *testing.T) {
 }
 
 func TestCooldownAtimeOnWriteFixedOnLoad(t *testing.T) {
-	dir := t.TempDir()
 	conf := defaultConf
-	conf.CacheExpire = time.Hour
 	conf.CacheEviction = EvictionNone
-	conf.CacheScanInterval = -1
-	m := new(cacheManagerMetrics)
-	m.initMetrics()
-	cache := newDiskCache(m, dir, 1<<30, 1000, 1, &conf, nil)
-	shutdownOnCleanup(t, cache)
-	cache.scanned = true
+	cache := newTestCacheStore(t.TempDir(), &conf, nil)
+	cache.m = new(cacheManagerMetrics)
+	cache.m.initMetrics()
+	cache.stagedBlockCooldown = 30 * time.Minute
 	key := "0_0_4"
 
-	PatchConvey("mock time.Now to avoid drift", t, func() {
-		fixedTime := time.Date(2025, 1, 28, 12, 0, 0, 0, time.UTC)
-		Mock(time.Now).Return(fixedTime).Build()
+	synctest.Test(t, func(t *testing.T) {
+		now := time.Now()
 		path, err := cache.stage(key, []byte("test"), 0)
 		require.NoError(t, err)
 		require.NotEmpty(t, path)
-		expectedCooldownAtime := uint32(fixedTime.Add(-conf.CacheExpire / 2).Unix())
+		expectedCooldownAtime := uint32(now.Add(-cache.stagedBlockCooldown).Unix())
 		require.Equal(t, expectedCooldownAtime, cache.keys.peekAtime(cache.getCacheKey(key)))
+
+		time.Sleep(time.Second)
 		rc, err := cache.load(key)
 		require.NoError(t, err)
 		require.NotNil(t, rc)
 		defer rc.Close()
-		require.Equal(t, uint32(fixedTime.Unix()), cache.keys.peekAtime(cache.getCacheKey(key)))
+		require.Equal(t, uint32(time.Now().Unix()), cache.keys.peekAtime(cache.getCacheKey(key)))
 	})
 }
 
@@ -399,6 +402,7 @@ func newTestCacheStore(dir string, conf *Config, uploader func(key, path string,
 		mode:      0600,
 		capacity:  1 << 30,
 		freeRatio: conf.FreeSpace,
+		checksum:  conf.CacheChecksum,
 		keys:      keyIndex,
 		pending:   make(chan pendingFile, 10),
 		pages:     make(map[string]*Page),
@@ -406,97 +410,36 @@ func newTestCacheStore(dir string, conf *Config, uploader func(key, path string,
 		opTs:      make(map[time.Duration]func() error),
 		scanned:   true,
 	}
-	c.state = newDCState(dcNormal, c)
+	c.state = newDCState(dcUnchanged, c)
 	return c
 }
 
-func TestUploadStagingToFreeCalculation(t *testing.T) {
-	PatchConvey("uploadStaging should only upload enough blocks to satisfy freeRatio", t, func() {
-		dir := t.TempDir()
-		conf := defaultConf
-		conf.FreeSpace = 0.10
-		conf.CacheEviction = EvictionNone
+func TestUploadStaging(t *testing.T) {
+	conf := defaultConf
+	conf.FreeSpace = 0.10
+	conf.CacheEviction = EvictionNone
 
-		var uploadedKeys []string
-		uploader := func(key, path string, force bool) bool {
-			uploadedKeys = append(uploadedKeys, key)
-			return true
-		}
+	for _, tc := range []struct {
+		name   string
+		br, fr float32
+		want   int
+	}{
+		{"low space", 0.05, 0.20, 1},  // 5000 bytes needed, each block frees 1000 + 4096.
+		{"low inodes", 0.20, 0.05, 2}, // 2 more free inodes needed out of 40.
+		{"enough space and inodes", 0.20, 0.20, 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var uploaded int
+			s := newTestCacheStore(t.TempDir(), &conf, func(key, path string, force bool) bool {
+				uploaded++
+				return true
+			})
+			for i := range 10 {
+				s.add(fmt.Sprintf("%d_0_1000", i), -1000, uint32(i*60))
+			}
 
-		s := newTestCacheStore(dir+"/", &conf, uploader)
-		for i := 0; i < 10; i++ {
-			key := fmt.Sprintf("chunks/0/0/%d_%d_1000", i, i)
-			k := s.getCacheKey(key)
-			s.keys.add(k, cacheItem{size: -1000, atime: uint32(time.Now().Unix()) - uint32(i*60)})
-		}
-
-		Mock(getDiskUsage).To(func(path string) (uint64, uint64, uint64, uint64) {
-			return 100000, 5000, 100000, 100000
-		}).Build()
-
-		s.uploadStaging()
-		uploaded := len(uploadedKeys)
-		require.LessOrEqual(t, uploaded, 5)
-		require.Greater(t, uploaded, 0, "should upload at least some blocks when disk is tight")
-	})
-}
-
-func TestUploadStagingInodeToFree(t *testing.T) {
-	PatchConvey("uploadStaging respects inode pressure", t, func() {
-		dir := t.TempDir()
-		conf := defaultConf
-		conf.FreeSpace = 0.10
-		conf.CacheEviction = EvictionNone
-
-		var uploadCount int
-		uploader := func(key, path string, force bool) bool {
-			uploadCount++
-			return true
-		}
-		s := newTestCacheStore(dir+"/", &conf, uploader)
-
-		for i := 0; i < 10; i++ {
-			key := fmt.Sprintf("chunks/0/0/%d_%d_1000", i, i)
-			k := s.getCacheKey(key)
-			s.keys.add(k, cacheItem{size: -1000, atime: uint32(time.Now().Unix()) - uint32(i*60)})
-		}
-
-		Mock(getDiskUsage).To(func(path string) (uint64, uint64, uint64, uint64) {
-			return 100000, 20000, 1000, 50
-		}).Build()
-		s.uploadStaging()
-		count := uploadCount
-		require.Greater(t, count, 0, "should upload blocks when inodes are tight")
-	})
-}
-
-func TestSpaceToFreeNoAction(t *testing.T) {
-	PatchConvey("uploadStaging does nothing when disk has enough space", t, func() {
-		dir := t.TempDir()
-		conf := defaultConf
-		conf.FreeSpace = 0.10
-		conf.CacheEviction = EvictionNone
-
-		var uploadCount int
-		uploader := func(key, path string, force bool) bool {
-			uploadCount++
-			return true
-		}
-
-		s := newTestCacheStore(dir+"/", &conf, uploader)
-
-		for i := 0; i < 5; i++ {
-			key := fmt.Sprintf("chunks/0/0/%d_%d_1000", i, i)
-			k := s.getCacheKey(key)
-			s.keys.add(k, cacheItem{size: -1000, atime: uint32(time.Now().Unix())})
-		}
-
-		// Mock: 20% free space, 20% free inodes - both above freeRatio (10%)
-		Mock(getDiskUsage).To(func(path string) (uint64, uint64, uint64, uint64) {
-			return 100000, 20000, 100000, 20000
-		}).Build()
-
-		s.uploadStaging()
-		require.Equal(t, 0, uploadCount, "should not upload when disk has enough free space and inodes")
-	})
+			s.uploadStaging(DiskFreeRatio{spaceCap: 100000, inodeCap: 40, br: tc.br, fr: tc.fr})
+			require.Equal(t, tc.want, uploaded)
+		})
+	}
 }
