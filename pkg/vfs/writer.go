@@ -359,10 +359,10 @@ func (f *fileWriter) Write(ctx meta.Context, off uint64, data []byte) syscall.Er
 	for f.totalSlices() >= 1000 {
 		time.Sleep(time.Millisecond)
 	}
-	if f.w.usedBufferSize() > f.w.bufferSize {
+	if used := f.w.usedBufferSize(); used > f.w.bufferSize && used-readBufferUsed.Load() >= f.w.bufferSize/2 {
 		// slow down
 		time.Sleep(time.Millisecond * 10)
-		for f.w.usedBufferSize() > f.w.bufferSize*2 {
+		for used = f.w.usedBufferSize(); used > f.w.bufferSize*2 && used-readBufferUsed.Load() >= f.w.bufferSize/2; used = f.w.usedBufferSize() {
 			time.Sleep(time.Millisecond * 100)
 		}
 	}
