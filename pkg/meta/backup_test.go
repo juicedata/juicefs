@@ -20,6 +20,7 @@ import (
 	"bytes"
 	"encoding/binary"
 	"errors"
+	"fmt"
 	"io"
 	"os"
 	"path/filepath"
@@ -584,5 +585,117 @@ func TestLoadMetaV2TrashDisabledAndSustainedDedup(t *testing.T) {
 			checkBackupQuota(t, m, UserQuotaType, 10, 6*4096, 4)
 			checkBackupQuota(t, m, GroupQuotaType, 20, 6*4096, 4)
 		})
+	}
+}
+
+func TestLoadMetaV2OnlineDumpUsage(t *testing.T) {
+	const batch = 4096 // DirBatchNum["db"] on SQLite
+	var data bytes.Buffer
+	bak := newBakFormat()
+	bak.Footer.Msg.Source = pb.Footer_SQL
+	write := func(msg proto.Message) {
+		t.Helper()
+		require.NoError(t, bak.writeSegment(&data, newBakSegment(msg)))
+	}
+	node := func(id uint64, typ uint8, links uint32, length uint64) *pb.Node {
+		a := Attr{Typ: typ, Nlink: links, Length: length, Uid: 10, Gid: 20}
+		return &pb.Node{Inode: id, Data: a.Marshal()}
+	}
+	// Other clients keep changing the volume while a multi-threaded dump runs.
+	// The first page of the root holds an edge whose node was not dumped, and
+	// a directory with a file sorts after that page.
+	const missing, sub, child, unlinked, linked = 2, 3, 4, 5, 6
+	nodes := []*pb.Node{
+		node(1, TypeDirectory, 3, 4096), node(sub, TypeDirectory, 2, 4096), node(child, TypeFile, 1, 4097),
+		// Both inodes are sustained and were saved with Nlink == 1. The edge
+		// of the first one was removed before edges were dumped.
+		node(unlinked, TypeFile, 1, 8192), node(linked, TypeFile, 1, 4096),
+	}
+	edges := []*pb.Edge{
+		{Parent: 1, Inode: missing, Type: TypeFile, Name: []byte("a")},
+		{Parent: 1, Inode: linked, Type: TypeFile, Name: []byte("b")},
+		{Parent: 1, Inode: sub, Type: TypeDirectory, Name: []byte("z")},
+		{Parent: sub, Inode: child, Type: TypeFile, Name: []byte("child")},
+	}
+	for i := 0; i < batch; i++ {
+		ino := uint64(100 + i)
+		nodes = append(nodes, node(ino, TypeFile, 1, 1))
+		edges = append(edges, &pb.Edge{Parent: 1, Inode: ino, Type: TypeFile, Name: []byte(fmt.Sprintf("f%05d", i))})
+	}
+	write(&pb.Batch{
+		Quotas:      []*pb.Quota{{Type: DirQuotaType, Key: 1, MaxSpace: 1 << 20, MaxInodes: 100}},
+		UserQuotas:  []*pb.Quota{{Type: UserQuotaType, Key: 10, MaxSpace: 1 << 20, MaxInodes: 100}},
+		GroupQuotas: []*pb.Quota{{Type: GroupQuotaType, Key: 20, MaxSpace: 1 << 20, MaxInodes: 100}},
+	})
+	write(&pb.Batch{Nodes: nodes})
+	write(&pb.Batch{Edges: edges})
+	write(&pb.Batch{Sustained: []*pb.Sustained{{Sid: 2, Inodes: []uint64{missing, unlinked, linked}}}})
+	write(&pb.Format{Data: []byte(`{"DirStats":true,"UserGroupQuota":true}`)})
+	require.NoError(t, bak.writeFooter(&data))
+
+	for _, engine := range []string{"sqlite3", "badger", "redis"} {
+		t.Run(engine, func(t *testing.T) {
+			m := newBackupTestMeta(t, engine)
+			require.NoError(t, m.LoadMetaV2(Background(), bytes.NewReader(data.Bytes()), &LoadOption{Threads: 2}))
+			const n = int64(batch)
+			checkBackupStat(t, m, RootInode, dirStat{length: n + 4096, space: (n + 2) * 4096, inodes: n + 2})
+			checkBackupStat(t, m, sub, dirStat{length: 4097, space: 2 * 4096, inodes: 1})
+			checkBackupQuota(t, m, DirQuotaType, 1, (n+4)*4096, n+3)
+			// The unlinked inode adds two blocks and the linked one is not charged again.
+			checkBackupQuota(t, m, UserQuotaType, 10, (n+6)*4096, n+4)
+			checkBackupQuota(t, m, GroupQuotaType, 20, (n+6)*4096, n+4)
+			// The missing node has no known owner.
+			q, err := m.getBase().en.doGetQuota(Background(), UserQuotaType, 0)
+			require.NoError(t, err)
+			require.Nil(t, q)
+		})
+	}
+}
+
+func TestLoadMetaV2MatchesLiveOwnerUsage(t *testing.T) {
+	ctx := Background()
+	owner := NewContext(0, 10, []uint32{20})
+	check := func(m Meta) error {
+		return m.HandleQuota(ctx, QuotaCheck, "", UserQuotaType, make(map[string]*Quota), false, false, false)
+	}
+	for _, engine := range []string{"sqlite3", "badger"} {
+		for _, tc := range []struct {
+			name string
+			typ  uint8
+		}{{"file", TypeFile}, {"symlink", TypeSymlink}, {"fifo", TypeFIFO}} {
+			t.Run(engine+"/"+tc.name, func(t *testing.T) {
+				src := newBackupTestMeta(t, engine)
+				require.NoError(t, src.Init(&Format{Name: "test", DirStats: true, UserGroupQuota: true}, true))
+				_, err := src.Load(false)
+				require.NoError(t, err)
+				for typ, key := range map[uint32]uint64{UserQuotaType: 10, GroupQuotaType: 20} {
+					_, err := src.getBase().en.doSetQuota(ctx, typ, key, &Quota{MaxSpace: 1 << 20, MaxInodes: 100})
+					require.NoError(t, err)
+				}
+				src.getBase().loadQuotas()
+				var ino Ino
+				require.Zero(t, src.Mknod(owner, 1, "entry", tc.typ, 0644, 0, 0, "target", &ino, nil))
+				src.getBase().doFlushQuotas()
+				var data bytes.Buffer
+				require.NoError(t, src.DumpMetaV2(ctx, &data, &DumpOption{Threads: 1}))
+				for _, dstEngine := range []string{engine, "redis"} {
+					t.Run(dstEngine, func(t *testing.T) {
+						dst := newBackupTestMeta(t, dstEngine)
+						require.NoError(t, dst.LoadMetaV2(ctx, bytes.NewReader(data.Bytes()), &LoadOption{Threads: 2}))
+						_, err := dst.Load(false)
+						require.NoError(t, err)
+						for _, m := range []Meta{src, dst} {
+							checkBackupQuota(t, m, UserQuotaType, 10, 4096, 1)
+							checkBackupQuota(t, m, GroupQuotaType, 20, 4096, 1)
+						}
+						// A restore must not change the verdict of quota check.
+						require.Equal(t, check(src), check(dst))
+						if tc.typ == TypeFile {
+							require.NoError(t, check(dst))
+						}
+					})
+				}
+			})
+		}
 	}
 }

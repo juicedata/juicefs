@@ -861,6 +861,10 @@ func (u *backupUsage) rebuild(ctx Context, en engine) error {
 		}
 		err := scanBackupDir(ctx, en, ino, func(e *Entry) error {
 			a := e.Attr
+			if !a.Full {
+				return nil // SQL omits edges without a node, other engines return them
+			}
+			delete(u.sustained, e.Inode)
 			var length uint64
 			if a.Typ == TypeFile {
 				length = a.Length
@@ -912,13 +916,15 @@ func (u *backupUsage) rebuild(ctx Context, en engine) error {
 		}
 	}
 	if owners {
+		// Only inodes without a visited entry are left. Their Nlink can still be
+		// positive if they were unlinked while an online dump was running.
 		var attr Attr
 		for ino := range u.sustained {
 			if err := ctx.Err(); err != nil {
 				return err
 			}
 			st := en.doGetAttr(ctx, ino, &attr)
-			if st == syscall.ENOENT || (st == 0 && attr.Nlink > 0) {
+			if st == syscall.ENOENT {
 				continue
 			}
 			if st != 0 {
