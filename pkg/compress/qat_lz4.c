@@ -49,6 +49,10 @@
 
 #include "qat_lz4.h"
 
+/* qatlib 24.02 (Ubuntu 24.04) exports these without declaring them in qae_mem.h. */
+int32_t qaeMemInit(void);
+void qaeMemDestroy(void);
+
 /* qatlib is dlopen()ed, so the binary also runs on hosts without it. */
 #define QAT_FUNCS(X)                                                                           \
     X(qaeMemInit) X(qaeMemAllocNUMA) X(qaeVirtToPhysNUMA) X(icp_sal_userStartMultiProcess)     \
@@ -324,6 +328,10 @@ int qlz4_init(int level, int want_decomp)
             cpaDcStartInstance(qi->h, 0, NULL) != CPA_STATUS_SUCCESS)
             continue;
         qi->sess = make_session(qi, level);
+        if (!qi->sess && d == 1 && used[0] < cap[0]) {
+            qi->decomp = d = 0;
+            qi->sess = make_session(qi, level);
+        }
         qi->src = alloc_bl(qi->h, qi->node, QLZ4_BUF_SZ);
         qi->dst = alloc_bl(qi->h, qi->node, QLZ4_BUF_SZ);
         if (!qi->sess || !qi->src || !qi->dst) {
@@ -561,10 +569,11 @@ static void failed(struct qinst *qi)
         retire(qi, "16 consecutive errors");
 }
 
-/* Device faults, as opposed to input QAT cannot handle. */
+/* Device faults, as opposed to input QAT cannot handle; -27 is CPA_DC_ACCEL_PARITY_ERR, missing from older qatlib headers. */
 static int hw_fault(CpaDcReqStatus s)
 {
-    return s == CPA_DC_FATALERR || s == CPA_DC_MAX_RESUBITERR || s == CPA_DC_WDOG_TIMER_ERR || s == CPA_DC_EP_HARDWARE_ERR;
+    return s == CPA_DC_FATALERR || s == CPA_DC_MAX_RESUBITERR || s == CPA_DC_WDOG_TIMER_ERR || s == CPA_DC_EP_HARDWARE_ERR ||
+           (int)s == -27;
 }
 
 /* Submit on qi (lock held) and poll until the callback fires or the timeout. */

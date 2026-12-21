@@ -193,7 +193,8 @@ func qatLZ4Decompress(dst, src []byte) (int, bool) {
 		qatDecompSkipped.Add(1)
 		return 0, false
 	}
-	if qatDecompSW.Load() {
+	recheck := qatDecompSW.Load()
+	if recheck {
 		if qatDecompLeft.Add(-1) > 0 {
 			qatDecompSkipped.Add(1)
 			return 0, false
@@ -205,7 +206,6 @@ func qatLZ4Decompress(dst, src []byte) (int, bool) {
 			qatDecompSkipped.Add(1)
 			return 0, false
 		}
-		qatDecompSW.Store(false)
 	}
 	n := int(C.qlz4_decompress(unsafe.Pointer(&src[0]), C.int(len(src)), unsafe.Pointer(&dst[0]), C.int(len(dst))))
 	if n == C.QLZ4_BUSY {
@@ -214,9 +214,16 @@ func qatLZ4Decompress(dst, src []byte) (int, bool) {
 		if C.qlz4_decomp_live() == 0 && qatDecomp.Swap(false) {
 			logger.Warnf("QAT LZ4: no usable QAT decompression instance left, using software LZ4")
 		}
-		qatDecompGap.Store(1)
-		qatDecompLeft.Store(1)
+		// the prefix scan can miss far offsets later in a block: keep backing off until QAT succeeds
+		gap := int32(1)
+		if recheck {
+			gap = min(2*qatDecompGap.Load(), qatRecheckMax)
+		}
+		qatDecompGap.Store(gap)
+		qatDecompLeft.Store(gap)
 		qatDecompSW.Store(true)
+	} else if recheck {
+		qatDecompSW.Store(false)
 	}
 	// JuiceFS decodes whole blocks into exact-size buffers; anything else is redone in software.
 	return n, n == len(dst)

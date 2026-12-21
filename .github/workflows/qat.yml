@@ -1,0 +1,49 @@
+name: "qat"
+
+on:
+  push:
+    branches:
+      - 'main'
+      - 'release-*'
+    paths:
+      - 'pkg/compress/**'
+      - '.github/workflows/qat.yml'
+  pull_request:
+    branches:
+      - 'main'
+      - 'release-*'
+    paths:
+      - 'pkg/compress/**'
+      - '.github/workflows/qat.yml'
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-pr-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  qat:
+    # Builds the qat-tagged code against qatlib headers; tests that need a QAT device skip themselves.
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v3
+        with:
+          fetch-depth: 1
+
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+
+      - name: Install qatlib headers
+        run: sudo apt-get update && sudo apt-get install -y libqat-dev libusdm-dev
+
+      - name: Build
+        run: make juicefs.qat
+
+      - name: Test
+        run: |
+          go vet -tags qat ./pkg/compress
+          go test -tags qat -count=1 -v ./pkg/compress
