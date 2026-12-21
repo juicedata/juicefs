@@ -538,7 +538,31 @@ func TestEtcd(t *testing.T) { //skip mutate
 	if err != nil {
 		t.Fatal(err)
 	}
+	defer c.close()
 	testTKV(t, c)
+
+	// Change the final key after reading the first page. A MaxModRev
+	// filter would lose it, while an unpinned read would return the update.
+	last := []byte("Key_999_99")
+	count := 0
+	err = c.scan([]byte("Key_"), func(k, v []byte) bool {
+		if count == 0 {
+			if err := c.txn(Background(), func(tx *kvTxn) error {
+				tx.set(last, []byte("changed"))
+				return nil
+			}, 0); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if bytes.Equal(k, last) && string(v) != "Value_999_99" {
+			t.Fatalf("scan mixed revisions: %s", v)
+		}
+		count++
+		return true
+	})
+	if err != nil || count != 100000 {
+		t.Fatalf("snapshot scan: got %d keys, err %v", count, err)
+	}
 }
 
 func TestMemKV(t *testing.T) {

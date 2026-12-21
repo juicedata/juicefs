@@ -277,7 +277,11 @@ func (m *redisMeta) dumpDelFiles(ctx Context, opt *DumpOption, ch chan<- *dumped
 }
 
 func (m *redisMeta) scanDelayedSlices(ctx Context, visit delayedSliceVisitor) error {
+	seen := make(map[uint64]int64)
 	return m.hscan(ctx, m.delSlices(), func(fields []string) error {
+		if len(fields)%2 != 0 {
+			return fmt.Errorf("invalid delayed slice HSCAN response")
+		}
 		for i := 0; i < len(fields); i += 2 {
 			key, ts, ok := strings.Cut(fields[i], "_")
 			id, idErr := strconv.ParseUint(key, 10, 64)
@@ -285,6 +289,14 @@ func (m *redisMeta) scanDelayedSlices(ctx Context, visit delayedSliceVisitor) er
 			if !ok || idErr != nil || tsErr != nil {
 				return fmt.Errorf("invalid delayed slice key %q", fields[i])
 			}
+			// HSCAN can return the same field on multiple pages.
+			if prev, ok := seen[id]; ok {
+				if prev != deleted {
+					return fmt.Errorf("conflicting timestamps for delayed slice %d", id)
+				}
+				continue
+			}
+			seen[id] = deleted
 			if err := visit(&pb.DelayedSlice{Id: id, Deleted: deleted, Slices: []byte(fields[i+1])}); err != nil {
 				return err
 			}

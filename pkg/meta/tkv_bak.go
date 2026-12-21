@@ -384,21 +384,36 @@ func (m *kvMeta) dumpDelFiles(ctx Context, opt *DumpOption, ch chan<- *dumpedRes
 }
 
 func (m *kvMeta) scanDelayedSlices(ctx Context, visit delayedSliceVisitor) error {
-	// Use the same snapshot as the chunks. Do not retry a partially streamed scan.
+	prefix := m.fmtKey("L")
+	var visitErr error
+	handle := func(k, v []byte) bool {
+		if len(k) != 17 {
+			visitErr = fmt.Errorf("invalid delayed slice key length %d", len(k))
+			return false
+		}
+		b := utils.ReadBuffer(k[1:])
+		deleted := int64(b.Get64())
+		visitErr = visit(&pb.DelayedSlice{Id: b.Get64(), Deleted: deleted, Slices: bytes.Clone(v)})
+		return visitErr == nil
+	}
+	if m.client.name() == "etcd" {
+		// The transactional scan would materialize the whole range.
+		if err := m.client.scan(prefix, handle); err != nil {
+			return err
+		}
+		return visitErr
+	}
+	// FoundationDB can replay the callback after a range read fails.
+	begin, end := prefix, nextKey(prefix)
 	return m.client.txn(ctx, func(tx *kvTxn) error {
-		var err error
-		prefix := m.fmtKey("L")
-		tx.scan(prefix, nextKey(prefix), false, func(k, v []byte) bool {
-			if len(k) != 17 {
-				err = fmt.Errorf("invalid delayed slice key length %d", len(k))
+		tx.scan(begin, end, false, func(k, v []byte) bool {
+			if !handle(k, v) {
 				return false
 			}
-			b := utils.ReadBuffer(k[1:])
-			deleted := int64(b.Get64())
-			err = visit(&pb.DelayedSlice{Id: b.Get64(), Deleted: deleted, Slices: bytes.Clone(v)})
-			return err == nil
+			begin = nextKey(k)
+			return true
 		})
-		return err
+		return visitErr
 	}, 0)
 }
 

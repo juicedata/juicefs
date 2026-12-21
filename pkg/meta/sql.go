@@ -5164,7 +5164,8 @@ func (m *dbMeta) DumpMeta(w io.Writer, root Ino, threads int, keepSecret, fast, 
 	defer progress.Done()
 	var tree, trash *DumpedEntry
 	root = m.checkRoot(root)
-	return m.roTxn(Background(), func(s *xorm.Session) error {
+	// Retrying after streaming the header would append a second document.
+	return m.roTxn(Background().WithValue(txMaxRetryKey{}, 1), func(s *xorm.Session) error {
 		var lastChangelog int64
 		var changeLogs []*DumpedChangeLog
 		if m.getFormat().ChangeLog {
@@ -5339,11 +5340,11 @@ func (m *dbMeta) DumpMeta(w io.Writer, root Ino, threads int, keepSecret, fast, 
 			dm.Setting.SessionToken = "removed"
 			logger.Warnf("Session token is removed for the sake of safety")
 		}
-		bw, err := dm.writeJsonWithOutTree(w)
+		useTotal := root == RootInode && !skipTrash
+		bw, err := m.writeJSONHeader(Background().WithValue(txSessionKey{}, s), w, &dm, useTotal)
 		if err != nil {
 			return err
 		}
-		useTotal := root == RootInode && !skipTrash
 		bar := progress.AddCountBar("Dumped entries", 1) // with root
 		if useTotal {
 			totalBean := &counter{Name: "totalInodes"}
@@ -5387,7 +5388,7 @@ func (m *dbMeta) DumpMeta(w io.Writer, root Ino, threads int, keepSecret, fast, 
 				}
 			}
 		}
-		return m.finishJSONDump(Background().WithValue(txSessionKey{}, s), bw, useTotal)
+		return finishJSONDump(bw)
 	})
 }
 

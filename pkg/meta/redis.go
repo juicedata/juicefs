@@ -5213,14 +5213,14 @@ func (m *redisMeta) DumpMeta(w io.Writer, root Ino, threads int, keepSecret, fas
 		dm.Setting.SessionToken = "removed"
 		logger.Warnf("Session token is removed for the sake of safety")
 	}
-	bw, err := dm.writeJsonWithOutTree(w)
+	useTotal := root == RootInode && !skipTrash
+	bw, err := m.writeJSONHeader(ctx, w, dm, useTotal)
 	if err != nil {
 		return err
 	}
 	progress := utils.NewProgress(false)
 	defer progress.Done()
 	bar := progress.AddCountBar("Dumped entries", 1) // with root
-	useTotal := root == RootInode && !skipTrash
 	if useTotal {
 		bar.SetTotal(dm.Counters.UsedInodes)
 	}
@@ -5264,7 +5264,7 @@ func (m *redisMeta) DumpMeta(w io.Writer, root Ino, threads int, keepSecret, fas
 			return err
 		}
 	}
-	return m.finishJSONDump(ctx, bw, useTotal)
+	return finishJSONDump(bw)
 }
 
 func (m *redisMeta) loadEntry(e *DumpedEntry, p redis.Pipeliner, tryExec func(), aclMaxId *uint32) {

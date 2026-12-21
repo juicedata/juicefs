@@ -18,6 +18,7 @@ package meta
 
 import (
 	"bytes"
+	"context"
 	"encoding/binary"
 	"encoding/json"
 	"errors"
@@ -30,6 +31,7 @@ import (
 	"time"
 
 	"github.com/juicedata/juicefs/pkg/meta/pb"
+	"github.com/redis/go-redis/v9"
 	"github.com/stretchr/testify/require"
 	"google.golang.org/protobuf/proto"
 )
@@ -134,8 +136,14 @@ func TestDelayedSlicesRoundTrip(t *testing.T) {
 				} else {
 					require.NoError(t, src.DumpMeta(&buf, RootInode, 1, true, false, true))
 					require.NotContains(t, buf.String(), "DelayedSlices")
+					require.Contains(t, buf.String(), `"Counters":`)
 					buf.Reset()
 					require.NoError(t, src.DumpMeta(&buf, RootInode, 1, true, false, false))
+					// Legacy loaders must fail their mandatory Counters check.
+					var legacy DumpedMeta
+					require.NoError(t, json.Unmarshal(buf.Bytes(), &legacy))
+					require.ErrorContains(t, legacy.validate(), "missing 'Counters'")
+					require.NotNil(t, legacy.CountersV2)
 				}
 
 				dst := newBackupTestMeta(t, driver)
@@ -166,6 +174,80 @@ func TestDelayedSlicesRoundTrip(t *testing.T) {
 	}
 }
 
+type repeatedDelayedScan struct {
+	redis.UniversalClient
+}
+
+func (repeatedDelayedScan) HScan(_ context.Context, _ string, cursor uint64, _ string, _ int64) *redis.ScanCmd {
+	if cursor == 0 {
+		return redis.NewScanCmdResult([]string{"1_10", "a"}, 1, nil)
+	}
+	return redis.NewScanCmdResult([]string{"1_10", "a", "2_20", "b"}, 0, nil)
+}
+
+func TestDelayedRedisRepeatedField(t *testing.T) {
+	m := &redisMeta{rdb: repeatedDelayedScan{}}
+	var ids []uint64
+	require.NoError(t, m.scanDelayedSlices(Background(), func(d *pb.DelayedSlice) error {
+		ids = append(ids, d.Id)
+		return nil
+	}))
+	require.Equal(t, []uint64{1, 2}, ids)
+}
+
+type replayDelayedClient struct{ tkvClient }
+
+func (c replayDelayedClient) txn(ctx context.Context, f func(*kvTxn) error, retry int) error {
+	// Simulate a FoundationDB retry after the visitor received rows.
+	if err := c.tkvClient.txn(ctx, f, retry); err != nil {
+		return err
+	}
+	return c.tkvClient.txn(ctx, f, retry)
+}
+
+func TestDelayedScanReplay(t *testing.T) {
+	m := newBackupTestMeta(t, "badger").(*kvMeta)
+	ctx := Background()
+	require.NoError(t, m.client.txn(ctx, func(tx *kvTxn) error {
+		tx.set(m.delSliceKey(1, 255), m.encodeDelayedSlice(1, 10))
+		tx.set(m.delSliceKey(1, 256), m.encodeDelayedSlice(2, 10))
+		return nil
+	}, 0))
+	scanner := &kvMeta{client: replayDelayedClient{m.client}}
+	var ids []uint64
+	require.NoError(t, scanner.scanDelayedSlices(ctx, func(d *pb.DelayedSlice) error {
+		ids = append(ids, d.Id)
+		return nil
+	}))
+	require.Equal(t, []uint64{255, 256}, ids)
+}
+
+type lockedDumpWriter struct{ calls int }
+
+func (w *lockedDumpWriter) Write(p []byte) (int, error) {
+	w.calls++
+	if w.calls == 1 {
+		return 0, errors.New("database is locked")
+	}
+	return len(p), nil
+}
+
+func TestDelayedSQLNoReplay(t *testing.T) {
+	m := newBackupTestMeta(t, "sqlite3").(*dbMeta)
+	require.NoError(t, m.Init(testFormat(), false))
+	require.NoError(t, m.loadDelayedSlices([]*pb.DelayedSlice{{Id: 12, Deleted: 1, Slices: m.encodeDelayedSlice(9, 4096)}}))
+	w := &lockedDumpWriter{}
+	require.ErrorContains(t, m.DumpMeta(w, RootInode, 1, true, false, false), "database is locked")
+	require.Equal(t, 1, w.calls)
+	calls := 0
+	err := m.scanDelayedSlices(Background().WithValue(txMaxRetryKey{}, 3), func(*pb.DelayedSlice) error {
+		calls++
+		return errors.New("database is locked")
+	})
+	require.ErrorContains(t, err, "database is locked")
+	require.Equal(t, 1, calls)
+}
+
 func TestDelayedSliceValidation(t *testing.T) {
 	m := &baseMeta{}
 	ref := m.encodeDelayedSlice(9, 4096)
@@ -182,6 +264,10 @@ func TestDelayedSliceValidation(t *testing.T) {
 		r := bytes.NewBufferString(fmt.Sprintf("{\"Counters\":{},\"DelayedSlices\":%s}", data))
 		_, cs, _, refs, err := m.loadEntries(r, nil, nil, func(uint64, int64, []byte) {})
 		return cs, refs, err
+	}
+	for _, input := range []string{`{"CountersV2":{}}`, `{"Counters":{},"CountersV2":{}}`, `{"Counters":{}`, `{"Counters":null}`} {
+		_, _, _, _, err := m.loadEntries(strings.NewReader(input), nil, nil, nil)
+		require.Error(t, err, input)
 	}
 	for _, d := range bad {
 		var buf bytes.Buffer

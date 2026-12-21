@@ -4308,11 +4308,11 @@ func (m *kvMeta) DumpMeta(w io.Writer, root Ino, threads int, keepSecret, fast, 
 		dm.Setting.SessionToken = "removed"
 		logger.Warnf("Session token is removed for the sake of safety")
 	}
-	bw, err := dm.writeJsonWithOutTree(w)
+	useTotal := root == RootInode && !skipTrash
+	bw, err := m.writeJSONHeader(ctx, w, &dm, useTotal)
 	if err != nil {
 		return err
 	}
-	useTotal := root == RootInode && !skipTrash
 	bar := progress.AddCountBar("Dumped entries", 1) // with root
 	if useTotal {
 		bar.SetTotal(inodeTotal)
@@ -4354,7 +4354,7 @@ func (m *kvMeta) DumpMeta(w io.Writer, root Ino, threads int, keepSecret, fast, 
 			}
 		}
 	}
-	return m.finishJSONDump(ctx, bw, useTotal)
+	return finishJSONDump(bw)
 }
 
 type pair struct {

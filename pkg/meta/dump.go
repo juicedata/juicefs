@@ -370,7 +370,8 @@ func prefetchDumpEntries(entries []*DumpedEntry, threads, batch int, fetch func(
 
 type DumpedMeta struct {
 	Setting     Format
-	Counters    *DumpedCounters
+	Counters    *DumpedCounters `json:",omitempty"`
+	CountersV2  *DumpedCounters `json:",omitempty"`
 	Sustained   []*DumpedSustained
 	DelFiles    []*DumpedDelFile
 	Quotas      map[Ino]*DumpedQuota    `json:",omitempty"`
@@ -388,32 +389,22 @@ func (dm *DumpedMeta) validate() error {
 	return nil
 }
 
-func (dm *DumpedMeta) writeJsonWithOutTree(w io.Writer) (*bufio.Writer, error) {
+// Put retained records before the trees. Legacy readers require "Counters";
+// use a distinct key so they cannot silently discard the new array.
+func (m *baseMeta) writeJSONHeader(ctx Context, w io.Writer, dm *DumpedMeta, includeTrash bool) (*bufio.Writer, error) {
 	if dm.FSTree != nil || dm.Trash != nil {
 		return nil, fmt.Errorf("invalid dumped meta")
 	}
-	data, err := json.MarshalIndent(dm, "", jsonIndent)
-	if err != nil {
-		return nil, err
-	}
 	bw := bufio.NewWriterSize(w, jsonWriteSize)
-	if _, err = bw.Write(append(data[:len(data)-2], ',')); err != nil { // delete \n}
-		return nil, err
-	}
-	return bw, nil
-}
-
-// Stream delayed references after the trees; partial dumps do not own them.
-func (m *baseMeta) finishJSONDump(ctx Context, bw *bufio.Writer, includeTrash bool) error {
+	started := false
 	if includeTrash {
-		started := false
 		err := m.en.scanDelayedSlices(ctx, func(d *pb.DelayedSlice) error {
 			if err := checkDelayedSlice(d); err != nil {
 				return err
 			}
 			sep := ",\n    "
 			if !started {
-				sep = ",\n  \"DelayedSlices\": [\n    "
+				sep = "{\n  \"DelayedSlices\": [\n    "
 				started = true
 			}
 			data, err := json.Marshal(d)
@@ -427,14 +418,30 @@ func (m *baseMeta) finishJSONDump(ctx Context, bw *bufio.Writer, includeTrash bo
 			return err
 		})
 		if err != nil {
-			return err
-		}
-		if started {
-			if _, err := bw.WriteString("\n  ]"); err != nil {
-				return err
-			}
+			return nil, err
 		}
 	}
+	header := *dm
+	if started {
+		header.CountersV2, header.Counters = header.Counters, nil
+	}
+	data, err := json.MarshalIndent(&header, "", jsonIndent)
+	if err != nil {
+		return nil, err
+	}
+	if started {
+		if _, err = bw.WriteString("\n  ],"); err != nil {
+			return nil, err
+		}
+		data = data[1:] // already wrote {
+	}
+	if _, err = bw.Write(append(data[:len(data)-2], ',')); err != nil { // delete \n}
+		return nil, err
+	}
+	return bw, nil
+}
+
+func finishJSONDump(bw *bufio.Writer) error {
 	if _, err := bw.WriteString("\n}\n"); err != nil {
 		return err
 	}
@@ -596,6 +603,7 @@ func (m *baseMeta) loadEntries(r io.Reader, load func(*DumpedEntry), addChunk fu
 	parents = make(map[Ino][]Ino)
 	refs = make(map[chunkKey]int64)
 	seenDelayed := make(map[uint64]bool)
+	var extended bool
 	var name json.Token
 	for dec.More() {
 		name, err = dec.Token()
@@ -608,8 +616,13 @@ func (m *baseMeta) loadEntries(r io.Reader, load func(*DumpedEntry), addChunk fu
 			if err = dec.Decode(&dm.Setting); err == nil {
 				_, err = json.MarshalIndent(dm.Setting, "", "")
 			}
-		case "Counters":
-			if err = dec.Decode(&dm.Counters); err == nil {
+		case "Counters", "CountersV2":
+			if dm.Counters != nil {
+				err = errors.New("duplicate counters")
+				return
+			}
+			extended = name == "CountersV2"
+			if err = dec.Decode(&dm.Counters); err == nil && dm.Counters != nil {
 				bar.SetTotal(dm.Counters.UsedInodes) // TODO
 			}
 		case "Sustained":
@@ -665,8 +678,14 @@ func (m *baseMeta) loadEntries(r io.Reader, load func(*DumpedEntry), addChunk fu
 			return
 		}
 	}
-	_, _ = dec.Token() // }
+	if _, err = dec.Token(); err != nil {
+		return
+	}
 	progress.Done()
+	if extended && len(seenDelayed) == 0 {
+		err = errors.New("missing delayed slices for CountersV2")
+		return
+	}
 
 	if err = dm.validate(); err != nil {
 		return

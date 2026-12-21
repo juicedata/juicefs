@@ -381,7 +381,8 @@ func (m *dbMeta) dumpDelFiles(ctx Context, opt *DumpOption, ch chan<- *dumpedRes
 }
 
 func (m *dbMeta) scanDelayedSlices(ctx Context, visit delayedSliceVisitor) error {
-	return m.execTxn(ctx, func(s *xorm.Session) error {
+	// A retry cannot retract rows already emitted by visit.
+	return m.execTxn(ctx.WithValue(txMaxRetryKey{}, 1), func(s *xorm.Session) error {
 		if ok, err := s.IsTableExist(&delslices{}); err != nil || !ok {
 			return err
 		}

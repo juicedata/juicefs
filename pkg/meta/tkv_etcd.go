@@ -251,39 +251,28 @@ func (c *etcdClient) txn(ctx context.Context, f func(*kvTxn) error, retry int) (
 var conflicted = errors.New("conflicted transaction")
 
 func (c *etcdClient) scan(prefix []byte, handler func(key []byte, value []byte) bool) error {
-	var start = prefix
-	var end = string(nextKey(prefix))
-	resp, err := c.client.Get(context.Background(), "anything")
-	if err != nil {
-		return err
-	}
-	currentRev := resp.Header.Revision
-	var following bool
+	start, end := string(prefix), string(nextKey(prefix))
+	var rev int64
 	for {
-		resp, err := c.client.Get(context.Background(),
-			string(start),
-			etcd.WithRange(end),
-			etcd.WithLimit(1024),
-			etcd.WithMaxModRev(currentRev),
-			etcd.WithSerializable())
+		resp, err := c.kv.Get(context.Background(), start,
+			etcd.WithRange(end), etcd.WithLimit(512), etcd.WithRev(rev))
 		if err != nil {
-			return fmt.Errorf("get start %v: %s", string(start), err)
+			return fmt.Errorf("get start %q: %w", start, err)
 		}
-		if following && len(resp.Kvs) > 0 {
-			resp.Kvs = resp.Kvs[1:]
-		}
-		if len(resp.Kvs) == 0 {
-			break
+		// MaxModRev would omit keys updated or deleted after the first page.
+		if rev == 0 {
+			rev = resp.Header.Revision
 		}
 		for _, kv := range resp.Kvs {
 			if !handler(kv.Key, kv.Value) {
 				return nil
 			}
 		}
-		start = resp.Kvs[len(resp.Kvs)-1].Key
-		following = true
+		if !resp.More || len(resp.Kvs) == 0 {
+			return nil
+		}
+		start = string(resp.Kvs[len(resp.Kvs)-1].Key) + "\x00"
 	}
-	return nil
 }
 
 func (c *etcdClient) reset(prefix []byte) error {

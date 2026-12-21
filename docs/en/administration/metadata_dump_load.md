@@ -34,7 +34,7 @@ JuiceFS supports two formats for metadata backup: JSON and binary. The binary fo
 
 Full dumps preserve the references and deletion times of old slices retained after compaction. Binary dumps use an optional `delayedSlice` segment and JSON dumps use a `DelayedSlices` array. JSON dumps with `--subdir` or `--skip-trash` omit these records.
 
-**Restore with a client that understands these records.** Older clients such as v1.4.2 reject the new binary segment but can silently ignore the JSON array. New clients can read older backups. To recover references missing from a backup, export again while the source still retains them. If metadata copies share objects, keep restored copies read-only and avoid deleting objects another copy still needs.
+**Restore with a client that understands these records.** When delayed references are present, JSON dumps use `CountersV2` in place of `Counters`. Older clients such as v1.4.2 reject these dumps with a missing `Counters` error and reject the new binary segment. Dumps without delayed references retain the previous format. New clients can read older backups. To recover references missing from a backup, export again while the source still retains them. If metadata copies share objects, keep restored copies read-only and avoid deleting objects another copy still needs.
 
 ### Manual backup {#backup-manually}
 
