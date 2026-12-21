@@ -22,7 +22,11 @@ import (
 	"testing"
 	"unsafe"
 
+	"github.com/juicedata/juicefs/pkg/chunk"
 	"github.com/juicedata/juicefs/pkg/fs"
+	"github.com/juicedata/juicefs/pkg/meta"
+	"github.com/juicedata/juicefs/pkg/vfs"
+	"github.com/stretchr/testify/require"
 )
 
 func TestHandleGroupIsolation(t *testing.T) {
@@ -72,6 +76,71 @@ func TestHandleGroupIsolation(t *testing.T) {
 	fourth := newHandle("test-user-d", "test-group-d")
 	checkGroup(fourth, "test-group-d-mapped")
 	checkGroup(first, "test-group-a-mapped")
+}
+
+// Capture the SDK callback so we can run it during CloseSession without
+// relying on heartbeat timing or a live Kerberos server.
+type termReloadMeta struct {
+	meta.Meta
+	reload  func(*meta.Format) error
+	onClose func()
+}
+
+func (m *termReloadMeta) Name() string                         { return "sqlite3" }
+func (m *termReloadMeta) FlushSession()                        {}
+func (m *termReloadMeta) OnReload(cb func(*meta.Format) error) { m.reload = cb }
+func (m *termReloadMeta) CloseSession() error {
+	if m.onClose != nil {
+		m.onClose()
+	}
+	return nil
+}
+
+func TestTermDuringKerberosReload(t *testing.T) {
+	name := t.Name()
+	formats[name] = &meta.Format{KerbConf: name + ".superuser=initial"}
+	kerbOnce.Do(func() { kerb.init() })
+	t.Cleanup(func() {
+		delete(formats, name)
+		kerb.mu.Lock()
+		delete(kerb.vols, name)
+		kerb.mu.Unlock()
+	})
+	open := func(m *termReloadMeta) int64 {
+		t.Helper()
+		conf := &vfs.Config{Meta: meta.DefaultConf(), Chunk: &chunk.Config{BlockSize: 4 << 20}}
+		jfs, err := fs.NewFileSystem(conf, m, nil, nil)
+		require.NoError(t, err)
+		h := getOrCreate(name, "user", "group", "root", "root", javaConf{}, func() (*fs.FileSystem, []*metricsPusher) {
+			return jfs, nil
+		})
+		require.NotZero(t, h)
+		return h
+	}
+
+	old := &termReloadMeta{}
+	h := open(old)
+	require.NotNil(t, old.reload)
+	next := &termReloadMeta{}
+	var h2 int64
+	old.onClose = func() {
+		// Fail immediately instead of deadlocking the test if the callback
+		// cannot acquire fslock while CloseSession waits for refresh.
+		if !fslock.TryLock() {
+			t.Error("jfs_term holds fslock during CloseSession")
+			return
+		}
+		fslock.Unlock()
+		h2 = open(next)
+		require.NotNil(t, next.reload)
+		require.NoError(t, next.reload(&meta.Format{KerbConf: name + ".superuser=new"}))
+		require.NoError(t, old.reload(&meta.Format{KerbConf: name + ".superuser=old"}))
+		require.Equal(t, "new", kerb.getVol(name).superuser)
+	}
+	require.Zero(t, jfs_term(0, h, 1))
+	require.NotZero(t, h2)
+	defer jfs_term(0, h2, 1)
+	require.Same(t, next, F(h2).Meta())
 }
 
 func TestToBufLargerThan1GiB(t *testing.T) {
