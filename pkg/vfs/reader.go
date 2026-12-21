@@ -671,6 +671,12 @@ func (f *fileReader) Read(ctx meta.Context, offset uint64, buf []byte) (int, sys
 		if f.length < lastBS {
 			lastblock = frange{0, f.length}
 		}
+		if f.r.readAheadMax == 0 {
+			if firstBlock := block.off / f.r.blockSize * f.r.blockSize; lastblock.off < firstBlock {
+				lastblock.len -= firstBlock - lastblock.off
+				lastblock.off = firstBlock
+			}
+		}
 		f.readAhead(&lastblock)
 	}
 	ranges := f.splitRange(block)
@@ -679,8 +685,8 @@ func (f *fileReader) Read(ctx meta.Context, offset uint64, buf []byte) (int, sys
 		for _, req := range reqs {
 			s := req.s
 			s.refs--
-			if s.refs == 0 && (s.state == INVALID || f.r.readAheadMax == 0) {
-				s.drop()
+			if s.refs == 0 && (s.state == INVALID || (s.state == READY && f.r.readAheadMax == 0 && req.off == 0 && req.len == s.block.len)) {
+				s.delete()
 			}
 		}
 	}()
