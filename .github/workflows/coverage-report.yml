@@ -113,6 +113,12 @@ jobs:
           coverdirs=${coverdirs%,}
           echo coverdirs is $coverdirs
           [[ -z "$coverdirs" ]] && echo "no coverage dir found" && exit 0
+          # SDK tests use -race (atomic), while other unit tests use set.
+          if [[ ${{matrix.test}} != "it" && -d unittests ]]; then
+            merged=$(mktemp -d "$RUNNER_TEMP/coverage.XXXXXX")
+            sudo go tool covdata merge -pcombine -i="$coverdirs" -o="$merged"
+            coverdirs=$merged
+          fi
           name=cover_${{matrix.test}}
           sudo go tool covdata percent -i=$coverdirs | sudo tee ${name}.percent
           echo "generated coverage percent report:" $(realpath ${name}.percent)
