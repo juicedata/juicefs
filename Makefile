@@ -55,6 +55,7 @@ juicefs.gluster.cover: Makefile cmd/*.go pkg/*/*.go
 	go build -tags gluster -gcflags="$(GCFLAGS)" -ldflags="$(LDFLAGS)" -cover -o juicefs.gluster .
 
 juicefs.qat: Makefile cmd/*.go pkg/*/*.go pkg/compress/qat_lz4.c pkg/compress/qat_lz4.h
+	$(if $(STATIC),$(error juicefs.qat cannot be built with STATIC=1: a static musl binary cannot load qatlib))
 	go build -tags qat -gcflags="$(GCFLAGS)" -ldflags="$(LDFLAGS)" -o juicefs.qat .
 
 juicefs.all: Makefile cmd/*.go pkg/*/*.go

@@ -32,6 +32,9 @@ int qlz4_init(int level, int want_decomp);
 /* Raw LZ4 block (liblz4 LZ4_compress_default compatible); <0 means use software.
  * Blocks above 1 MiB are sent as several requests. */
 int qlz4_compress(const void *src, int src_len, void *dst, int dst_cap);
+/* The merge step of qlz4_compress on given hardware output, one piece per 1 MiB of src
+ * (hw_len[i] < 0 keeps that piece as literals); needs no QAT device. */
+int qlz4_merge(const void *src, int src_len, const void *hw, const int *hw_len, int npieces, void *dst, int dst_cap);
 /* Decompress a raw LZ4 block of at most 1 MiB into exactly dst_cap bytes; returns dst_cap or <0 (use software). */
 int qlz4_decompress(const void *src, int src_len, void *dst, int dst_cap);
 /* 0 if the start of the block uses match offsets QAT cannot decode (written by liblz4). */

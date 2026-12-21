@@ -20,6 +20,7 @@ package compress
 
 import (
 	"bytes"
+	"encoding/binary"
 	"fmt"
 	"math/rand"
 	"os"
@@ -65,6 +66,111 @@ func qatTestData(size int) []byte {
 		}
 	}
 	return b.Bytes()[:size]
+}
+
+// What QAT returns for one request, built with liblz4: independent blocks of bs
+// bytes as "[u32 size][block]"; blocks that do not compress are stored (flag
+// 0x80000000) or, like QAT does for random data, all-literal LZ4 blocks.
+func qatHWFormat(src []byte, bs int, stored bool) []byte {
+	var out []byte
+	for off := 0; off < len(src); off += bs {
+		blk := src[off:min(off+bs, len(src))]
+		buf := make([]byte, lz4.CompressBound(len(blk)))
+		n, err := lz4.CompressDefault(blk, buf)
+		body, w := buf[:n], uint32(0)
+		if err != nil || n >= len(blk) {
+			if stored {
+				body, w = blk, 0x80000000
+			} else {
+				body = []byte{byte(min(len(blk), 15) << 4)}
+				if len(blk) >= 15 {
+					body = append(body, bytes.Repeat([]byte{255}, (len(blk)-15)/255)...)
+					body = append(body, byte((len(blk)-15)%255))
+				}
+				body = append(body, blk...)
+			}
+		}
+		out = binary.LittleEndian.AppendUint32(out, w|uint32(len(body)))
+		out = append(out, body...)
+	}
+	return out
+}
+
+// The merge of hardware output into one LZ4 block, without a QAT device.
+func TestQATLZ4MergeWithoutDevice(t *testing.T) {
+	r := rand.New(rand.NewSource(4))
+	mixed := qatTestData(4 << 20)
+	r.Read(mixed[900<<10 : 1200<<10]) // literal run across the first request boundary
+	r.Read(mixed[3<<20:])             // last request incompressible
+	random := make([]byte, 2<<20)
+	r.Read(random)
+	pieces := func(src []byte, bs int, stored bool, keep func(i int) bool) [][]byte {
+		var ps [][]byte
+		for i, off := 0, 0; off < len(src); i, off = i+1, off+1<<20 {
+			if keep(i) {
+				ps = append(ps, nil)
+			} else {
+				ps = append(ps, qatHWFormat(src[off:min(off+1<<20, len(src))], bs, stored))
+			}
+		}
+		return ps
+	}
+	none := func(int) bool { return false }
+	cases := []struct {
+		name   string
+		src    []byte
+		pieces [][]byte
+	}{
+		{"text, one request", qatTestData(qatMinSize), pieces(qatTestData(qatMinSize), 64<<10, false, none)},
+		{"text, 4 requests", qatTestData(3<<20 + 12345), pieces(qatTestData(3<<20+12345), 64<<10, false, none)},
+		{"mixed, stored blocks", mixed, pieces(mixed, 64<<10, true, none)},
+		{"mixed, small all-literal blocks", mixed, pieces(mixed, 1800, false, none)},
+		{"mixed, last request kept", mixed, pieces(mixed, 64<<10, false, func(i int) bool { return i == 3 })},
+		{"random, all requests kept", random, pieces(random, 64<<10, false, func(int) bool { return true })},
+	}
+	for _, c := range cases {
+		dst := make([]byte, lz4.CompressBound(len(c.src)))
+		n := qatMerge(dst, c.src, c.pieces)
+		out := make([]byte, len(c.src))
+		if m, err := lz4.DecompressSafe(dst[:max(n, 0)], out); n <= 0 || err != nil || m != len(c.src) || !bytes.Equal(out, c.src) {
+			t.Fatalf("%s: merged block does not decode: n=%d err=%v", c.name, n, err)
+		}
+		for _, short := range []int{0, 1, 16, 5000, n - 1} {
+			if short >= n {
+				continue
+			}
+			capacity := n - short
+			buf := bytes.Repeat([]byte{0xA5}, capacity+64)
+			if m := qatMerge(buf[:capacity], c.src, c.pieces); (m > 0) != (short == 0) {
+				t.Fatalf("%s: dst %d bytes short: got %d", c.name, short, m)
+			}
+			if !bytes.Equal(buf[capacity:], bytes.Repeat([]byte{0xA5}, 64)) {
+				t.Fatalf("%s: dst %d bytes short: wrote past dst", c.name, short)
+			}
+		}
+	}
+
+	// Malformed hardware output must fail or stay inside dst, never crash.
+	good := pieces(mixed, 64<<10, false, none)
+	for i := 0; i < 500; i++ {
+		ps := make([][]byte, len(good))
+		for j := range good {
+			ps[j] = append([]byte(nil), good[j]...)
+		}
+		p := ps[r.Intn(len(ps))]
+		if i%5 == 0 {
+			ps[r.Intn(len(ps))] = p[:r.Intn(len(p))]
+		} else {
+			for k := 0; k < 1+r.Intn(4); k++ {
+				p[r.Intn(len(p))] = byte(r.Intn(256))
+			}
+		}
+		capacity := lz4.CompressBound(len(mixed))
+		buf := bytes.Repeat([]byte{0xA5}, capacity+64)
+		if m := qatMerge(buf[:capacity], mixed, ps); m > capacity || !bytes.Equal(buf[capacity:], bytes.Repeat([]byte{0xA5}, 64)) {
+			t.Fatalf("malformed input %d: n=%d or wrote past dst", i, m)
+		}
+	}
 }
 
 func TestQATLZ4Interop(t *testing.T) {

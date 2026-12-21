@@ -250,7 +250,6 @@ static long pf_of(Cpa16U bdf)
 int qlz4_init(int level, int want_decomp)
 {
     Cpa16U n = 0;
-    CpaInstanceHandle hs[QLZ4_MAX_INST];
 
     if (g_ninst)
         return g_pool[0].n;
@@ -263,47 +262,51 @@ int qlz4_init(int level, int want_decomp)
         return -2;
     }
     int err = 0;
+    /* Enumerate every instance: qatlib lists them device by device, and the per-PF/VF
+     * limits below must see all devices before the pool cap applies. */
+    struct cand { CpaInstanceHandle h; long pf, vf; int node; signed char role; } *c = NULL;
+    CpaInstanceHandle *hs = NULL;
     if (cpaDcGetNumInstances(&n) != CPA_STATUS_SUCCESS || n == 0)
         err = -3;
-    if (n > QLZ4_MAX_INST)
-        n = QLZ4_MAX_INST;
-    if (!err && cpaDcGetInstances(n, hs) != CPA_STATUS_SUCCESS)
+    else if (!(hs = calloc(n, sizeof(*hs))) || !(c = calloc(n, sizeof(*c))) ||
+             cpaDcGetInstances(n, hs) != CPA_STATUS_SUCCESS)
         err = -4;
     if (err) {
+        free(hs);
+        free(c);
         icp_sal_userStop();
         qaeMemDestroy();
         return err;
     }
-    long pf[QLZ4_MAX_INST], vf[QLZ4_MAX_INST];
-    int node[QLZ4_MAX_INST], nvf = 0, by_pf = 1;
+    int nvf = 0, by_pf = 1;
     for (int i = 0; i < n; i++) {
         CpaInstanceInfo2 info;
-        vf[i] = -1;
+        c[i].h = hs[i];
+        c[i].vf = -1;
+        c[i].role = -1;
         if (cpaDcInstanceGetInfo2(hs[i], &info) != CPA_STATUS_SUCCESS)
             continue;
-        node[i] = info.nodeAffinity;
-        vf[i] = info.physInstId.packageId;
-        pf[i] = pf_of(info.physInstId.busAddress);
-        by_pf &= pf[i] >= 0;
+        c[i].node = info.nodeAffinity;
+        c[i].vf = info.physInstId.packageId;
+        c[i].pf = pf_of(info.physInstId.busAddress);
+        by_pf &= c[i].pf >= 0;
         int j = 0;
-        while (j < i && vf[j] != vf[i])
+        while (j < i && c[j].vf != c[i].vf)
             j++;
         nvf += j == i;
     }
+    free(hs);
     /* Per PF; if PFs cannot be identified (VM), per VF: fewer compressors the more VFs, one decompressor. */
     int cap[2] = {by_pf ? QLZ4_COMP_PER_PF : nvf < 3 ? 4 : nvf <= 5 ? 2 : 1,
                   want_decomp ? (by_pf ? QLZ4_DECOMP_PER_PF : 1) : 0};
-    long *key = by_pf ? pf : vf;
-    signed char role[QLZ4_MAX_INST];
-    for (int i = 0; i < n; i++) {
+    for (int i = 0; i < n && g_ninst < QLZ4_MAX_INST; i++) {
         struct qinst *qi = &g_inst[g_ninst];
         int used[2] = {0, 0}, d;
-        role[i] = -1;
-        if (vf[i] < 0)
+        if (c[i].vf < 0)
             continue;
         for (int j = 0; j < i; j++)
-            if (role[j] >= 0 && key[j] == key[i])
-                used[role[j]]++;
+            if (c[j].role >= 0 && (by_pf ? c[j].pf == c[i].pf : c[j].vf == c[i].vf))
+                used[c[j].role]++;
         /* one compressor first, then a decompressor, so small PFs/VFs get both when they can */
         if (used[0] == 0)
             d = 0;
@@ -314,8 +317,8 @@ int qlz4_init(int level, int want_decomp)
         else
             continue;
         memset(qi, 0, sizeof(*qi));
-        qi->h = hs[i];
-        qi->node = node[i];
+        qi->h = c[i].h;
+        qi->node = c[i].node;
         qi->decomp = d;
         if (cpaDcSetAddressTranslation(qi->h, (CpaVirtualToPhysical)qaeVirtToPhysNUMA) != CPA_STATUS_SUCCESS ||
             cpaDcStartInstance(qi->h, 0, NULL) != CPA_STATUS_SUCCESS)
@@ -328,10 +331,11 @@ int qlz4_init(int level, int want_decomp)
             continue;
         }
         pthread_mutex_init(&qi->lock, NULL);
-        role[i] = d;
+        c[i].role = d;
         g_pool[d].q[g_pool[d].n++] = qi;
         g_ninst++;
     }
+    free(c);
     g_pool[0].live = g_pool[0].n;
     g_pool[1].live = g_pool[1].n;
     if (!g_pool[0].n) {
@@ -406,13 +410,14 @@ struct merger {
     uint8_t *out, *o, *oend;
     struct seg carry[MAX_SEGS];
     int ncarry, carry_len;
+    int in_len; /* input consumed so far */
 };
 
 static void merge_init(struct merger *m, uint8_t *out, int out_cap)
 {
     m->out = m->o = out;
     m->oend = out + out_cap;
-    m->ncarry = m->carry_len = 0;
+    m->ncarry = m->carry_len = m->in_len = 0;
 }
 
 static int merge_blocks(struct merger *m, const uint8_t *in, int in_len)
@@ -426,11 +431,13 @@ static int merge_blocks(struct merger *m, const uint8_t *in, int in_len)
         uint32_t w;
         memcpy(&w, in + off, 4);
         int blen = w & ~STORED_FLAG;
+        if (blen > in_len - off - 4)
+            return -1;
         const uint8_t *p = in + off + 4, *end = p + blen;
         off += 4 + blen;
         if (blen == 0)
             continue;
-        if (off > in_len || m->ncarry >= MAX_SEGS)
+        if (m->ncarry >= MAX_SEGS)
             return -1;
         if (w & STORED_FLAG) {
             carry[m->ncarry++] = (struct seg){p, blen};
@@ -443,7 +450,7 @@ static int merge_blocks(struct merger *m, const uint8_t *in, int in_len)
             const uint8_t *s = p;
             uint8_t tok = *p++;
             int lit = read_len(&p, end, tok >> 4);
-            if (lit < 0 || p + lit > end)
+            if (lit < 0 || lit > end - p)
                 return -1;
             const uint8_t *lp = p;
             p += lit;
@@ -457,7 +464,7 @@ static int merge_blocks(struct merger *m, const uint8_t *in, int in_len)
                 break;
             }
             const uint8_t *tail = p;
-            if (p + 2 > end)
+            if (end - p < 2)
                 return -1;
             p += 2;
             if (read_len(&p, end, tok & 15) < 0)
@@ -485,6 +492,8 @@ static int merge_add(struct merger *m, const uint8_t *in_end, const uint8_t *hw,
         return -1;
     if (!hw)
         m->carry_len += hw_len;
+    if (m->carry_len > m->in_len)
+        return -1;
     m->ncarry = m->carry_len > 0;
     if (m->ncarry)
         m->carry[0] = (struct seg){in_end - m->carry_len, m->carry_len};
@@ -552,6 +561,12 @@ static void failed(struct qinst *qi)
         retire(qi, "16 consecutive errors");
 }
 
+/* Device faults, as opposed to input QAT cannot handle. */
+static int hw_fault(CpaDcReqStatus s)
+{
+    return s == CPA_DC_FATALERR || s == CPA_DC_MAX_RESUBITERR || s == CPA_DC_WDOG_TIMER_ERR || s == CPA_DC_EP_HARDWARE_ERR;
+}
+
 /* Submit on qi (lock held) and poll until the callback fires or the timeout. */
 static int run(struct qinst *qi, Cpa32U in_len)
 {
@@ -600,14 +615,46 @@ static int run(struct qinst *qi, Cpa32U in_len)
     }
     if (qi->res.status != CPA_DC_OK) {
         /* overflow = incompressible, handled by the caller; a block QAT cannot decode is not a device fault */
-        if (qi->res.status != CPA_DC_OVERFLOW && !qi->decomp) {
-            log_err(0, "result", qi->res.status);
+        if (hw_fault(qi->res.status) || (!qi->decomp && qi->res.status != CPA_DC_OVERFLOW)) {
+            log_err(qi->decomp, "result", qi->res.status);
             failed(qi);
         }
         return -2;
     }
     qi->errs = 0;
     return 0;
+}
+
+/* Add one request's result: hw = hardware output, or NULL to keep the n input bytes as literals. */
+static int merge_piece(struct merger *m, const uint8_t *in, int n, const uint8_t *hw, int hw_len, int *saved)
+{
+    m->in_len += n;
+    if (merge_add(m, in + n, hw, hw ? hw_len : n) < 0)
+        return -1;
+    if (hw)
+        *saved += n - hw_len;
+    return 0;
+}
+
+static int merge_done(struct merger *m, int saved, const void *src, int src_len, void *dst, int dst_cap)
+{
+    return saved > 0 ? merge_finish(m) : store_literals(src, src_len, dst, dst_cap);
+}
+
+int qlz4_merge(const void *src, int src_len, const void *hw, const int *hw_len, int npieces, void *dst, int dst_cap)
+{
+    struct merger m;
+    int saved = 0;
+    const uint8_t *h = hw;
+    merge_init(&m, dst, dst_cap);
+    for (int i = 0, off = 0; i < npieces; i++, off += QLZ4_MAX_IN) {
+        int n = src_len - off < (int)QLZ4_MAX_IN ? src_len - off : (int)QLZ4_MAX_IN;
+        if (n <= 0 || merge_piece(&m, (const uint8_t *)src + off, n, hw_len[i] < 0 ? NULL : h, hw_len[i], &saved) < 0)
+            return -1;
+        if (hw_len[i] > 0)
+            h += hw_len[i];
+    }
+    return merge_done(&m, saved, src, src_len, dst, dst_cap);
 }
 
 int qlz4_compress(const void *src, int src_len, void *dst, int dst_cap)
@@ -627,18 +674,17 @@ int qlz4_compress(const void *src, int src_len, void *dst, int dst_cap)
         int r = run(qi, n);
         /* No gain: keep the piece as literals instead of merging hundreds of literal blocks. */
         if ((r == 0 && qi->res.produced >= (Cpa32U)n) || (r == -2 && qi->res.status == CPA_DC_OVERFLOW)) {
-            if (merge_add(&m, in + n, NULL, n) < 0)
+            if (merge_piece(&m, in, n, NULL, 0, &saved) < 0)
                 break;
         } else if (r == 0 && qi->res.consumed == (Cpa32U)n) {
-            if (merge_add(&m, in + n, qi->dst->pBuffers[0].pData, qi->res.produced) < 0)
+            if (merge_piece(&m, in, n, qi->dst->pBuffers[0].pData, qi->res.produced, &saved) < 0)
                 break;
-            saved += n - (int)qi->res.produced;
         } else
             break;
     }
     pthread_mutex_unlock(&qi->lock);
     if (off >= src_len)
-        ret = saved > 0 ? merge_finish(&m) : store_literals(src, src_len, dst, dst_cap);
+        ret = merge_done(&m, saved, src, src_len, dst, dst_cap);
     __atomic_fetch_add(ret > 0 ? &g_stats.comp_ok : &g_stats.comp_fallback, 1, __ATOMIC_RELAXED);
     if (ret > 0 && saved <= 0)
         __atomic_fetch_add(&g_stats.comp_raw, 1, __ATOMIC_RELAXED);

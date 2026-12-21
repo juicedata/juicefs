@@ -116,6 +116,27 @@ func qatLZ4Compress(dst, src []byte) (int, bool) {
 
 var qatBusy atomic.Uint64
 
+// qatMerge turns hardware-format output (nil piece = kept as literals) into one
+// LZ4 block as qatLZ4Compress does, without a QAT device; used by tests.
+func qatMerge(dst, src []byte, pieces [][]byte) int {
+	if len(dst) == 0 || len(src) == 0 || len(pieces) == 0 {
+		return -1
+	}
+	var hw []byte
+	lens := make([]C.int, len(pieces))
+	for i, p := range pieces {
+		if p == nil {
+			lens[i] = -1
+			continue
+		}
+		lens[i] = C.int(len(p))
+		hw = append(hw, p...)
+	}
+	hw = append(hw, 0) // so &hw[0] exists when every piece is nil
+	return int(C.qlz4_merge(unsafe.Pointer(&src[0]), C.int(len(src)), unsafe.Pointer(&hw[0]), &lens[0], C.int(len(lens)),
+		unsafe.Pointer(&dst[0]), C.int(len(dst))))
+}
+
 // qatCheckLive turns QAT off for good once every instance has been retired.
 func qatCheckLive() {
 	if C.qlz4_live() == 0 && qatComp.Swap(false) {
