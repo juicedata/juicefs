@@ -128,17 +128,21 @@ func (hfs *webdavFS) OpenFile(ctx context.Context, name string, flag int, perm o
 			f, err = hfs.fs.Create(hfs.ctx, name, uint16(perm), hfs.umask)
 		}
 	} else {
-		if f.info.IsDir() && mode&vfs.MODE_MASK_W != 0 {
-			if errno := hfs.fs.m.Access(hfs.ctx, f.inode, uint8(mode), f.info.attr); errno != 0 {
+		if f.isDir && mode&vfs.MODE_MASK_W != 0 {
+			fi, _ := f.Stat()
+			if errno := hfs.fs.m.Access(hfs.ctx, f.Inode(), uint8(mode), fi.Sys().(*Attr)); errno != 0 {
+				_ = f.Close(hfs.ctx)
 				return nil, econv(errno)
 			}
 		}
 		if flag&os.O_TRUNC != 0 {
 			if errno := hfs.fs.Truncate(hfs.ctx, name, 0); errno != 0 {
+				_ = f.Close(hfs.ctx)
 				return nil, errno
 			}
 		} else if flag&os.O_APPEND != 0 {
 			if _, err := f.Seek(hfs.ctx, 0, 2); err != nil {
+				_ = f.Close(hfs.ctx)
 				return nil, err
 			}
 		}

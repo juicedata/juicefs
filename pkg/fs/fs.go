@@ -133,9 +133,19 @@ type entryCache struct {
 	expire time.Time
 }
 
-type attrCache struct {
-	attr   Attr
-	expire time.Time
+type inode struct {
+	ino  Ino
+	refs int // protected by FileSystem.cacheM
+
+	sync.RWMutex
+	attr     Attr
+	expire   time.Time
+	modified time.Time
+}
+
+func (n *inode) invalidate() {
+	n.expire = time.Time{}
+	n.modified = time.Now()
 }
 
 type FileSystem struct {
@@ -151,7 +161,7 @@ type FileSystem struct {
 
 	cacheM          sync.Mutex
 	entries         map[Ino]map[string]*entryCache
-	attrs           map[Ino]*attrCache
+	inodes          map[Ino]*inode
 	checkAccessFile time.Duration
 	rotateAccessLog int64
 	logBuffer       chan string
@@ -171,11 +181,13 @@ type FileSystem struct {
 
 type File struct {
 	path  string
-	inode Ino
-	info  *FileStat
+	name  string
+	node  *inode
+	isDir bool
 	fs    *FileSystem
 
 	sync.Mutex
+	closed   bool
 	flags    uint32
 	offset   int64
 	rdata    vfs.FileReader
@@ -195,7 +207,7 @@ func NewFileSystem(conf *vfs.Config, m meta.Meta, d chunk.ChunkStore, registry *
 		reader:          reader,
 		writer:          vfs.NewDataWriter(conf, m, d, reader),
 		entries:         make(map[meta.Ino]map[string]*entryCache),
-		attrs:           make(map[meta.Ino]*attrCache),
+		inodes:          make(map[Ino]*inode),
 		checkAccessFile: time.Minute,
 		rotateAccessLog: 300 << 20, // 300 MiB
 		done:            make(chan struct{}),
@@ -262,9 +274,9 @@ func (fs *FileSystem) cleanupAttrCache() {
 		now := time.Now()
 		var cnt, del int
 		fs.cacheM.Lock()
-		for inode, it := range fs.attrs {
-			if now.After(it.expire) {
-				delete(fs.attrs, inode)
+		for ino, n := range fs.inodes {
+			if n.refs == 0 && now.After(n.expire) {
+				delete(fs.inodes, ino)
 				del++
 			}
 			cnt++
@@ -324,10 +336,76 @@ func (fs *FileSystem) InvalidateEntry(parent Ino, name string) {
 	}
 }
 
-func (fs *FileSystem) InvalidateAttr(ino Ino) {
+// Open files and in-flight operations pin the inode independently of AttrTimeout.
+// Only access attr and expire without the inode lock when refs is zero under cacheM.
+func (fs *FileSystem) acquireInode(ino Ino, initial *Attr) *inode {
+	fs.cacheM.Lock()
+	n := fs.inodes[ino]
+	if n == nil {
+		n = &inode{ino: ino}
+		fs.inodes[ino] = n
+	}
+	n.refs++
+	fs.cacheM.Unlock()
+	if initial != nil {
+		n.Lock()
+		if !n.attr.Full {
+			n.attr = *initial
+		}
+		n.Unlock()
+	}
+	return n
+}
+
+func (fs *FileSystem) releaseInode(n *inode) {
 	fs.cacheM.Lock()
 	defer fs.cacheM.Unlock()
-	delete(fs.attrs, ino)
+	n.refs--
+	if n.refs == 0 && !time.Now().Before(n.expire) {
+		delete(fs.inodes, n.ino)
+	}
+}
+
+func (fs *FileSystem) InvalidateAttr(ino Ino) {
+	n := fs.acquireInode(ino, nil)
+	n.Lock()
+	n.invalidate()
+	n.Unlock()
+	fs.releaseInode(n)
+}
+
+// A non-zero start identifies an attribute returned by Lookup or Resolve.
+// Revalidate it if the inode changed while the request was in flight.
+func (fs *FileSystem) loadAttr(ctx meta.Context, ino Ino, attr *Attr, start time.Time) syscall.Errno {
+	n := fs.acquireInode(ino, nil)
+	defer fs.releaseInode(n)
+	n.Lock()
+	defer n.Unlock()
+	if start.IsZero() || n.modified.After(start) {
+		start = time.Now()
+		if start.Before(n.expire) {
+			*attr = n.attr
+			return 0
+		}
+		if err := fs.m.GetAttr(ctx, ino, attr); err != 0 {
+			return err
+		}
+	}
+	if attr.Full {
+		fs.updateAttr(n, attr)
+		n.expire = start.Add(fs.conf.AttrTimeout)
+	}
+	return 0
+}
+
+// Called with n locked. A local write may extend the file before metadata is committed.
+func (fs *FileSystem) updateAttr(n *inode, attr *Attr) {
+	fs.UpdateLength(n.ino, attr)
+	if attr.Typ == meta.TypeFile && n.attr.Full && n.attr.Length != attr.Length {
+		fs.writer.Truncate(n.ino, attr.Length)
+		fs.reader.Truncate(n.ino, attr.Length)
+	}
+	n.attr = *attr
 }
 
 func (fs *FileSystem) UpdateLength(inode Ino, attr *Attr) {
@@ -459,7 +537,13 @@ func (fs *FileSystem) open(ctx meta.Context, path string, flags uint32, followLi
 		return
 	}
 
-	if flags != 0 && !fi.IsDir() {
+	// Directory handles do not participate in file I/O or pin cached attributes.
+	if fi.IsDir() {
+		n := &inode{ino: fi.inode, attr: *fi.attr}
+		return &File{fs: fs, path: path, name: fi.name, node: n, isDir: true, flags: flags}, 0
+	}
+	n := fs.acquireInode(fi.inode, fi.attr)
+	if flags != 0 {
 		var oflags uint32 = syscall.O_RDONLY
 		if flags == vfs.MODE_MASK_W {
 			oflags = syscall.O_WRONLY
@@ -468,25 +552,19 @@ func (fs *FileSystem) open(ctx meta.Context, path string, flags uint32, followLi
 		}
 		err = fs.m.Open(ctx, fi.inode, oflags, fi.attr)
 		if err != 0 {
+			fs.releaseInode(n)
 			return
 		}
 	}
 
-	f = &File{}
-	f.path = path
-	f.inode = fi.inode
-	f.info = fi
-	f.fs = fs
-	f.flags = flags
+	f = &File{fs: fs, path: path, name: fi.name, node: n, flags: flags}
 	switch fi.inode {
 	case vfs.ConfigInode:
 		fs.conf.Format = fs.Meta().GetFormat()
 		fs.conf.Format.RemoveSecret()
 		f.data, _ = json.MarshalIndent(fs.conf, "", " ")
-		f.info.attr.Length = uint64(len(f.data))
 	case vfs.StatsInode:
 		f.data = vfs.CollectMetrics(fs.registry)
-		f.info.attr.Length = uint64(len(f.data))
 	}
 	return
 }
@@ -661,6 +739,7 @@ func (fs *FileSystem) Delete0(ctx meta.Context, p string, callByUnlink bool) (er
 		err = fs.m.Rmdir(ctx, nd.dir.inode, nd.name)
 	} else {
 		err = fs.m.Unlink(ctx, nd.dir.inode, nd.name)
+		fs.InvalidateAttr(fi.inode)
 	}
 	fs.InvalidateEntry(nd.dir.inode, nd.name)
 	return
@@ -755,7 +834,11 @@ func (fs *FileSystem) Rename(ctx meta.Context, oldpath string, newpath string, f
 	if err = fs.checkRename(ctx, src, dst, flags, intoSubtree); err != 0 {
 		return
 	}
-	err = fs.m.Rename(ctx, src.dir.inode, src.name, dst.dir.inode, dst.name, flags, nil, nil)
+	var ino Ino
+	err = fs.m.Rename(ctx, src.dir.inode, src.name, dst.dir.inode, dst.name, flags, &ino, nil)
+	if err == 0 {
+		fs.InvalidateAttr(ino)
+	}
 	fs.InvalidateEntry(src.dir.inode, src.name)
 	fs.InvalidateEntry(dst.dir.inode, dst.name)
 	return
@@ -834,6 +917,7 @@ func (fs *FileSystem) Link(ctx meta.Context, src string, dst string) (err syscal
 		return
 	}
 	err = fs.m.Link(ctx, fi.inode, nd.dir.inode, nd.name, nil)
+	fs.InvalidateAttr(fi.inode)
 	fs.InvalidateEntry(nd.dir.inode, nd.name)
 	return
 }
@@ -880,16 +964,25 @@ func (fs *FileSystem) Truncate(ctx meta.Context, path string, length uint64) (er
 	if fi.IsDir() {
 		return syscall.EISDIR
 	}
-	if err = fs.writer.Flush(ctx, fi.inode); err != 0 {
-		return
+	n := fs.acquireInode(fi.inode, fi.attr)
+	defer fs.releaseInode(n)
+	return fs.truncate(ctx, n, length)
+}
+
+func (fs *FileSystem) truncate(ctx meta.Context, n *inode, length uint64) syscall.Errno {
+	n.Lock()
+	defer n.Unlock()
+	if err := fs.writer.Flush(ctx, n.ino); err != 0 {
+		return err
 	}
-	err = fs.m.Truncate(ctx, fi.inode, 0, length, nil, false)
-	if err == 0 {
-		fs.writer.Truncate(fi.inode, length)
-		fs.reader.Truncate(fi.inode, length)
-		fs.InvalidateAttr(fi.inode)
+	if err := fs.m.Truncate(ctx, n.ino, 0, length, nil, false); err != 0 {
+		return err
 	}
-	return
+	fs.writer.Truncate(n.ino, length)
+	fs.reader.Truncate(n.ino, length)
+	n.attr.Length = length
+	n.invalidate()
+	return 0
 }
 
 func (fs *FileSystem) CopyFileRange(ctx meta.Context, src string, soff uint64, dst string, doff uint64, size uint64) (written uint64, err syscall.Errno) {
@@ -913,16 +1006,32 @@ func (fs *FileSystem) CopyFileRange(ctx meta.Context, src string, soff uint64, d
 	if err = fs.m.Access(ctx, dfi.inode, meta.MODE_MASK_W, dfi.attr); err != 0 {
 		return
 	}
-	if err = fs.FlushFile(ctx, sfi.inode); err != 0 {
-		return
+	srcNode := fs.acquireInode(sfi.inode, sfi.attr)
+	defer fs.releaseInode(srcNode)
+	dstNode := fs.acquireInode(dfi.inode, dfi.attr)
+	defer fs.releaseInode(dstNode)
+	// Lock in inode order and only once for copies within the same file.
+	first, last := srcNode, dstNode
+	if first.ino > last.ino {
+		first, last = last, first
 	}
-	if err = fs.FlushFile(ctx, dfi.inode); err != 0 {
-		return
+	for _, n := range []*inode{first, last} {
+		n.Lock()
+		defer n.Unlock()
+		if err = fs.FlushFile(ctx, n.ino); err != 0 {
+			return
+		}
+		if n == last {
+			break
+		}
 	}
-	err = fs.m.CopyFileRange(ctx, sfi.inode, soff, dfi.inode, doff, size, 0, &written, nil)
+	var length uint64
+	err = fs.m.CopyFileRange(ctx, sfi.inode, soff, dfi.inode, doff, size, 0, &written, &length)
 	if err == 0 && written > 0 {
+		fs.writer.Truncate(dfi.inode, length)
 		fs.reader.Invalidate(dfi.inode, doff, written)
-		fs.InvalidateAttr(dfi.inode)
+		dstNode.attr.Length = length
+		dstNode.invalidate()
 	}
 	return
 }
@@ -1053,20 +1162,9 @@ func (fs *FileSystem) lookup(ctx meta.Context, parent Ino, name string, inode *I
 			e, ok := es[name]
 			if ok {
 				if now.Before(e.expire) {
-					ac := fs.attrs[e.inode]
 					fs.cacheM.Unlock()
 					*inode = e.inode
-					if ac == nil || now.After(ac.expire) {
-						err = fs.m.GetAttr(ctx, e.inode, attr)
-						if err == 0 && fs.conf.AttrTimeout > 0 {
-							fs.cacheM.Lock()
-							fs.attrs[e.inode] = &attrCache{*attr, now.Add(fs.conf.AttrTimeout)}
-							fs.cacheM.Unlock()
-						}
-					} else {
-						*attr = ac.attr
-					}
-					return err
+					return fs.loadAttr(ctx, e.inode, attr, time.Time{})
 				}
 				delete(es, name)
 				if len(es) == 0 {
@@ -1078,11 +1176,14 @@ func (fs *FileSystem) lookup(ctx meta.Context, parent Ino, name string, inode *I
 	}
 
 	err = fs.m.Lookup(ctx, parent, name, inode, attr, false)
-	if err == 0 && (fs.conf.DirEntryTimeout > 0 && attr.Typ == meta.TypeDirectory || fs.conf.EntryTimeout > 0 && attr.Typ != meta.TypeDirectory) {
+	if err != 0 {
+		return
+	}
+	if err = fs.loadAttr(ctx, *inode, attr, now); err != 0 {
+		return
+	}
+	if fs.conf.DirEntryTimeout > 0 && attr.Typ == meta.TypeDirectory || fs.conf.EntryTimeout > 0 && attr.Typ != meta.TypeDirectory {
 		fs.cacheM.Lock()
-		if fs.conf.AttrTimeout > 0 {
-			fs.attrs[*inode] = &attrCache{*attr, now.Add(fs.conf.AttrTimeout)}
-		}
 		es, ok := fs.entries[parent]
 		if !ok {
 			es = make(map[string]*entryCache)
@@ -1209,8 +1310,12 @@ func (fs *FileSystem) doResolve(ctx meta.Context, p string, followLastSymlink, r
 	var attr = &Attr{}
 
 	if fs.conf.FastResolve && len(fs.subdirPrefixes) == 0 && strings.HasPrefix(p, "/") && path.Clean(p) == p {
+		start := time.Now()
 		err = fs.m.Resolve(ctx, 1, p, &inode, attr, false)
 		if err == 0 {
+			if err = fs.loadAttr(ctx, inode, attr, start); err != 0 {
+				return
+			}
 			fi = AttrToFileInfo(inode, attr)
 			p = strings.TrimRight(p, "/")
 			ss := strings.Split(p, "/")
@@ -1367,14 +1472,8 @@ func (fs *FileSystem) Create(ctx meta.Context, p string, mode uint16, umask uint
 		}
 	}
 	if err == 0 {
-		fi := AttrToFileInfo(inode, attr)
-		fi.name = nd.name
-		f = &File{}
-		f.flags = vfs.MODE_MASK_W
-		f.path = p
-		f.inode = fi.inode
-		f.info = fi
-		f.fs = fs
+		n := fs.acquireInode(inode, attr)
+		f = &File{fs: fs, path: p, name: nd.name, node: n, flags: vfs.MODE_MASK_W}
 	}
 	fs.InvalidateEntry(nd.dir.inode, nd.name)
 	return
@@ -1528,7 +1627,7 @@ func (f *File) FS() *FileSystem {
 }
 
 func (f *File) Inode() Ino {
-	return f.inode
+	return f.node.ino
 }
 
 func (f *File) Name() string {
@@ -1536,7 +1635,30 @@ func (f *File) Name() string {
 }
 
 func (f *File) Stat() (fi os.FileInfo, err error) {
-	return f.info, nil
+	f.node.RLock()
+	attr := f.node.attr
+	f.node.RUnlock()
+	if f.data != nil {
+		attr.Length = uint64(len(f.data))
+	}
+	return &FileStat{inode: f.node.ino, name: f.name, attr: &attr}, nil
+}
+
+func (f *File) setAttr(ctx meta.Context, flag uint16, attr *Attr) syscall.Errno {
+	f.Lock()
+	defer f.Unlock()
+	n := f.node
+	if f.isDir {
+		defer f.fs.InvalidateAttr(n.ino)
+	}
+	n.Lock()
+	defer n.Unlock()
+	err := f.fs.m.SetAttr(ctx, n.ino, flag, 0, attr)
+	if err == 0 && attr.Full {
+		f.fs.updateAttr(n, attr)
+	}
+	n.invalidate()
+	return err
 }
 
 func (f *File) Chmod(ctx meta.Context, mode uint16) (err syscall.Errno) {
@@ -1544,9 +1666,7 @@ func (f *File) Chmod(ctx meta.Context, mode uint16) (err syscall.Errno) {
 	l := vfs.NewLogContext(ctx)
 	defer func() { f.fs.log(l, "Chmod (%s,%o): %s", f.path, mode, errstr(err)) }()
 	var attr = Attr{Mode: mode}
-	err = f.fs.m.SetAttr(ctx, f.inode, meta.SetAttrMode, 0, &attr)
-	f.fs.InvalidateAttr(f.inode)
-	return
+	return f.setAttr(ctx, meta.SetAttrMode, &attr)
 }
 
 // Chown changes ownership, leaving IDs set to math.MaxUint32 unchanged.
@@ -1565,9 +1685,7 @@ func (f *File) Chown(ctx meta.Context, uid uint32, gid uint32) (err syscall.Errn
 		return 0
 	}
 	var attr = Attr{Uid: uid, Gid: gid}
-	err = f.fs.m.SetAttr(ctx, f.inode, flag, 0, &attr)
-	f.fs.InvalidateAttr(f.inode)
-	return
+	return f.setAttr(ctx, flag, &attr)
 }
 
 func (f *File) Utime(ctx meta.Context, atime, mtime int64) (err syscall.Errno) {
@@ -1589,9 +1707,7 @@ func (f *File) Utime(ctx meta.Context, atime, mtime int64) (err syscall.Errno) {
 	attr.Atimensec = uint32(atime%1000) * 1e6
 	attr.Mtime = mtime / 1000
 	attr.Mtimensec = uint32(mtime%1000) * 1e6
-	err = f.fs.m.SetAttr(ctx, f.inode, flag, 0, &attr)
-	f.fs.InvalidateAttr(f.inode)
-	return
+	return f.setAttr(ctx, flag, &attr)
 }
 
 func (f *File) Utime2(ctx meta.Context, atimeSec, atimeNSec, mtimeSec, mtimeNsec int64) (err syscall.Errno) {
@@ -1615,9 +1731,7 @@ func (f *File) Utime2(ctx meta.Context, atimeSec, atimeNSec, mtimeSec, mtimeNsec
 	attr.Atimensec = uint32(atimeNSec)
 	attr.Mtime = mtimeSec
 	attr.Mtimensec = uint32(mtimeNsec)
-	err = f.fs.m.SetAttr(ctx, f.inode, flag, 0, &attr)
-	f.fs.InvalidateAttr(f.inode)
-	return
+	return f.setAttr(ctx, flag, &attr)
 }
 
 func (f *File) Seek(ctx meta.Context, offset int64, whence int) (off int64, err error) {
@@ -1626,7 +1740,7 @@ func (f *File) Seek(ctx meta.Context, offset int64, whence int) (off int64, err 
 	defer func() { f.fs.log(l, "Seek (%s,%d,%d): %d", f.path, offset, whence, off) }()
 	f.Lock()
 	defer f.Unlock()
-	if f.info.IsDir() {
+	if f.isDir {
 		// Read the directory again after seek, like rewinddir.
 		f.dircache, f.entries = nil, nil
 	}
@@ -1636,7 +1750,9 @@ func (f *File) Seek(ctx meta.Context, offset int64, whence int) (off int64, err 
 	case io.SeekCurrent:
 		f.offset += offset
 	case io.SeekEnd:
-		f.offset = f.info.Size() + offset
+		f.node.RLock()
+		f.offset = f.size() + offset
+		f.node.RUnlock()
 	}
 	return f.offset, nil
 }
@@ -1664,26 +1780,33 @@ func (f *File) Pread(ctx meta.Context, b []byte, offset int64) (n int, err error
 	return
 }
 
+// Caller holds the inode lock. Internal files have per-open contents.
+func (f *File) size() int64 {
+	if f.data != nil {
+		return int64(len(f.data))
+	}
+	return int64(f.node.attr.Length)
+}
+
 func (f *File) pread(ctx meta.Context, b []byte, offset int64) (n int, err error) {
-	if offset >= f.info.Size() {
+	f.node.RLock()
+	defer f.node.RUnlock()
+	size := f.size()
+	if offset >= size {
 		return 0, io.EOF
 	}
-	if int64(len(b))+offset > f.info.Size() {
-		b = b[:f.info.Size()-offset]
+	if int64(len(b)) > size-offset {
+		b = b[:size-offset]
 	}
 	if f.data != nil {
 		n := copy(b, f.data[offset:])
 		return n, nil
 	}
-	if f.wdata != nil {
-		eno := f.wdata.Flush(ctx)
-		if eno != 0 {
-			err = eno
-			return
-		}
+	if eno := f.fs.writer.Flush(ctx, f.node.ino); eno != 0 {
+		return 0, eno
 	}
 	if f.rdata == nil {
-		f.rdata = f.fs.reader.Open(f.inode, uint64(f.info.Size()))
+		f.rdata = f.fs.reader.Open(f.node.ino, uint64(size))
 	}
 
 	got, eno := f.rdata.Read(ctx, uint64(offset), b)
@@ -1730,18 +1853,23 @@ func (f *File) pwrite(ctx meta.Context, b []byte, offset int64) (n int, err sysc
 	if offset >= maxFileSize || int64(size) >= maxFileSize-offset {
 		return 0, syscall.EFBIG
 	}
+	if size == 0 {
+		return 0, 0
+	}
+	node := f.node
+	node.Lock()
+	defer node.Unlock()
 	if f.wdata == nil {
-		f.wdata = f.fs.writer.Open(f.inode, uint64(f.info.Size()), f.info.attr.Tier)
+		f.wdata = f.fs.writer.Open(node.ino, node.attr.Length, node.attr.Tier)
 	}
 	err = f.wdata.Write(ctx, uint64(offset), b)
+	node.invalidate()
 	if err != 0 {
 		_ = f.wdata.Close(meta.Background())
 		f.wdata = nil
 		return
 	}
-	if end := offset + int64(size); end > int64(f.info.attr.Length) {
-		f.info.attr.Length = uint64(end)
-	}
+	node.attr.Length = max(node.attr.Length, uint64(offset)+uint64(size))
 	f.fs.writtenSizeHistogram.Observe(float64(size))
 	return size, 0
 }
@@ -1752,20 +1880,7 @@ func (f *File) Truncate(ctx meta.Context, length uint64) (err syscall.Errno) {
 	defer f.Unlock()
 	l := vfs.NewLogContext(ctx)
 	defer func() { f.fs.log(l, "Truncate (%s,%d): %s", f.path, length, errstr(err)) }()
-	if f.wdata != nil {
-		err = f.wdata.Flush(ctx)
-		if err != 0 {
-			return
-		}
-	}
-	err = f.fs.m.Truncate(ctx, f.inode, 0, length, nil, false)
-	if err == 0 {
-		f.fs.writer.Truncate(f.inode, length)
-		f.fs.reader.Truncate(f.inode, length)
-		f.info.attr.Length = length
-		f.fs.InvalidateAttr(f.inode)
-	}
-	return
+	return f.fs.truncate(ctx, f.node, length)
 }
 
 func (f *File) Flush(ctx meta.Context) (err syscall.Errno) {
@@ -1777,9 +1892,7 @@ func (f *File) Flush(ctx meta.Context) (err syscall.Errno) {
 	}
 	l := vfs.NewLogContext(ctx)
 	defer func() { f.fs.log(l, "Flush (%s): %s", f.path, errstr(err)) }()
-	err = f.wdata.Flush(ctx)
-	f.fs.InvalidateAttr(f.inode)
-	return
+	return f.flush(ctx)
 }
 
 func (f *File) Fsync(ctx meta.Context) (err syscall.Errno) {
@@ -1791,9 +1904,15 @@ func (f *File) Fsync(ctx meta.Context) (err syscall.Errno) {
 	}
 	l := vfs.NewLogContext(ctx)
 	defer func() { f.fs.log(l, "Fsync (%s): %s", f.path, errstr(err)) }()
-	err = f.wdata.Flush(ctx)
-	f.fs.InvalidateAttr(f.inode)
-	return
+	return f.flush(ctx)
+}
+
+func (f *File) flush(ctx meta.Context) syscall.Errno {
+	f.node.Lock()
+	defer f.node.Unlock()
+	err := f.wdata.Flush(ctx)
+	f.node.invalidate()
+	return err
 }
 
 func (f *File) Close(ctx meta.Context) (err syscall.Errno) {
@@ -1801,6 +1920,14 @@ func (f *File) Close(ctx meta.Context) (err syscall.Errno) {
 	defer func() { f.fs.log(l, "Close (%s): %s", f.path, errstr(err)) }()
 	f.Lock()
 	defer f.Unlock()
+	if f.closed {
+		return
+	}
+	f.closed = true
+	if f.isDir {
+		return
+	}
+	defer f.fs.releaseInode(f.node)
 	// A file opened without flags can still be read, so its reader needs
 	// closing even though it was never opened in the metadata engine.
 	if f.rdata != nil {
@@ -1810,14 +1937,16 @@ func (f *File) Close(ctx meta.Context) (err syscall.Errno) {
 			rdata.Close(meta.Background())
 		})
 	}
-	if f.flags != 0 && !f.info.IsDir() {
+	if f.wdata != nil {
+		f.node.Lock()
+		err = f.wdata.Close(meta.Background())
+		f.node.invalidate()
+		f.node.Unlock()
+		f.wdata = nil
+	}
+	if f.flags != 0 {
 		f.offset = 0
-		if f.wdata != nil {
-			err = f.wdata.Close(meta.Background())
-			f.fs.InvalidateAttr(f.inode)
-			f.wdata = nil
-		}
-		_ = f.fs.m.Close(ctx, f.inode)
+		_ = f.fs.m.Close(ctx, f.node.ino)
 	}
 	return
 }
@@ -1825,7 +1954,7 @@ func (f *File) Close(ctx meta.Context) (err syscall.Errno) {
 func (f *File) Readdir(ctx meta.Context, count int) (fi []os.FileInfo, err syscall.Errno) {
 	l := vfs.NewLogContext(ctx)
 	defer func() { f.fs.log(l, "Readdir (%s,%d): (%s,%d)", f.path, count, errstr(err), len(fi)) }()
-	if !f.info.IsDir() {
+	if !f.isDir {
 		return nil, syscall.ENOTDIR
 	}
 	f.Lock()
@@ -1833,7 +1962,7 @@ func (f *File) Readdir(ctx meta.Context, count int) (fi []os.FileInfo, err sysca
 	fi = f.dircache
 	if fi == nil {
 		var inodes []*meta.Entry
-		err = f.fs.m.Readdir(ctx, f.inode, 1, &inodes)
+		err = f.fs.m.Readdir(ctx, f.node.ino, 1, &inodes)
 		if err != 0 {
 			return
 		}
@@ -1865,14 +1994,14 @@ func (f *File) Readdir(ctx meta.Context, count int) (fi []os.FileInfo, err sysca
 func (f *File) ReaddirPlus(ctx meta.Context, offset int) (entries []*meta.Entry, err syscall.Errno) {
 	l := vfs.NewLogContext(ctx)
 	defer func() { f.fs.log(l, "ReaddirPlus (%s,%d): (%s,%d)", f.path, offset, errstr(err), len(entries)) }()
-	if !f.info.IsDir() {
+	if !f.isDir {
 		return nil, syscall.ENOTDIR
 	}
 	f.Lock()
 	defer f.Unlock()
 	if f.entries == nil {
 		var es []*meta.Entry
-		err = f.fs.m.Readdir(ctx, f.inode, 1, &es)
+		err = f.fs.m.Readdir(ctx, f.node.ino, 1, &es)
 		if err != 0 {
 			return
 		}
@@ -1903,13 +2032,13 @@ func (f *File) Summary(ctx meta.Context, recursive, strict bool) (s *meta.Summar
 		f.fs.log(l, "Summary (%s): %s (%d,%d,%d,%d)", f.path, errstr(err), s.Length, s.Size, s.Files, s.Dirs)
 	}()
 	s = &meta.Summary{}
-	err = f.fs.m.GetSummary(ctx, f.inode, s, recursive, strict)
+	err = f.fs.m.GetSummary(ctx, f.node.ino, s, recursive, strict)
 	return
 }
 
 func (f *File) GetTreeSummary(ctx meta.Context, depth, entries uint8, strict bool) (s *meta.TreeSummary, err syscall.Errno) {
 	s = &meta.TreeSummary{
-		Inode: f.inode,
+		Inode: f.node.ino,
 		Path:  "",
 		Type:  meta.TypeDirectory,
 	}
@@ -1932,7 +2061,7 @@ func (f *File) GetQuota(ctx meta.Context) (quota *meta.Quota, err error) {
 	err = nil
 	qs := make(map[string]*meta.Quota)
 	// get filesystem quota if root
-	if f.inode == meta.RootInode {
+	if f.node.ino == meta.RootInode {
 		format := f.fs.m.GetFormat()
 		quota = &meta.Quota{
 			MaxSpace:  int64(format.Capacity),
