@@ -420,7 +420,7 @@ Before restart, you need to confirm JuiceFS related configuration has been writt
 
 HDFS, Hue, ZooKeeper and other services don't need to be restarted.
 
-When `Class io.juicefs.JuiceFileSystem not found` or `No FilesSystem for scheme: jfs` exceptions was occurred after restart, reference [FAQ](#faq).
+When `Class io.juicefs.JuiceFileSystem not found` or `No FileSystem for scheme: jfs` exceptions was occurred after restart, reference [FAQ](#faq).
 
 ### Trash
 
@@ -913,7 +913,7 @@ You should check whether the JAR file was located properly, or other users have 
 
 Some Hadoop distribution also need to modify `mapred-site.xml` and put the JAR file location path to the end of the parameter `mapreduce.application.classpath`.
 
-### 2. `No FilesSystem for scheme: jfs` exception
+### 2. `No FileSystem for scheme: jfs` exception
 
 It means JuiceFS Hadoop Java SDK was not configured properly, you need to check whether there is JuiceFS related configuration in the `core-site.xml` of the component configuration.
 
