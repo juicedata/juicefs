@@ -26,6 +26,7 @@ import (
 	"hash/crc32"
 	"io"
 	"math"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -34,6 +35,7 @@ import (
 	"strconv"
 	"strings"
 	"sync/atomic"
+	"syscall"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -1987,5 +1989,40 @@ func TestSyncPermissionDeniedDir(t *testing.T) {
 				assertExists(t, dst, "z.txt")
 			}
 		})
+	}
+}
+
+func TestShouldRetry(t *testing.T) {
+	cases := []struct {
+		err  error
+		want bool
+	}{
+		{nil, false},
+		{utils.ErrSkipped, false},
+		{utils.ErrExtlink, false},
+		{utils.ErrUnsafeKey, false},
+		{&os.PathError{Op: "open", Path: "/x", Err: syscall.ENOENT}, false},
+		{&os.PathError{Op: "open", Path: "/x", Err: syscall.EACCES}, false},
+		{&os.PathError{Op: "write", Path: "/x", Err: syscall.ENOSPC}, false},
+		{&net.OpError{Op: "write", Net: "tcp", Err: &os.SyscallError{Syscall: "write", Err: syscall.EPIPE}}, true},
+		{&net.OpError{Op: "read", Net: "tcp", Err: &os.SyscallError{Syscall: "read", Err: syscall.ECONNRESET}}, true},
+		{&net.OpError{Op: "dial", Net: "tcp", Err: &os.SyscallError{Syscall: "connect", Err: syscall.ENETUNREACH}}, true},
+		{syscall.EPIPE, true},
+		{syscall.ECONNRESET, true},
+		{syscall.ECONNREFUSED, true},
+		{syscall.ECONNABORTED, true},
+		{syscall.EAGAIN, true},
+		{syscall.EINTR, true},
+		{syscall.EBUSY, true},
+		{syscall.ETIMEDOUT, true},
+		{syscall.EIO, true},
+		{io.EOF, true},
+		{io.ErrUnexpectedEOF, true},
+		{errors.New("unknown"), true},
+	}
+	for _, c := range cases {
+		if got := shouldRetry(c.err); got != c.want {
+			t.Errorf("shouldRetry(%v) = %v, want %v", c.err, got, c.want)
+		}
 	}
 }

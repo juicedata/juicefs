@@ -20,6 +20,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"net"
 	"os"
 	"sort"
 	"strings"
@@ -174,10 +175,16 @@ func shouldRetry(err error) bool {
 		return false
 	}
 
+	var opErr *net.OpError
+	if errors.As(err, &opErr) {
+		return true
+	}
+
 	var eno syscall.Errno
 	if errors.As(err, &eno) {
 		switch eno {
-		case syscall.EAGAIN, syscall.EINTR, syscall.EBUSY, syscall.ETIMEDOUT, syscall.EIO:
+		case syscall.EAGAIN, syscall.EINTR, syscall.EBUSY, syscall.ETIMEDOUT, syscall.EIO,
+			syscall.ECONNRESET, syscall.ECONNREFUSED, syscall.ECONNABORTED, syscall.EPIPE:
 			return true
 		default:
 			return false
