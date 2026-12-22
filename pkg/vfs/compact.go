@@ -18,6 +18,7 @@ package vfs
 
 import (
 	"context"
+	"syscall"
 	"time"
 
 	"github.com/juicedata/juicefs/pkg/chunk"
@@ -51,7 +52,18 @@ func readSlice(store chunk.ChunkStore, s *meta.Slice, page *chunk.Page, off int)
 	return nil
 }
 
+// RegisterCompactChunk binds compaction memory waits to the active session.
+func RegisterCompactChunk(m meta.Meta, store chunk.ChunkStore, conf *chunk.Config) {
+	m.OnMsg(meta.CompactChunk, func(args ...interface{}) error {
+		return compact(meta.SessionDone(m), *conf, store, args[0].([]meta.Slice), args[1].(uint64), args[2].(uint8))
+	})
+}
+
 func Compact(conf chunk.Config, store chunk.ChunkStore, slices []meta.Slice, id uint64, tierID uint8) error {
+	return compact(nil, conf, store, slices, id, tierID)
+}
+
+func compact(done <-chan struct{}, conf chunk.Config, store chunk.ChunkStore, slices []meta.Slice, id uint64, tierID uint8) error {
 	// A foreground writer must be able to skip compaction when cleanup
 	// has exhausted the slots, even under memory pressure.
 	writer, err := chunk.NewCompactionWriter(store, id, tierID)
@@ -60,7 +72,12 @@ func Compact(conf chunk.Config, store chunk.ChunkStore, slices []meta.Slice, id 
 	}
 
 	for utils.AllocMemory()-store.UsedMemory() > int64(conf.BufferSize)*3/2 {
-		time.Sleep(time.Millisecond * 100)
+		select {
+		case <-done:
+			writer.Abort()
+			return syscall.EINTR
+		case <-time.After(100 * time.Millisecond):
+		}
 	}
 	var size uint32
 	for _, s := range slices {

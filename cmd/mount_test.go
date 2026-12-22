@@ -267,18 +267,17 @@ func (s *latePutStore) Put(ctx context.Context, key string, r io.Reader, attrs .
 
 func (s *latePutStore) Shutdown() { close(s.closed) }
 
-func TestMountShutdownDuringCompaction(t *testing.T) {
+func newCompactionMount(t *testing.T, bufferSize uint64) (meta.Meta, chunk.ChunkStore, *latePutStore, meta.Ino) {
+	t.Helper()
 	cfg := meta.DefaultConf()
 	cfg.NoBGJob = true
 	m := meta.NewClient("badger://"+t.TempDir(), cfg)
-	defer m.Shutdown()
+	t.Cleanup(func() { _ = m.Shutdown() })
 	require.NoError(t, m.Init(&meta.Format{Name: "test", BlockSize: 1024, DirStats: true}, false))
 	mem, err := object.CreateStorage("mem", "", "", "", "")
 	require.NoError(t, err)
 	blob := &latePutStore{ObjectStorage: mem, started: make(chan string, 1), release: make(chan struct{}), closed: make(chan struct{})}
-	release := sync.OnceFunc(func() { close(blob.release) })
-	defer release()
-	conf := chunk.Config{CacheDir: "memory", BlockSize: 1 << 20, BufferSize: 64 << 20,
+	conf := chunk.Config{CacheDir: "memory", BlockSize: 1 << 20, BufferSize: bufferSize,
 		MaxUpload: 2, MaxDownload: 2, MaxRetries: 1, PutTimeout: 100 * time.Millisecond, Compress: "lz4"}
 	store := chunk.NewCachedStore(blob, conf, nil)
 	registerMetaMsg(m, store, &conf)
@@ -297,6 +296,53 @@ func TestMountShutdownDuringCompaction(t *testing.T) {
 		require.Zero(t, m.Write(ctx, ino, 0, i*4096, meta.Slice{Id: id, Size: 4096, Len: 4096}, time.Now()))
 	}
 	require.Zero(t, m.Close(ctx, ino))
+	return m, store, blob, ino
+}
+
+func TestMountShutdownDuringMemoryPressure(t *testing.T) {
+	m, store, blob, ino := newCompactionMount(t, 1<<20)
+	ctx := meta.Background()
+	// Memory held by another client can outlive this mount.
+	pressure := utils.Alloc(2 << 20)
+	release := sync.OnceFunc(func() { utils.Free(pressure) })
+	defer release()
+	var before, after []meta.Slice
+	require.Zero(t, m.Read(ctx, ino, 0, &before))
+	require.Len(t, before, 5)
+	require.Eventually(t, func() bool { return !chunk.CanRestart(store) }, 5*time.Second, time.Millisecond)
+
+	done := make(chan error, 1)
+	go func() {
+		err := m.CloseSession()
+		chunk.Shutdown(store)
+		done <- err
+	}()
+	select {
+	case err := <-done:
+		require.NoError(t, err)
+	case <-time.After(2 * time.Second):
+		release()
+		select {
+		case <-done:
+		case <-time.After(5 * time.Second):
+			t.Fatal("compaction did not release its reservation")
+		}
+		t.Fatal("shutdown waited for another client's memory")
+	}
+	select {
+	case <-blob.closed:
+	default:
+		t.Fatal("storage did not close")
+	}
+	require.Zero(t, m.Read(ctx, ino, 0, &after))
+	require.Equal(t, before, after)
+}
+
+func TestMountShutdownDuringCompaction(t *testing.T) {
+	m, store, blob, ino := newCompactionMount(t, 64<<20)
+	ctx := meta.Background()
+	release := sync.OnceFunc(func() { close(blob.release) })
+	defer release()
 	blob.block.Store(true)
 	var before, after []meta.Slice
 	require.Zero(t, m.Read(ctx, ino, 0, &before))
@@ -324,7 +370,7 @@ func TestMountShutdownDuringCompaction(t *testing.T) {
 	case <-time.After(5 * time.Second):
 		t.Fatal("session blocked on the timed-out PUT")
 	}
-	_, err = mem.Head(ctx, key)
+	_, err := blob.Head(ctx, key)
 	require.NoError(t, err, "retry must have written the output")
 	select {
 	case <-blob.closed:
@@ -342,7 +388,7 @@ func TestMountShutdownDuringCompaction(t *testing.T) {
 	default:
 		t.Fatal("mount did not close storage")
 	}
-	_, err = mem.Head(ctx, key)
+	_, err = blob.Head(ctx, key)
 	require.ErrorIs(t, err, os.ErrNotExist)
 	require.Zero(t, m.Read(ctx, ino, 0, &after))
 	require.Equal(t, before, after)

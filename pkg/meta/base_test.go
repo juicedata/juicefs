@@ -2499,11 +2499,16 @@ func testCloseSessionWaitsForCompaction(t *testing.T, engine string) {
 				return nil
 			})
 			require.NoError(t, m.Init(f, false))
+			require.Nil(t, SessionDone(m))
 			require.NoError(t, m.NewSession(true))
 			if tc.name == "reopen" {
+				first := SessionDone(m)
 				require.NoError(t, m.CloseSession())
 				require.NoError(t, m.NewSession(true))
+				require.NotEqual(t, first, SessionDone(m))
 			}
+			done := SessionDone(m)
+			require.NotNil(t, done)
 			started, gate := make(chan struct{}), make(chan struct{})
 			release := sync.OnceFunc(func() { close(gate) })
 			defer release()
@@ -2539,7 +2544,7 @@ func testCloseSessionWaitsForCompaction(t *testing.T, engine string) {
 			closed := make(chan error, 1)
 			go func() { closed <- m.CloseSession() }()
 			select {
-			case <-base.sessCtx.Done():
+			case <-done:
 			case <-time.After(5 * time.Second):
 				t.Fatal("session not closing")
 			}

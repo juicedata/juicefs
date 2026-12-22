@@ -840,12 +840,7 @@ func jfs_init(credentialPtr uintptr, count int32, cname, cjsonConf, cuser, group
 			length := args[1].(uint32)
 			return store.Remove(id, int(length))
 		})
-		m.OnMsg(meta.CompactChunk, func(args ...interface{}) error {
-			slices := args[0].([]meta.Slice)
-			id := args[1].(uint64)
-			tierID := args[2].(uint8)
-			return vfs.Compact(chunkConf, store, slices, id, tierID)
-		})
+		vfs.RegisterCompactChunk(m, store, &chunkConf)
 		err = m.NewSession(!jConf.NoSession)
 		if err != nil {
 			logger.Errorf("new session: %s", err)

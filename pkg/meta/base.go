@@ -803,6 +803,18 @@ func (m *baseMeta) currentSessionInfo() []byte {
 	return m.newSessionInfo()
 }
 
+// SessionDone returns the current session's cancellation signal, or nil
+// before NewSession. Callbacks may be registered before the session starts.
+func SessionDone(m Meta) <-chan struct{} {
+	b := m.getBase()
+	b.sesMu.RLock()
+	defer b.sesMu.RUnlock()
+	if b.sessCtx == nil {
+		return nil
+	}
+	return b.sessCtx.Done()
+}
+
 func (m *baseMeta) NewSession(record bool) error {
 	m.sessionLifecycle.Lock()
 	defer m.sessionLifecycle.Unlock()
@@ -3035,6 +3047,9 @@ func (m *baseMeta) compactChunk(inode Ino, indx uint32, once, force bool, tierID
 	}
 	err := m.newMsg(CompactChunk, slices, id, uint8(tierID))
 	if err != nil {
+		if errors.Is(err, syscall.EINTR) {
+			return syscall.EINTR
+		}
 		if errors.Is(err, syscall.EBUSY) {
 			return syscall.EBUSY
 		}
