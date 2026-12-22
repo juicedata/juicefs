@@ -473,6 +473,13 @@ func (s *wSlice) upload(indx int) {
 		}
 		ctx := context.WithValue(context.Background(), object.TierKey{}, s.tierID)
 		if s.writeback && blen < s.store.conf.WritebackThresholdSize {
+			// Admit staging before touching disk. Keep the job through the
+			// acknowledgement or transfer it to the immediate uploader.
+			if !s.store.beginJob() {
+				block.Release()
+				s.errors <- errStoreClosed
+				return
+			}
 			block.Acquire()
 			const (
 				stagePending int32 = iota
@@ -492,6 +499,8 @@ func (s *wSlice) upload(indx int) {
 				return stageErr
 			}, s.store.conf.PutTimeout)
 			if err != nil {
+				// The direct upload below still belongs to this write.
+				defer s.store.jobs.RUnlock()
 				if !stageState.CompareAndSwap(stagePending, stageAbandoned) {
 					_ = s.store.bcache.removeStage(key)
 				}
@@ -500,7 +509,7 @@ func (s *wSlice) upload(indx int) {
 					logger.Warnf("write %s to disk: %s, upload it directly", key, err)
 				}
 			} else {
-				if s.store.conf.UploadDelay == 0 && s.store.canUpload() && s.store.beginJob() {
+				if s.store.conf.UploadDelay == 0 && s.store.canUpload() {
 					select {
 					case s.store.currentUpload <- struct{}{}:
 						// Publish the pending key before acknowledging the write:
@@ -511,18 +520,18 @@ func (s *wSlice) upload(indx int) {
 							s.store.uploadStagedBlock(ctx, item, block)
 						} else {
 							<-s.store.currentUpload
-							s.store.jobs.RUnlock()
 							block.Release()
 							s.errors <- nil
+							s.store.jobs.RUnlock()
 						}
 						return
 					default:
-						s.store.jobs.RUnlock()
 					}
 				}
 				block.Release()
 				s.store.addDelayedStaging(key, stagingPath, time.Now(), false)
 				s.errors <- nil
+				s.store.jobs.RUnlock()
 				return
 			}
 		}

@@ -207,6 +207,86 @@ func (c *blockingStageCache) removeStage(key string) error {
 	return nil
 }
 
+func TestWritebackAfterShutdown(t *testing.T) {
+	for _, delay := range []time.Duration{0, time.Hour} {
+		t.Run(delay.String(), func(t *testing.T) {
+			mem, err := object.CreateStorage("mem", "", "", "", "")
+			require.NoError(t, err)
+			conf := defaultConf
+			conf.CacheDir = t.TempDir()
+			conf.Writeback = true
+			conf.UploadDelay = delay
+			conf.SelfCheck("test")
+			store := NewCachedStore(mem, conf, nil).(*cachedStore)
+			shutdownOnCleanup(t, store)
+
+			// Buffered data must not enter staging after the store closes.
+			w := store.NewWriter(42, 0)
+			_, err = w.WriteAt([]byte("data"), 0)
+			require.NoError(t, err)
+			Shutdown(store)
+			require.ErrorIs(t, w.Finish(4), errStoreClosed)
+			key := sliceForRead(42, 4, store).key(0)
+			require.False(t, store.isPendingValid(key))
+			require.NoFileExists(t, filepath.Join(conf.CacheDir, stagingDir, key))
+		})
+	}
+}
+
+func TestShutdownWaitsForWritebackStaging(t *testing.T) {
+	mem, err := object.CreateStorage("mem", "", "", "", "")
+	require.NoError(t, err)
+	conf := defaultConf
+	conf.CacheDir = t.TempDir()
+	conf.Writeback = true
+	conf.UploadDelay = time.Hour
+	conf.PutTimeout = 5 * time.Second
+	conf.SelfCheck("test")
+	store := NewCachedStore(mem, conf, nil).(*cachedStore)
+	shutdownOnCleanup(t, store)
+	cache := &blockingStageCache{
+		CacheManager: store.bcache,
+		started:      make(chan struct{}),
+		release:      make(chan struct{}),
+		removed:      make(chan string, 1),
+	}
+	store.bcache = cache
+	release := sync.OnceFunc(func() { close(cache.release) })
+	defer release()
+
+	written := make(chan error, 1)
+	go func() { written <- forgetSlice(store, 42, 4) }()
+	select {
+	case <-cache.started:
+	case <-time.After(time.Second):
+		t.Fatal("staging did not start")
+	}
+	assert.False(t, CanRestart(store))
+	closed := make(chan struct{})
+	go func() { Shutdown(store); close(closed) }()
+	select {
+	case <-closed:
+		t.Fatal("store closed during staging")
+	case <-time.After(50 * time.Millisecond):
+	}
+	release()
+	select {
+	case <-closed:
+	case <-time.After(time.Second):
+		t.Fatal("shutdown waited for a delayed upload")
+	}
+	select {
+	case err := <-written:
+		require.NoError(t, err)
+	case <-time.After(time.Second):
+		t.Fatal("staged write was not acknowledged")
+	}
+	key := sliceForRead(42, 4, store).key(0)
+	require.True(t, store.isPendingValid(key))
+	_, err = mem.Head(ctx, key)
+	require.ErrorIs(t, err, os.ErrNotExist)
+}
+
 func TestWritebackStageTimeoutRemovesLateStage(t *testing.T) {
 	mem, err := object.CreateStorage("mem", "", "", "", "")
 	require.NoError(t, err)
@@ -256,6 +336,7 @@ func TestWritebackStageTimeoutRemovesLateStage(t *testing.T) {
 	case <-time.After(time.Second):
 		t.Fatal("late stage was not removed")
 	}
+	require.Eventually(t, func() bool { return CanRestart(store) }, time.Second, time.Millisecond)
 }
 
 func TestStoreAsync(t *testing.T) {
