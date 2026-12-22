@@ -82,6 +82,30 @@ func TestDumpMetaV2RecordsSource(t *testing.T) {
 	}
 }
 
+func TestChangelogBaselineWithDelayedSlices(t *testing.T) {
+	m := newBackupTestMeta(t, "badger").(*kvMeta)
+	f := testFormat()
+	f.UUID, f.ChangeLog, f.TrashDays = "baseline", true, 1
+	require.NoError(t, m.Init(f, false))
+	require.NoError(t, m.client.txn(Background(), func(tx *kvTxn) error {
+		tx.set(m.logKey(42), []byte("entry"))
+		tx.set(m.delSliceKey(1, 12), m.encodeDelayedSlice(9, 4096))
+		return nil
+	}, 0))
+
+	// Skipping trash changes the counter key, but not the replay baseline.
+	for _, skipTrash := range []bool{true, false} {
+		var buf bytes.Buffer
+		require.NoError(t, m.DumpMeta(&buf, RootInode, 1, true, false, skipTrash))
+		require.Equal(t, !skipTrash, bytes.Contains(buf.Bytes(), []byte(`"CountersV2"`)))
+		format, from, seen, err := LoadChangelogBaseline(&buf)
+		require.NoError(t, err)
+		require.Equal(t, f.UUID, format.UUID)
+		require.EqualValues(t, 42, from)
+		require.Contains(t, seen, uint64(42))
+	}
+}
+
 func TestDelayedSlicesRoundTrip(t *testing.T) {
 	for _, driver := range []string{"badger", "sqlite3", "redis"} {
 		for _, format := range []string{"binary", "json"} {

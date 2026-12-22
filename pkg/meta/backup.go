@@ -267,7 +267,7 @@ func readJSONBaseline(r io.Reader, format *Format, seen map[uint64]struct{}) (in
 		switch name {
 		case "Setting":
 			err = dec.Decode(format)
-		case "Counters":
+		case "Counters", "CountersV2":
 			var counters DumpedCounters
 			err = dec.Decode(&counters)
 			from = counters.LastChangelog
