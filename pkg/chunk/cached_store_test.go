@@ -644,3 +644,140 @@ func TestReadAtNeverReportsSuccessWithUnfilledBuffer(t *testing.T) {
 	t.Logf("reads: ok=%d failed=%d CORRUPT=%d", ok.Load(), failed.Load(), bad.Load())
 	require.Zero(t, bad.Load(), "ReadAt reported success but delivered another block's bytes")
 }
+
+type pendingWritebackStore struct {
+	object.ObjectStorage
+	started                  chan string
+	release, retried, closed chan struct{}
+	puts, deletes            atomic.Int32
+}
+
+func (b *pendingWritebackStore) Put(_ context.Context, key string, r io.Reader, a ...object.AttrGetter) error {
+	n := b.puts.Add(1)
+	if n == 1 {
+		b.started <- key
+		<-b.release
+	}
+	err := b.ObjectStorage.Put(context.Background(), key, r, a...)
+	if n == 2 && err == nil {
+		close(b.retried)
+	}
+	return err
+}
+
+func (b *pendingWritebackStore) Delete(ctx context.Context, key string, a ...object.AttrGetter) error {
+	b.deletes.Add(1)
+	return b.ObjectStorage.Delete(ctx, key, a...)
+}
+
+func (b *pendingWritebackStore) Shutdown() { close(b.closed) }
+
+func TestShutdownWaitsForWritebackCleanup(t *testing.T) {
+	for _, tc := range []struct {
+		delay time.Duration
+		retry bool
+	}{{0, false}, {0, true}, {100 * time.Millisecond, false}, {100 * time.Millisecond, true}} {
+		t.Run(fmt.Sprintf("delay=%s/retry=%t", tc.delay, tc.retry), func(t *testing.T) {
+			mem, err := object.CreateStorage("mem", "", "", "", "")
+			require.NoError(t, err)
+			b := &pendingWritebackStore{ObjectStorage: mem, started: make(chan string, 1), release: make(chan struct{}), retried: make(chan struct{}), closed: make(chan struct{})}
+			release := sync.OnceFunc(func() { close(b.release) })
+			defer release()
+			conf := Config{CacheDir: t.TempDir(), AutoCreate: true, CacheSize: 64 << 20, BlockSize: 256 << 10,
+				BufferSize: 64 << 20, Writeback: true, CacheFullBlock: true, UploadDelay: tc.delay,
+				MaxUpload: 1, MaxDownload: 1, CacheScanInterval: time.Hour, Compress: "lz4", PutTimeout: 5 * time.Second}
+			if tc.retry {
+				conf.PutTimeout = 150 * time.Millisecond
+			}
+			conf.SelfCheck("test")
+			store := NewCachedStore(b, conf, nil)
+			shutdownOnCleanup(t, store)
+			require.NoError(t, forgetSlice(store, 42, conf.BlockSize))
+			var key string
+			select {
+			case key = <-b.started:
+			case <-time.After(4 * time.Second):
+				t.Fatal("writeback not started")
+			}
+			require.NoError(t, store.Remove(42, conf.BlockSize))
+			if tc.retry {
+				select {
+				case <-b.retried:
+				case <-time.After(4 * time.Second):
+					t.Fatal("PUT retry did not finish")
+				}
+			}
+			require.False(t, CanRestart(store))
+			go Shutdown(store)
+			select {
+			case <-b.closed:
+				t.Fatal("closed before pending upload")
+			case <-time.After(50 * time.Millisecond):
+			}
+			release()
+			select {
+			case <-b.closed:
+			case <-time.After(4 * time.Second):
+				t.Fatal("shutdown stalled")
+			}
+			require.Equal(t, int32(2), b.deletes.Load())
+			_, err = mem.Head(context.Background(), key)
+			require.ErrorIs(t, err, os.ErrNotExist)
+		})
+	}
+}
+
+type blockedReadStore struct {
+	object.ObjectStorage
+	reading, release, closed chan struct{}
+	bodyClosed               atomic.Bool
+}
+
+func (s *blockedReadStore) Get(context.Context, string, int64, int64, ...object.AttrGetter) (io.ReadCloser, error) {
+	return s, nil
+}
+
+func (s *blockedReadStore) Read([]byte) (int, error) {
+	close(s.reading)
+	<-s.release
+	return 0, io.EOF
+}
+func (s *blockedReadStore) Close() error { s.bodyClosed.Store(true); return nil }
+func (s *blockedReadStore) Shutdown()    { close(s.closed) }
+
+func TestShutdownWaitsForTimedOutRead(t *testing.T) {
+	for _, algo := range []string{"none", "lz4"} {
+		t.Run(algo, func(t *testing.T) {
+			b := &blockedReadStore{reading: make(chan struct{}), release: make(chan struct{}), closed: make(chan struct{})}
+			release := sync.OnceFunc(func() { close(b.release) })
+			defer release()
+			conf := Config{CacheDir: "memory", BlockSize: 256 << 10, MaxUpload: 1, MaxDownload: 1, Compress: algo, GetTimeout: 100 * time.Millisecond}
+			s := NewCachedStore(b, conf, nil)
+			p := NewOffPage(4096)
+			defer p.Release()
+			_, err := s.NewReader(9, 4096).ReadAt(context.Background(), p, 0)
+			require.Error(t, err)
+			select {
+			case <-b.reading:
+			case <-time.After(time.Second):
+				t.Fatal("reader not started")
+			}
+			require.False(t, CanRestart(s))
+			go Shutdown(s)
+			select {
+			case <-b.closed:
+				t.Fatal("closed with a live response body")
+			case <-time.After(50 * time.Millisecond):
+			}
+			release()
+			select {
+			case <-b.closed:
+			case <-time.After(time.Second):
+				t.Fatal("store did not close")
+			}
+			require.True(t, b.bodyClosed.Load())
+			_, err = s.NewReader(10, 4096).ReadAt(context.Background(), p, 0)
+			require.ErrorContains(t, err, "chunk store")
+		})
+	}
+}

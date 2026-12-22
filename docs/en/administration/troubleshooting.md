@@ -202,6 +202,12 @@ In such case:
   * For Linux, `juicefs umount --force` is translated to `umount --lazy`, file system will be detached, but opened files remain, FUSE client will exit when file descriptors are released.
   * For macOS, `juicefs umount --force` is translated to `umount -f`, file system will be forcibly unmounted and opened files will be closed immediately.
 
+During a graceful unmount, the client waits for active compactions, writeback uploads, their cleanup, and outstanding GET, PUT and DELETE requests before closing the object store. If the backend cannot cancel a timed-out request, the client process may keep running after the mount point disappears.
+
+`--max-uploads` also limits concurrent compactions. Failed compactions retain their slots until cleanup finishes. When all slots are taken, new compactions return an error so foreground writes do not have to wait for cleanup.
+
+During a graceful upgrade (SIGHUP), the old client keeps serving requests if it detects busy storage. Retry the upgrade later. Once FUSE has stopped and the state has been saved, the old client waits up to 10 seconds for storage shutdown. If the timeout expires, the process exits and cleanup may be incomplete.
+
 ## Fail to mount jfs after system reboot {#netmount}
 
 Minimized Linux distribution, such as Alpine, may lack the 'netmount' package within their base image. The absence of the 'netmount' package can lead to failure in automatically mounting network file system like JuiceFS defined in '/etc/fstab' post-rebooting. To rectify this problem, following is the recommended method to install the 'netmount' package, using Alpine as an example:

@@ -29,6 +29,7 @@ import (
 	"runtime"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"testing"
 	"time"
@@ -38,6 +39,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/agiledragon/gomonkey/v2"
+	"github.com/juicedata/juicefs/pkg/chunk"
 	"github.com/juicedata/juicefs/pkg/meta"
 	"github.com/juicedata/juicefs/pkg/object"
 	"github.com/juicedata/juicefs/pkg/utils"
@@ -219,6 +221,9 @@ func TestMountShutdown(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			hook.Reset()
 			store := &mountTestStore{}
+			cached := chunk.NewCachedStore(store, chunk.Config{
+				CacheDir: "memory", BlockSize: 1 << 20, MaxUpload: 1, MaxDownload: 1, Compress: "lz4",
+			}, nil)
 			shutdownMount(mp, func(path string) error {
 				require.Empty(t, path)
 				store.calls = append(store.calls, "flush")
@@ -226,7 +231,7 @@ func TestMountShutdown(t *testing.T) {
 			}, func() error {
 				store.calls = append(store.calls, "close")
 				return tc.closeErr
-			}, store)
+			}, cached)
 			assert.Equal(t, []string{"flush", "close", "shutdown"}, store.calls)
 
 			var messages []string
@@ -242,6 +247,105 @@ func TestMountShutdown(t *testing.T) {
 			}
 		})
 	}
+}
+
+type latePutStore struct {
+	object.ObjectStorage
+	block           atomic.Bool
+	started         chan string
+	release, closed chan struct{}
+}
+
+func (s *latePutStore) Put(ctx context.Context, key string, r io.Reader, attrs ...object.AttrGetter) error {
+	if s.block.Swap(false) {
+		s.started <- key
+		<-s.release
+		ctx = context.Background() // model a backend that ignores cancellation
+	}
+	return s.ObjectStorage.Put(ctx, key, r, attrs...)
+}
+
+func (s *latePutStore) Shutdown() { close(s.closed) }
+
+func TestMountShutdownDuringCompaction(t *testing.T) {
+	cfg := meta.DefaultConf()
+	cfg.NoBGJob = true
+	m := meta.NewClient("badger://"+t.TempDir(), cfg)
+	defer m.Shutdown()
+	require.NoError(t, m.Init(&meta.Format{Name: "test", BlockSize: 1024, DirStats: true}, false))
+	mem, err := object.CreateStorage("mem", "", "", "", "")
+	require.NoError(t, err)
+	blob := &latePutStore{ObjectStorage: mem, started: make(chan string, 1), release: make(chan struct{}), closed: make(chan struct{})}
+	release := sync.OnceFunc(func() { close(blob.release) })
+	defer release()
+	conf := chunk.Config{CacheDir: "memory", BlockSize: 1 << 20, BufferSize: 64 << 20,
+		MaxUpload: 2, MaxDownload: 2, MaxRetries: 1, PutTimeout: 100 * time.Millisecond, Compress: "lz4"}
+	store := chunk.NewCachedStore(blob, conf, nil)
+	registerMetaMsg(m, store, &conf)
+	require.NoError(t, m.NewSession(true))
+	ctx := meta.Background()
+	var ino meta.Ino
+	require.Zero(t, m.Create(ctx, meta.RootInode, "f", 0644, 0, 0, &ino, &meta.Attr{}))
+	// Reading five slices schedules a real single-block compaction.
+	for i := uint32(0); i < 5; i++ {
+		var id uint64
+		require.Zero(t, m.NewSlice(ctx, &id))
+		w := store.NewWriter(id, 0)
+		_, err := w.WriteAt(make([]byte, 4096), 0)
+		require.NoError(t, err)
+		require.NoError(t, w.Finish(4096))
+		require.Zero(t, m.Write(ctx, ino, 0, i*4096, meta.Slice{Id: id, Size: 4096, Len: 4096}, time.Now()))
+	}
+	require.Zero(t, m.Close(ctx, ino))
+	blob.block.Store(true)
+	var before, after []meta.Slice
+	require.Zero(t, m.Read(ctx, ino, 0, &before))
+	var key string
+	select {
+	case key = <-blob.started:
+	case <-time.After(5 * time.Second):
+		t.Fatal("compaction PUT did not start")
+	}
+	// The retry finishes first. The session can close, but the mount must
+	// retain the backend for cleanup of the unpublished output.
+	session := make(chan error, 1)
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		shutdownMount("/test", func(string) error { return nil }, func() error {
+			err := m.CloseSession()
+			session <- err
+			return err
+		}, store)
+	}()
+	select {
+	case err := <-session:
+		require.NoError(t, err)
+	case <-time.After(5 * time.Second):
+		t.Fatal("session blocked on the timed-out PUT")
+	}
+	_, err = mem.Head(ctx, key)
+	require.NoError(t, err, "retry must have written the output")
+	select {
+	case <-blob.closed:
+		t.Fatal("mount closed storage before the timed-out PUT returned")
+	case <-time.After(100 * time.Millisecond):
+	}
+	release()
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("mount did not finish shutdown")
+	}
+	select {
+	case <-blob.closed:
+	default:
+		t.Fatal("mount did not close storage")
+	}
+	_, err = mem.Head(ctx, key)
+	require.ErrorIs(t, err, os.ErrNotExist)
+	require.Zero(t, m.Read(ctx, ino, 0, &after))
+	require.Equal(t, before, after)
 }
 
 func TestFtruncate(t *testing.T) {

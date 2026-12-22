@@ -649,15 +649,15 @@ func mount(c *cli.Context) error {
 		return nil
 	})
 	v := vfs.NewVFS(vfsConf, metaCli, store, registerer, registry)
-	installHandler(metaCli, mp, v, blob)
+	installHandler(metaCli, mp, v)
 	v.UpdateFormat = updateFormat(c)
 	initBackgroundTasks(c, vfsConf, metaConf, metaCli, blob, registerer, registry)
 	mountMain(v, c)
-	shutdownMount(metaConf.MountPoint, v.FlushAll, metaCli.CloseSession, blob)
+	shutdownMount(metaConf.MountPoint, v.FlushAll, metaCli.CloseSession, store)
 	return nil
 }
 
-func shutdownMount(mp string, flushAll func(string) error, closeSession func() error, blob object.ObjectStorage) {
+func shutdownMount(mp string, flushAll func(string) error, closeSession func() error, store chunk.ChunkStore) {
 	flushErr := flushAll("")
 	if flushErr != nil {
 		logger.Errorf("flush all delayed data: %s, mountpoint: %q", flushErr, mp)
@@ -666,7 +666,7 @@ func shutdownMount(mp string, flushAll func(string) error, closeSession func() e
 	if closeErr != nil {
 		logger.Errorf("close session: %s, mountpoint: %q", closeErr, mp)
 	}
-	object.Shutdown(blob)
+	chunk.Shutdown(store)
 	if flushErr == nil && closeErr == nil {
 		logger.Infof("The juicefs mount process exit successfully, mountpoint: %q", mp)
 	}

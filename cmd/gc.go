@@ -180,13 +180,19 @@ func gc(ctx *cli.Context) error {
 		spin := progress.AddDoubleSpinnerTwo("Compacted slices", "Compacted data")
 		m.OnMsg(meta.CompactChunk, func(args ...interface{}) error {
 			slices := args[0].([]meta.Slice)
-			err := vfs.Compact(chunkConf, store, slices, args[1].(uint64), args[2].(uint8))
+			if err := vfs.Compact(chunkConf, store, slices, args[1].(uint64), args[2].(uint8)); err != nil {
+				// Wait for the failed output to release its slot before this
+				// worker takes another chunk. GC has no foreground writer.
+				chunk.Drain(store)
+				return err
+			}
 			for _, s := range slices {
 				spin.IncrInt64(int64(s.Len))
 			}
-			return err
+			return nil
 		})
-		if st := m.CompactAll(meta.Background(), ctx.Int("threads"), bar); st == 0 {
+		// Each compaction reserves a slot through cleanup.
+		if st := m.CompactAll(meta.Background(), min(threads, chunkConf.MaxUpload), bar); st == 0 {
 			if progress.Quiet {
 				cn, b := spin.Current()
 				logger.Infof("Compacted %d chunks (%d slices, %d bytes).", bar.Current(), cn, b)
@@ -212,6 +218,8 @@ func gc(ctx *cli.Context) error {
 		return errors.Errorf("scan trash slices: %s", err)
 	}
 	m.WaitDeleteSlices()
+	// Failed compactions can still be removing unpublished output.
+	chunk.Drain(store)
 	m.OnMsg(meta.DeleteSlice, func(args ...interface{}) error {
 		return errors.New("stop deleting slice")
 	})

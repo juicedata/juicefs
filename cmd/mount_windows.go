@@ -23,7 +23,6 @@ import (
 	"strconv"
 
 	"github.com/juicedata/juicefs/pkg/meta"
-	"github.com/juicedata/juicefs/pkg/object"
 	"github.com/juicedata/juicefs/pkg/utils"
 	"github.com/juicedata/juicefs/pkg/vfs"
 	"github.com/juicedata/juicefs/pkg/winfsp"
@@ -191,7 +190,7 @@ func setFuseOption(c *cli.Context, format *meta.Format, vfsConf *vfs.Config) {}
 
 func launchMount(c *cli.Context, mp string, conf *vfs.Config) error { return nil }
 
-func installHandler(m meta.Meta, mp string, v *vfs.VFS, blob object.ObjectStorage) {}
+func installHandler(m meta.Meta, mp string, v *vfs.VFS) {}
 
 func tryToInstallMountExec() error { return nil }
 
