@@ -302,8 +302,11 @@ type baseMeta struct {
 	sesMu        sync.RWMutex
 	aclCache     aclAPI.Cache
 
-	sessCtx Context
-	sessWG  sync.WaitGroup
+	// Serialize startup and teardown without holding sesMu while waiting
+	// for refresh and compaction workers that need its read lock.
+	sessionLifecycle sync.Mutex
+	sessCtx          Context
+	sessWG           sync.WaitGroup
 
 	dSliceMu sync.Mutex
 	dSliceWG sync.WaitGroup
@@ -801,6 +804,13 @@ func (m *baseMeta) currentSessionInfo() []byte {
 }
 
 func (m *baseMeta) NewSession(record bool) error {
+	m.sessionLifecycle.Lock()
+	defer m.sessionLifecycle.Unlock()
+	return m.startSession(record)
+}
+
+// The caller holds sessionLifecycle until all session workers are registered.
+func (m *baseMeta) startSession(record bool) error {
 	m.sesMu.Lock()
 	m.umounting = false
 	m.sessCtx = Background()
@@ -1021,6 +1031,8 @@ func (m *baseMeta) CleanStaleSessions(ctx Context) {
 }
 
 func (m *baseMeta) CloseSession() error {
+	m.sessionLifecycle.Lock()
+	defer m.sessionLifecycle.Unlock()
 	m.FlushSession()
 	m.sesMu.Lock()
 	m.umounting = true

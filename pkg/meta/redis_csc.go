@@ -337,7 +337,7 @@ func (c *redisCache) onInvalidateConnect(ctx context.Context, cn *redis.Conn) er
 	return err
 }
 
-func (m *redisMeta) preloadCache() {
+func (m *redisMeta) preloadCache(ctx Context) {
 	if m.cache == nil {
 		return
 	}
@@ -345,17 +345,20 @@ func (m *redisMeta) preloadCache() {
 		return
 	}
 	start := time.Now()
-	ctx := Background()
 	attr := &Attr{}
 	if eno := m.doGetAttr(ctx, m.root, attr); eno != 0 {
-		logger.Warnf("failed to get root inode %d attribute: %d", m.root, eno)
+		if !ctx.Canceled() {
+			logger.Warnf("failed to get root inode %d attribute: %d", m.root, eno)
+		}
 		return
 	}
 
 	term := m.cache.entryTerm(m.root)
 	var entries []*Entry
 	if eno := m.doReaddir(ctx, m.root, 1, &entries, m.cache.preload); eno != 0 {
-		logger.Warnf("failed to read root %d directory: %d", m.root, eno)
+		if !ctx.Canceled() {
+			logger.Warnf("failed to read root %d directory: %d", m.root, eno)
+		}
 		return
 	}
 	for _, entry := range entries {

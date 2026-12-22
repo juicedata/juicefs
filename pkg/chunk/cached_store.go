@@ -590,6 +590,14 @@ func (s *wSlice) endCompaction() {
 }
 
 func (s *wSlice) Abort() {
+	// upload detaches submitted pages before starting the worker. Free the
+	// rest now so a stalled PUT cannot keep a sparse output in memory.
+	for i := range s.pages {
+		for _, b := range s.pages[i] {
+			freePage(b)
+		}
+		s.pages[i] = nil
+	}
 	if s.uploads != nil {
 		s.uploadFailed.Store(true)
 		// A foreground write can be waiting for this compaction. Keep the
@@ -605,12 +613,6 @@ func (s *wSlice) Abort() {
 }
 
 func (s *wSlice) abort() {
-	for i := range s.pages {
-		for _, b := range s.pages[i] {
-			freePage(b)
-		}
-		s.pages[i] = nil
-	}
 	// Delete only submitted blocks. The last key uses the actual length,
 	// even though FlushTo rounds up to a block boundary.
 	s.length = min(s.uploaded, s.length)

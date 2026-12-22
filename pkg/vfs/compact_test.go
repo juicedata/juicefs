@@ -293,6 +293,25 @@ func TestCompactBoundsAbortCleanup(t *testing.T) {
 	for id := uint64(51); id < 59; id++ {
 		require.ErrorIs(t, Compact(conf, store, sl, id, 0), syscall.EBUSY)
 	}
+	// Even under memory pressure a full cleanup queue must fail fast.
+	pressure := utils.Alloc(2 << 20)
+	busyConf := conf
+	busyConf.BufferSize = 1 << 20
+	done := make(chan error, 1)
+	go func() { done <- Compact(busyConf, store, sl[:1], 59, 0) }()
+	select {
+	case err := <-done:
+		utils.Free(pressure)
+		require.ErrorIs(t, err, syscall.EBUSY)
+	case <-time.After(time.Second):
+		utils.Free(pressure)
+		t.Error("compaction waited for memory despite having no slot")
+		select {
+		case <-done:
+		case <-time.After(time.Second):
+			t.Fatal("compaction still waiting after memory was released")
+		}
+	}
 	drained := make(chan struct{})
 	go func() { chunk.Drain(store); close(drained) }()
 	select {

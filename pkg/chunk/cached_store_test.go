@@ -672,6 +672,40 @@ func (b *pendingWritebackStore) Delete(ctx context.Context, key string, a ...obj
 
 func (b *pendingWritebackStore) Shutdown() { close(b.closed) }
 
+func TestAbortReleasesUnsubmittedPages(t *testing.T) {
+	mem, err := object.CreateStorage("mem", "", "", "", "")
+	require.NoError(t, err)
+	b := &pendingWritebackStore{ObjectStorage: mem, started: make(chan string, 1), release: make(chan struct{}), closed: make(chan struct{})}
+	const size = 256 << 10
+	store := NewCachedStore(b, Config{BlockSize: size, MaxUpload: 1, CacheDir: "memory", Compress: "none"}, nil)
+	defer Shutdown(store)
+	release := sync.OnceFunc(func() { close(b.release) })
+	defer release()
+
+	w, err := NewCompactionWriter(store, 42, 0)
+	require.NoError(t, err)
+	abort := sync.OnceFunc(w.Abort)
+	defer abort()
+	_, err = w.WriteAt(make([]byte, 2*size), 0)
+	require.NoError(t, err)
+	require.NoError(t, w.FlushTo(size))
+	select {
+	case <-b.started:
+	case <-time.After(5 * time.Second):
+		t.Fatal("first PUT did not start")
+	}
+	// A sparse compaction can fail a read with a large hole still buffered.
+	// Keeping those pages until the PUT returns stalls the memory throttle.
+	pending := w.(*wSlice).pages[1][0]
+	abort()
+	require.Empty(t, pending.Data, "unsubmitted page still held by abort cleanup")
+	require.False(t, CanRestart(store))
+	require.Zero(t, b.deletes.Load())
+	release()
+	Drain(store)
+	require.Equal(t, int32(1), b.deletes.Load())
+}
+
 func TestShutdownWaitsForWritebackCleanup(t *testing.T) {
 	for _, tc := range []struct {
 		delay time.Duration

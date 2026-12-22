@@ -1627,6 +1627,9 @@ func testCompaction(t *testing.T, m Meta, trash bool) {
 	}
 	defer func() {
 		_ = m.Unlink(ctx, 1, "f")
+		// The next Init may resync SQL tables. Let asynchronous file deletion
+		// finish using the current schema before closing this test session.
+		require.Eventually(t, func() bool { return len(m.getBase().maxDeleting) == 0 }, 3*time.Second, 10*time.Millisecond)
 	}()
 
 	// random write
@@ -2349,6 +2352,86 @@ func testCopyFileRange(t *testing.T, m Meta) {
 	}
 }
 
+func newSessionTestMeta(t *testing.T, engine string) Meta {
+	t.Helper()
+	conf := testConfig()
+	conf.NoBGJob = true
+	conf.MaxDeletes = 1
+	var m Meta
+	var err error
+	switch engine {
+	case "badger":
+		m, err = newKVMeta(engine, t.TempDir(), conf)
+	case "sqlite3":
+		m, err = newSQLMeta(engine, t.TempDir()+"/test.db", conf)
+	case "redis":
+		m, err = newRedisMeta(engine, "127.0.0.1:6379/10", conf)
+	}
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, m.Shutdown()) })
+	if r, ok := m.(*redisMeta); ok {
+		// Only remove keys owned by this subtest, even on a standalone Redis.
+		r.prefix = fmt.Sprintf("{compaction-%d}", time.Now().UnixNano())
+		t.Cleanup(func() { require.NoError(t, r.Reset()) })
+	}
+	return m
+}
+
+type blockedSessionEngine struct {
+	engine
+	started, release chan struct{}
+}
+
+func (e *blockedSessionEngine) cacheACLs(ctx Context) error {
+	err := e.engine.cacheACLs(ctx)
+	close(e.started)
+	<-e.release
+	return err
+}
+
+func TestCloseSessionWaitsForStartup(t *testing.T) {
+	for _, engine := range []string{"badger", "sqlite3", "redis"} {
+		t.Run(engine, func(t *testing.T) {
+			m := newSessionTestMeta(t, engine)
+			require.NoError(t, m.Init(testFormat(), false))
+			base := m.getBase()
+			gate := &blockedSessionEngine{base.en, make(chan struct{}), make(chan struct{})}
+			base.en = gate
+			release := sync.OnceFunc(func() { close(gate.release) })
+			defer release()
+
+			// Pause before the flush and deletion workers have been registered.
+			opened, closed := make(chan error, 1), make(chan error, 1)
+			go func() { opened <- m.NewSession(false) }()
+			select {
+			case <-gate.started:
+			case <-time.After(5 * time.Second):
+				t.Fatal("session startup did not reach cacheACLs")
+			}
+			go func() { closed <- m.CloseSession() }()
+			select {
+			case err := <-closed:
+				t.Errorf("session closed during initialization: %v", err)
+				release()
+				require.NoError(t, <-opened)
+				require.NoError(t, m.CloseSession())
+				return
+			case <-time.After(50 * time.Millisecond):
+			}
+			release()
+			select {
+			case err := <-closed:
+				require.NoError(t, err)
+			case <-time.After(5 * time.Second):
+				t.Fatal("close did not finish after startup")
+			}
+			require.NoError(t, <-opened)
+			require.True(t, base.sessCtx.Canceled())
+			require.Nil(t, base.dslices)
+		})
+	}
+}
+
 func TestCloseSessionWaitsForCompaction(t *testing.T) {
 	for _, engine := range []string{"badger", "sqlite3", "redis"} {
 		t.Run(engine, func(t *testing.T) {
@@ -2366,26 +2449,7 @@ func testCloseSessionWaitsForCompaction(t *testing.T, engine string) {
 		{"read", 5, false}, {"write", 99, false}, {"failed", 5, true}, {"reopen", 5, false}, {"no-trash", 5, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			conf := testConfig()
-			conf.NoBGJob = true
-			conf.MaxDeletes = 1
-			var m Meta
-			var err error
-			switch engine {
-			case "badger":
-				m, err = newKVMeta(engine, t.TempDir(), conf)
-			case "sqlite3":
-				m, err = newSQLMeta(engine, t.TempDir()+"/test.db", conf)
-			case "redis":
-				m, err = newRedisMeta(engine, "127.0.0.1:6379/10", conf)
-			}
-			require.NoError(t, err)
-			defer m.Shutdown()
-			if r, ok := m.(*redisMeta); ok {
-				// Only remove keys owned by this subtest, even on a standalone Redis.
-				r.prefix = fmt.Sprintf("{compaction-%d}", time.Now().UnixNano())
-				defer func() { require.NoError(t, r.Reset()) }()
-			}
+			m := newSessionTestMeta(t, engine)
 			base := m.getBase()
 			f := testFormat()
 			f.TrashDays, f.BlockSize = 1, 4096
