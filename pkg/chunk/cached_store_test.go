@@ -707,6 +707,16 @@ func TestShutdownWaitsForWritebackCleanup(t *testing.T) {
 					t.Fatal("PUT retry did not finish")
 				}
 			}
+			if tc.retry && tc.delay > 0 {
+				// The only uploader must keep draining unrelated staged blocks
+				// while the original PUT is still running.
+				require.NoError(t, forgetSlice(store, 43, conf.BlockSize))
+				next := sliceForRead(43, conf.BlockSize, store.(*cachedStore)).key(0)
+				require.Eventually(t, func() bool {
+					_, err := mem.Head(context.Background(), next)
+					return err == nil
+				}, 2*time.Second, 10*time.Millisecond)
+			}
 			require.False(t, CanRestart(store))
 			go Shutdown(store)
 			select {

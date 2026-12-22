@@ -23,6 +23,7 @@ import (
 	"os"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"testing"
 	"time"
 
@@ -290,7 +291,7 @@ func TestCompactBoundsAbortCleanup(t *testing.T) {
 		t.Fatal("cleanup not started")
 	}
 	for id := uint64(51); id < 59; id++ {
-		require.ErrorContains(t, Compact(conf, store, sl, id, 0), "compaction capacity exhausted")
+		require.ErrorIs(t, Compact(conf, store, sl, id, 0), syscall.EBUSY)
 	}
 	drained := make(chan struct{})
 	go func() { chunk.Drain(store); close(drained) }()

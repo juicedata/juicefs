@@ -1092,6 +1092,8 @@ juicefs clone -p /mnt/jfs/file1 /mnt/jfs/file2
 
 Performs fragmentation optimization, merging, or cleaning of non-contiguous slices in the given directory to improve read performance. For detailed information, refer to [「Status Check and Maintenance」](../administration/status_check_and_maintenance.md).
 
+When all compaction slots are busy, the mounted client retries up to the limit set by `--io-retries`. The command excludes failed chunks from the completed count and exits with a nonzero status on failure.
+
 #### Overview
 
 ```shell

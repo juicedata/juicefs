@@ -1084,6 +1084,8 @@ juicefs clone -p /mnt/jfs/file1 /mnt/jfs/file2
 
 对给定的目录执行碎片整理，合并或清理不连续的 slice，从而提升读性能。详细介绍参考[「状态检查和维护」](../administration/status_check_and_maintenance.md)。
 
+手动碎片整理达到并发上限时，挂载客户端会重试，次数由 `--io-retries` 控制。失败的块不计入完成数，命令会以非零状态退出。
+
 #### 概览
 
 ```shell

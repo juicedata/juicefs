@@ -62,6 +62,7 @@ func compact(ctx *cli.Context) error {
 		coCnt = math.MaxUint16
 	}
 
+	var firstErr error
 	paths := ctx.Args().Slice()
 	for i := 0; i < len(paths); i++ {
 		path, err := filepath.Abs(paths[i])
@@ -72,6 +73,9 @@ func compact(ctx *cli.Context) error {
 		inodeNo, err := utils.GetFileInode(path)
 		if err != nil {
 			logger.Errorf("lookup inode for %q error: %v", path, err)
+			if firstErr == nil {
+				firstErr = err
+			}
 			continue
 		}
 		inode := meta.Ino(inodeNo)
@@ -82,9 +86,12 @@ func compact(ctx *cli.Context) error {
 
 		if err = doCompact(inode, path, uint16(coCnt)); err != nil {
 			logger.Error(err)
+			if firstErr == nil {
+				firstErr = err
+			}
 		}
 	}
-	return nil
+	return firstErr
 }
 
 func doCompact(inode meta.Ino, path string, coCnt uint16) error {

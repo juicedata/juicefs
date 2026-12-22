@@ -2283,7 +2283,7 @@ func (m *baseMeta) Write(ctx Context, inode Ino, indx uint32, off uint32, slice 
 			if numSlices < maxSlices {
 				m.compactChunkAsync(inode, indx, int(attr.Tier))
 			} else {
-				m.compactChunk(inode, indx, true, false, int(attr.Tier))
+				_ = m.compactChunk(inode, indx, true, false, int(attr.Tier))
 			}
 		}
 	}
@@ -2920,7 +2920,7 @@ func (m *baseMeta) CompactAll(ctx Context, threads int, bar *utils.Bar) syscall.
 		go func() {
 			for c := range ch {
 				logger.Debugf("Compacting chunk %d:%d (%d slices)", c.inode, c.indx, c.slices)
-				m.compactChunk(c.inode, c.indx, false, true, -1)
+				_ = m.compactChunk(c.inode, c.indx, false, true, -1)
 				bar.Increment()
 			}
 			wg.Done()
@@ -2945,20 +2945,20 @@ func (m *baseMeta) compactChunkAsync(inode Ino, indx uint32, tierID int) {
 		return
 	}
 	m.sessWG.Go(func() {
-		m.compactChunk(inode, indx, false, false, tierID)
+		_ = m.compactChunk(inode, indx, false, false, tierID)
 	})
 }
 
-func (m *baseMeta) compactChunk(inode Ino, indx uint32, once, force bool, tierID int) {
+func (m *baseMeta) compactChunk(inode Ino, indx uint32, once, force bool, tierID int) syscall.Errno {
 	if m.conf.NoCompact {
-		return
+		return syscall.EPERM
 	}
 	// avoid too many or duplicated compaction
 	k := uint64(inode) + (uint64(indx) << 40)
 	m.Lock()
 	if m.sessCtx != nil && m.sessCtx.Canceled() {
 		m.Unlock()
-		return
+		return syscall.EINTR
 	}
 	if once || force {
 		for m.compacting[k] {
@@ -2968,7 +2968,7 @@ func (m *baseMeta) compactChunk(inode Ino, indx uint32, once, force bool, tierID
 		}
 	} else if len(m.compacting) > 10 || m.compacting[k] {
 		m.Unlock()
-		return
+		return 0
 	}
 	m.compacting[k] = true
 	m.Unlock()
@@ -2980,14 +2980,14 @@ func (m *baseMeta) compactChunk(inode Ino, indx uint32, once, force bool, tierID
 
 	ss, st := m.en.doRead(Background(), inode, indx)
 	if st != 0 {
-		return
+		return st
 	}
 	if ss == nil {
 		logger.Errorf("Corrupt value for inode %d chunk indx %d", inode, indx)
-		return
+		return syscall.EIO
 	}
 	if once && len(ss) < maxSlices {
-		return
+		return 0
 	}
 	if len(ss) > maxCompactSlices {
 		ss = ss[:maxCompactSlices]
@@ -2996,7 +2996,7 @@ func (m *baseMeta) compactChunk(inode Ino, indx uint32, once, force bool, tierID
 	compacted := ss[skipped:]
 	pos, size, slices := compactChunk(compacted)
 	if len(compacted) < 2 || size == 0 {
-		return
+		return 0
 	}
 	for _, s := range ss[:skipped] {
 		if pos+size > s.pos && s.pos+s.len > pos {
@@ -3010,22 +3010,25 @@ func (m *baseMeta) compactChunk(inode Ino, indx uint32, once, force bool, tierID
 
 	var id uint64
 	if st = m.NewSlice(Background(), &id); st != 0 {
-		return
+		return st
 	}
 	logger.Debugf("compact %d:%d: skipped %d slices (%d bytes) %d slices (%d bytes)", inode, indx, skipped, pos, len(compacted), size)
 	if tierID == -1 {
 		var attr Attr
 		if eno := m.GetAttr(Background(), inode, &attr); eno != 0 {
-			return
+			return eno
 		}
 		tierID = int(attr.Tier)
 	}
 	err := m.newMsg(CompactChunk, slices, id, uint8(tierID))
 	if err != nil {
+		if errors.Is(err, syscall.EBUSY) {
+			return syscall.EBUSY
+		}
 		if !strings.Contains(err.Error(), "not exist") && !strings.Contains(err.Error(), "not found") {
 			logger.Warnf("compact %d %d with %d slices: %s", inode, indx, len(compacted), err)
 		}
-		return
+		return syscall.EIO
 	}
 
 	var dsbuf []byte
@@ -3051,14 +3054,16 @@ func (m *baseMeta) compactChunk(inode Ino, indx uint32, once, force bool, tierID
 	} else {
 		logger.Warnf("compact %d %d: %s; slice %d (%d bytes) may be orphaned, will be cleaned by gc",
 			inode, indx, st, id, size)
+		return st
 	}
 
 	if force {
 		m.Lock()
 		delete(m.compacting, k)
 		m.Unlock()
-		m.compactChunk(inode, indx, once, force, tierID)
+		return m.compactChunk(inode, indx, once, force, tierID)
 	}
+	return 0
 }
 
 func (m *baseMeta) Compact(ctx Context, inode Ino, concurrency int, preFunc, postFunc func()) syscall.Errno {
@@ -3069,6 +3074,8 @@ func (m *baseMeta) Compact(ctx Context, inode Ino, concurrency int, preFunc, pos
 	}
 	inode = m.checkRoot(inode)
 	var wg sync.WaitGroup
+	var firstErr syscall.Errno
+	var once sync.Once
 	// compact
 	chunkChan := make(chan cchunk, 10000)
 	for i := 0; i < concurrency; i++ {
@@ -3076,10 +3083,26 @@ func (m *baseMeta) Compact(ctx Context, inode Ino, concurrency int, preFunc, pos
 		go func() {
 			defer wg.Done()
 			for c := range chunkChan {
-				m.compactChunk(c.inode, c.indx, false, true, int(attr.Tier))
-				postFunc()
-				if ctx.Canceled() {
-					return
+				// Only explicit compaction retries admission. Drop the per-chunk
+				// reservation between attempts so foreground writes can proceed.
+				for attempt := 0; ; attempt++ {
+					if ctx.Canceled() {
+						return
+					}
+					st := m.compactChunk(c.inode, c.indx, false, true, int(attr.Tier))
+					if st == 0 {
+						postFunc()
+						break
+					}
+					if st != syscall.EBUSY || attempt >= m.conf.Retries {
+						once.Do(func() { firstErr = st })
+						break
+					}
+					select {
+					case <-ctx.Done():
+						return
+					case <-time.After(10 * time.Millisecond << min(attempt, 7)):
+					}
 				}
 			}
 		}()
@@ -3108,8 +3131,12 @@ func (m *baseMeta) Compact(ctx Context, inode Ino, concurrency int, preFunc, pos
 
 	if st != 0 {
 		logger.Errorf("walk error [inode %v]: %v", inode, st)
+		return st
 	}
-	return st
+	if ctx.Canceled() {
+		return syscall.EINTR
+	}
+	return firstErr
 }
 
 func (m *baseMeta) fileDeleted(opened, force bool, inode Ino, length uint64) {

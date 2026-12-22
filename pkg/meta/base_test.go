@@ -1585,7 +1585,7 @@ func testCaseIncensiHardlinkRename(t *testing.T, m Meta) {
 }
 
 type compactor interface {
-	compactChunk(inode Ino, indx uint32, once, force bool, tierID int)
+	compactChunk(inode Ino, indx uint32, once, force bool, tierID int) syscall.Errno
 }
 
 func testCompaction(t *testing.T, m Meta, trash bool) {
@@ -1828,6 +1828,41 @@ func testCompaction(t *testing.T, m Meta, trash bool) {
 	if scanned != 1 {
 		t.Fatalf("compact mounted root should scan 1 chunk, but scanned %d", scanned)
 	}
+
+	// A busy writer must not turn a skipped chunk into successful progress.
+	for i := uint32(0); i < 2; i++ {
+		var id uint64
+		require.Zero(t, m.NewSlice(ctx, &id))
+		require.Zero(t, m.Write(ctx, inFile, 0, i*4096, Slice{Id: id, Size: 4096, Len: 4096}, time.Now()))
+	}
+	var completed, attempts int
+	compact := func() syscall.Errno {
+		return m.Compact(ctx, inFile, 1, func() {}, func() { completed++ })
+	}
+	m.OnMsg(CompactChunk, func(...interface{}) error { return errors.New("upload failed") })
+	require.Equal(t, syscall.EIO, compact())
+	require.Zero(t, completed)
+	canceled := Background()
+	m.OnMsg(CompactChunk, func(...interface{}) error {
+		canceled.Cancel()
+		return syscall.EBUSY
+	})
+	require.Equal(t, syscall.EINTR, m.Compact(canceled, inFile, 1, func() {}, func() { completed++ }))
+	require.Zero(t, completed)
+	m.OnMsg(CompactChunk, func(...interface{}) error {
+		attempts++
+		if attempts == 1 {
+			return fmt.Errorf("no slot: %w", syscall.EBUSY)
+		}
+		return nil
+	})
+	require.Zero(t, compact())
+	require.Equal(t, 2, attempts)
+	require.Equal(t, 1, completed)
+	var merged []Slice
+	require.Zero(t, m.Read(ctx, inFile, 0, &merged))
+	require.Len(t, merged, 1)
+
 	for _, dir := range []Ino{inDir, outDir} {
 		if st := m.Unlink(ctx, dir, "f"); st != 0 {
 			t.Fatalf("unlink file: %s", st)

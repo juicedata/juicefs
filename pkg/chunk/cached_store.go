@@ -28,6 +28,7 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"time"
 
 	"github.com/juicedata/juicefs/pkg/compress"
@@ -264,7 +265,7 @@ func NewCompactionWriter(store ChunkStore, id uint64, tierID uint8) (Writer, err
 		case s.store.compactionSlots <- struct{}{}:
 		default:
 			s.store.jobs.RUnlock()
-			return nil, errors.New("compaction capacity exhausted")
+			return nil, fmt.Errorf("compaction capacity exhausted: %w", syscall.EBUSY)
 		}
 		s.uploads = new(uploadGroup)
 	}
@@ -500,23 +501,23 @@ func (s *wSlice) upload(indx int) {
 				}
 			} else {
 				if s.store.conf.UploadDelay == 0 && s.store.canUpload() && s.store.beginJob() {
-					defer s.store.jobs.RUnlock()
 					select {
 					case s.store.currentUpload <- struct{}{}:
 						// Publish the pending key before acknowledging the write:
 						// Remove can run as soon as Finish returns.
 						item := s.store.trackStaging(key, stagingPath, time.Now())
 						if item.uploading.CompareAndSwap(false, true) {
-							defer item.uploading.Store(false)
 							s.errors <- nil
 							s.store.uploadStagedBlock(ctx, item, block)
 						} else {
 							<-s.store.currentUpload
+							s.store.jobs.RUnlock()
 							block.Release()
 							s.errors <- nil
 						}
 						return
 					default:
+						s.store.jobs.RUnlock()
 					}
 				}
 				block.Release()
@@ -764,6 +765,7 @@ type cachedStore struct {
 	jobs            sync.RWMutex
 	requests        sync.RWMutex
 	compactionSlots chan struct{}
+	lateWritebacks  chan struct{}
 	closed          bool
 	storage         object.ObjectStorage
 	bcache          CacheManager
@@ -962,6 +964,7 @@ func NewCachedStore(storage object.ObjectStorage, config Config, reg prometheus.
 		conf:            config,
 		currentUpload:   make(chan struct{}, config.MaxUpload),
 		compactionSlots: make(chan struct{}, max(1, config.MaxUpload)),
+		lateWritebacks:  make(chan struct{}, config.MaxUpload),
 		currentDownload: make(chan struct{}, config.MaxDownload),
 		compressor:      compressor,
 		seekable:        compressor.CompressBound(0) == 0,
@@ -1153,24 +1156,10 @@ func parseObjOrigSize(key string) int {
 	return l
 }
 
-func (store *cachedStore) uploadStagingFile(key string, stagingPath string) {
-	if !store.beginJob() {
-		return
-	}
-	defer store.jobs.RUnlock()
-	store.pendingMutex.Lock()
-	item, ok := store.pendingKeys[key]
-	store.pendingMutex.Unlock()
-	if !ok {
-		logger.Debugf("Key %s is not needed, drop it", key)
-		return
-	}
-	defer func() {
-		item.uploading.Store(false)
-	}()
-
-	if !store.canUpload() {
-		return
+func (store *cachedStore) readStagingFile(item *pendingItem) (*Page, uint8) {
+	key, stagingPath := item.key, item.fpath
+	if !store.canUpload() || !store.isPendingValid(key) {
+		return nil, 0
 	}
 
 	blen := parseObjOrigSize(key)
@@ -1181,7 +1170,7 @@ func (store *cachedStore) uploadStagingFile(key string, stagingPath string) {
 		} else {
 			logger.Debugf("Key %s is not needed, drop it", key)
 		}
-		return
+		return nil, 0
 	}
 	block := NewOffPage(blen)
 	_, err = f.ReadAt(block.Data, 0)
@@ -1198,29 +1187,48 @@ func (store *cachedStore) uploadStagingFile(key string, stagingPath string) {
 	if err != nil {
 		block.Release()
 		logger.Errorf("Read staging file %s: %s", stagingPath, err)
-		return
+		return nil, 0
 	}
 	if !store.isPendingValid(key) {
 		block.Release()
 		logger.Debugf("Key %s is not needed, drop it", key)
-		return
+		return nil, 0
 	}
-	ctx := context.WithValue(context.Background(), object.TierKey{}, tierID)
 	store.stageBlockDelay.Add(time.Since(item.ts).Seconds())
-	store.currentUpload <- struct{}{}
-	store.uploadStagedBlock(ctx, item, block)
+	return block, tierID
 }
 
-// Both immediate and delayed writeback enter with a job and an upload slot.
-// Release the slot before waiting for late requests, but retain the job.
+// Both immediate and delayed writeback transfer the job, upload slot and
+// pending item to this function. Only the slot can be released before cleanup.
 func (store *cachedStore) uploadStagedBlock(ctx context.Context, item *pendingItem, block *Page) {
-	key, stagingPath, blen := item.key, item.fpath, len(block.Data)
+	blen := len(block.Data)
 	var uploads uploadGroup
-	err := store.upload(ctx, key, block, nil, &uploads)
+	err := store.upload(ctx, item.key, block, nil, &uploads)
 	<-store.currentUpload
-	// A late PUT can recreate a removed block even after a successful retry.
-	// Keep the job admitted until its compensating DELETE has been submitted.
+
+	// Keep the uploader available for other keys while a timed-out PUT
+	// finishes. Fall back to waiting here if all cleanup slots are busy.
+	if uploads.active.Load() != 0 {
+		select {
+		case store.lateWritebacks <- struct{}{}:
+			go func() {
+				defer func() { <-store.lateWritebacks }()
+				uploads.Wait()
+				store.finishWriteback(item, blen, err)
+			}()
+			return
+		default:
+		}
+	}
 	uploads.Wait()
+	store.finishWriteback(item, blen, err)
+}
+
+func (store *cachedStore) finishWriteback(item *pendingItem, blen int, err error) {
+	defer store.jobs.RUnlock()
+	defer item.uploading.Store(false)
+	key, stagingPath := item.key, item.fpath
+	// A late PUT can recreate a removed block even after a successful retry.
 	if !store.isPendingValid(key) {
 		if err := store.delete(key, true); err != nil {
 			logger.Warnf("remove abandoned block %s: %s", key, err)
@@ -1292,8 +1300,19 @@ func (store *cachedStore) scanDelayedStaging() {
 }
 
 func (store *cachedStore) uploader() {
-	for it := range store.pendingCh {
-		store.uploadStagingFile(it.key, it.fpath)
+	for item := range store.pendingCh {
+		if !store.beginJob() {
+			continue
+		}
+		block, tierID := store.readStagingFile(item)
+		if block == nil {
+			item.uploading.Store(false)
+			store.jobs.RUnlock()
+			continue
+		}
+		ctx := context.WithValue(context.Background(), object.TierKey{}, tierID)
+		store.currentUpload <- struct{}{}
+		store.uploadStagedBlock(ctx, item, block)
 	}
 }
 
