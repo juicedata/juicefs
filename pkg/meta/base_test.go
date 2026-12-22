@@ -2377,6 +2377,43 @@ func newSessionTestMeta(t *testing.T, engine string) Meta {
 	return m
 }
 
+type failedSessionEngine struct{ engine }
+
+func (failedSessionEngine) cacheACLs(Context) error {
+	return errors.New("failed to load ACLs")
+}
+
+func TestNewSessionRetryAfterFailure(t *testing.T) {
+	for _, engine := range []string{"badger", "sqlite3", "redis"} {
+		t.Run(engine, func(t *testing.T) {
+			m := newSessionTestMeta(t, engine)
+			require.NoError(t, m.Init(testFormat(), false))
+			base := m.getBase()
+			original := base.en
+			base.en = failedSessionEngine{original}
+			require.ErrorContains(t, m.NewSession(false), "failed to load ACLs")
+
+			// A retry replaces sessCtx, so it cannot cancel a previous refresh.
+			done := make(chan struct{})
+			go func() {
+				base.sessWG.Wait()
+				close(done)
+			}()
+			select {
+			case <-done:
+			case <-time.After(time.Second):
+				base.sessCtx.Cancel()
+				<-done
+				t.Fatal("failed session left a worker running")
+			}
+
+			base.en = original
+			require.NoError(t, m.NewSession(false))
+			require.NoError(t, m.CloseSession())
+		})
+	}
+}
+
 type blockedSessionEngine struct {
 	engine
 	started, release chan struct{}
@@ -2567,7 +2604,8 @@ func TestCloseSessionWaitsForReload(t *testing.T) {
 		<-gate
 		return nil
 	})
-	require.NoError(t, m.NewSession(false))
+	require.NoError(t, m.NewSession(true))
+	require.Zero(t, base.sid)
 	select {
 	case <-started:
 	case <-time.After(5 * time.Second):

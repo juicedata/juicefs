@@ -816,18 +816,12 @@ func (m *baseMeta) startSession(record bool) error {
 	m.sessCtx = Background()
 	ctx := m.sessCtx
 	m.sesMu.Unlock()
-	m.sessWG.Go(func() { m.refresh(ctx) })
 
 	if err := m.en.cacheACLs(ctx); err != nil {
 		return err
 	}
 
-	if m.conf.ReadOnly {
-		logger.Infof("Create read-only session OK with version: %s", version.Version())
-		return nil
-	}
-
-	if record {
+	if record && !m.conf.ReadOnly {
 		// use the original sid if it's not 0
 		action := "Update"
 		if m.sid == 0 {
@@ -843,6 +837,13 @@ func (m *baseMeta) startSession(record bool) error {
 			return fmt.Errorf("create session: %s", err)
 		}
 		logger.Infof("%s session %d OK with version: %s", action, m.sid, version.Version())
+	}
+
+	// A failed startup must not leave a refresh worker behind on retry.
+	m.sessWG.Go(func() { m.refresh(ctx) })
+	if m.conf.ReadOnly {
+		logger.Infof("Create read-only session OK with version: %s", version.Version())
+		return nil
 	}
 
 	m.loadQuotas()
