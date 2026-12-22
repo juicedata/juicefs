@@ -47,7 +47,6 @@ func (m *kvMeta) dump(ctx Context, opt *DumpOption, ch chan<- *dumpedResult) err
 		m.dumpMix, // node, edge, chunk, symlink, xattr, parent
 		m.dumpSustained,
 		m.dumpDelFiles,
-		m.dumpDelayedSlices,
 		m.dumpSliceRef,
 		m.dumpACL,
 		m.dumpQuota,
@@ -383,6 +382,9 @@ func (m *kvMeta) dumpDelFiles(ctx Context, opt *DumpOption, ch chan<- *dumpedRes
 	})
 }
 
+// snapshotScanKey requests read-only range scans at one revision.
+type snapshotScanKey struct{}
+
 func (m *kvMeta) scanDelayedSlices(ctx Context, visit delayedSliceVisitor) error {
 	prefix := m.fmtKey("L")
 	var visitErr error
@@ -396,16 +398,13 @@ func (m *kvMeta) scanDelayedSlices(ctx Context, visit delayedSliceVisitor) error
 		visitErr = visit(&pb.DelayedSlice{Id: b.Get64(), Deleted: deleted, Slices: bytes.Clone(v)})
 		return visitErr == nil
 	}
-	if m.client.name() == "etcd" {
-		// The transactional scan would materialize the whole range.
-		if err := m.client.scan(prefix, handle); err != nil {
-			return err
-		}
+	if tx, ok := ctx.Value(txSessionKey{}).(*kvTxn); ok {
+		tx.scan(prefix, nextKey(prefix), false, handle)
 		return visitErr
 	}
 	// FoundationDB can replay the callback after a range read fails.
 	begin, end := prefix, nextKey(prefix)
-	return m.client.txn(ctx, func(tx *kvTxn) error {
+	return m.client.txn(ctx.WithValue(snapshotScanKey{}, true), func(tx *kvTxn) error {
 		tx.scan(begin, end, false, func(k, v []byte) bool {
 			if !handle(k, v) {
 				return false
@@ -418,7 +417,18 @@ func (m *kvMeta) scanDelayedSlices(ctx Context, visit delayedSliceVisitor) error
 }
 
 func (m *kvMeta) dumpSliceRef(ctx Context, opt *DumpOption, ch chan<- *dumpedResult) error {
-	return m.txn(ctx, func(tx *kvTxn) error {
+	// Cleanup removes L and decrements K atomically. Mixing revisions can
+	// cause cleanup after restore to delete a slice still used by a file.
+	started := false
+	return m.client.txn(ctx.WithValue(snapshotScanKey{}, true), func(tx *kvTxn) error {
+		// A retried transaction cannot retract batches already sent to the writer.
+		if started {
+			return errors.New("cannot replay slice dump at a new revision")
+		}
+		started = true
+		if err := m.dumpDelayedSlices(ctx.WithValue(txSessionKey{}, tx), opt, ch); err != nil {
+			return err
+		}
 		sliceRefs := make([]*pb.SliceRef, 0, kvDumpBatchSize)
 		tx.scan(m.fmtKey("K"), nextKey(m.fmtKey("K")), false, func(k, v []byte) bool {
 			b := utils.FromBuffer([]byte(k[1:])) // "K"
@@ -429,10 +439,13 @@ func (m *kvMeta) dumpSliceRef(ctx Context, opt *DumpOption, ch chan<- *dumpedRes
 			id := b.Get64()
 			size := b.Get32()
 			sliceRefs = append(sliceRefs, &pb.SliceRef{Id: id, Size: size, Refs: parseCounter(v) + 1})
-			return true
+			return ctx.Err() == nil
 		})
+		if err := ctx.Err(); err != nil {
+			return err
+		}
 		return dumpResult(ctx, ch, &dumpedResult{msg: &pb.Batch{SliceRefs: sliceRefs}})
-	})
+	}, 0)
 }
 
 func (m *kvMeta) dumpACL(ctx Context, opt *DumpOption, ch chan<- *dumpedResult) error {

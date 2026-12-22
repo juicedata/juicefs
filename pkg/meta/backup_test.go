@@ -219,6 +219,53 @@ func TestDelayedRedisRepeatedField(t *testing.T) {
 	require.Equal(t, []uint64{1, 2}, ids)
 }
 
+type cleanupAfterScan struct {
+	engine
+	cleanup func() error
+}
+
+func (e cleanupAfterScan) scanDelayedSlices(ctx Context, visit delayedSliceVisitor) error {
+	if err := e.engine.scanDelayedSlices(ctx, visit); err != nil {
+		return err
+	}
+	return e.cleanup()
+}
+
+func TestDelayedSliceSnapshot(t *testing.T) {
+	m := newBackupTestMeta(t, "badger").(*kvMeta)
+	f := testFormat()
+	f.TrashDays = 1
+	require.NoError(t, m.Init(f, false))
+	ctx := Background()
+	// One live reference plus one retained reference. KV stores refs minus one.
+	require.NoError(t, m.client.txn(ctx, func(tx *kvTxn) error {
+		tx.set(m.delSliceKey(1, 12), m.encodeDelayedSlice(9, 4096))
+		tx.set(m.sliceKey(9, 4096), packCounter(1))
+		return nil
+	}, 0))
+	m.en = cleanupAfterScan{m.en, func() error {
+		_, err := m.doCleanupDelayedSlices(ctx, 2)
+		return err
+	}}
+	var buf bytes.Buffer
+	require.NoError(t, m.DumpMetaV2(ctx, &buf, &DumpOption{Threads: 1}))
+	dst := newBackupTestMeta(t, "badger").(*kvMeta)
+	require.NoError(t, dst.LoadMetaV2(Background(), &buf, &LoadOption{Threads: 1}))
+	_, err := dst.Load(true)
+	require.NoError(t, err)
+	refs := func(db *kvMeta) int64 {
+		value, err := db.get(db.sliceKey(9, 4096))
+		require.NoError(t, err)
+		return parseCounter(value) + 1
+	}
+	require.EqualValues(t, 1, refs(m))
+	require.EqualValues(t, 2, refs(dst))
+	n, err := dst.doCleanupDelayedSlices(ctx, 2)
+	require.NoError(t, err)
+	require.Zero(t, n)
+	require.EqualValues(t, 1, refs(dst))
+}
+
 type replayDelayedClient struct{ tkvClient }
 
 func (c replayDelayedClient) txn(ctx context.Context, f func(*kvTxn) error, retry int) error {
@@ -244,6 +291,12 @@ func TestDelayedScanReplay(t *testing.T) {
 		return nil
 	}))
 	require.Equal(t, []uint64{255, 256}, ids)
+
+	// Binary output also includes K. Resuming L at another revision is unsafe.
+	m.client = replayDelayedClient{m.client}
+	ch := make(chan *dumpedResult, 4)
+	require.ErrorContains(t, m.dumpSliceRef(ctx, &DumpOption{}, ch), "cannot replay")
+	require.Len(t, ch, 2)
 }
 
 type lockedDumpWriter struct{ calls int }

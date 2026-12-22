@@ -29,6 +29,8 @@ import (
 
 	"github.com/dgraph-io/badger/v4"
 	aclAPI "github.com/juicedata/juicefs/pkg/acl"
+	"github.com/stretchr/testify/require"
+	etcd "go.etcd.io/etcd/client/v3"
 )
 
 type aclRollbackClient struct {
@@ -528,6 +530,28 @@ func TestBadgerKV(t *testing.T) {
 		t.Fatal(err)
 	}
 	testTKV(t, c)
+}
+
+type cancelScanKV struct {
+	etcd.KV
+	cancel func()
+}
+
+func (kv cancelScanKV) Get(ctx context.Context, key string, opts ...etcd.OpOption) (*etcd.GetResponse, error) {
+	kv.cancel()
+	if ctx.Err() == nil {
+		return nil, fmt.Errorf("range %q ignored dump cancellation", key)
+	}
+	return nil, ctx.Err()
+}
+
+func TestDelayedEtcdCancellation(t *testing.T) {
+	ctx := Background()
+	c := &etcdClient{kv: cancelScanKV{cancel: ctx.Cancel}}
+	m := &kvMeta{baseMeta: &baseMeta{}, client: withPrefix(c, []byte("vol"))}
+	m.en = m
+	err := m.dumpSliceRef(ctx, &DumpOption{}, make(chan *dumpedResult, 2))
+	require.ErrorIs(t, err, context.Canceled)
 }
 
 func TestEtcd(t *testing.T) { //skip mutate
