@@ -113,6 +113,12 @@ jobs:
           coverdirs=${coverdirs%,}
           echo coverdirs is $coverdirs
           [[ -z "$coverdirs" ]] && echo "no coverage dir found" && exit 0
+          # SDK tests use -race (atomic), while other unit tests use set.
+          if [[ ${{matrix.test}} != "it" && -d unittests ]]; then
+            merged=$(mktemp -d "$RUNNER_TEMP/coverage.XXXXXX")
+            sudo go tool covdata merge -pcombine -i="$coverdirs" -o="$merged"
+            coverdirs=$merged
+          fi
           name=cover_${{matrix.test}}
           sudo go tool covdata percent -i=$coverdirs | sudo tee ${name}.percent
           echo "generated coverage percent report:" $(realpath ${name}.percent)
@@ -125,11 +131,15 @@ jobs:
       - name: upload coverage report
         working-directory: schedule/${{env.last_date}}
         timeout-minutes: 10
+        env:
+          UPLOAD_TOKEN: ${{ secrets.CI_COVERAGE_FILE_UPLOAD_AUTH_TOKEN }}
         run: |
           echo "current dir is $(pwd)"
           [[ ! -f "cover_${{matrix.test}}.html" ]] && echo "no coverage report found" && exit 0
           UPLOAD_PATH=${{github.workflow}}_${{github.run_id}}_${{matrix.test}}.html
-          response=$(curl -w '%{http_code}' -s -o /dev/null --form 'file=@cover_${{matrix.test}}.html' https://juicefs.com/upload-file-u80sdvuke/${UPLOAD_PATH}?token=${{secrets.CI_COVERAGE_FILE_UPLOAD_AUTH_TOKEN}})
+          response=$(curl -w '%{http_code}' -s -o /dev/null \
+            --form 'file=@cover_${{matrix.test}}.html' --form-string "token=${UPLOAD_TOKEN}" \
+            "https://juicefs.com/upload-file-u80sdvuke/${UPLOAD_PATH}")
           if [ "$response" -eq 200 ]; then
             echo Coverage Report for ${{matrix.test}}: https://i.juicefs.io/ci-coverage/${UPLOAD_PATH}
           else

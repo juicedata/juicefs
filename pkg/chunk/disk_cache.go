@@ -364,7 +364,7 @@ func (cache *diskCache) checkFreeSpace() {
 			cache.rawFull.Store(cache.isFull(usage, false))
 		}
 		if cache.rawFull.Load() {
-			cache.uploadStaging()
+			cache.uploadStaging(usage)
 		}
 		time.Sleep(time.Second)
 	}
@@ -888,11 +888,10 @@ func (cache *diskCache) cleanupFull() {
 	cache.Lock()
 }
 
-func (cache *diskCache) uploadStaging() {
+func (cache *diskCache) uploadStaging(usage DiskFreeRatio) {
 	if !cache.scanned || cache.uploader == nil {
 		return
 	}
-	usage := cache.curFreeRatio()
 	spaceToFree := cache.spaceToFree(usage)
 	inodeToFree := cache.inodesToFree(usage)
 	if spaceToFree <= 0 && inodeToFree <= 0 {

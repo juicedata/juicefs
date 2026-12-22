@@ -153,8 +153,7 @@ func shutdownStore(s *diskCache) {
 	s.state = newDCState(dcDown, s)
 }
 
-// shutdownOnCleanup shuts down the disk caches behind c when the test ends, so their
-// background goroutines won't run into functions patched by mockey in later tests.
+// shutdownOnCleanup shuts down the disk caches behind c when the test ends.
 func shutdownOnCleanup(t *testing.T, c interface{}) {
 	if s, ok := c.(*cachedStore); ok {
 		c = s.bcache
