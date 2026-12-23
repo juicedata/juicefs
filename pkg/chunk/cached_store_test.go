@@ -294,11 +294,18 @@ func TestShutdownWaitsForWritebackStaging(t *testing.T) {
 }
 
 func TestWritebackStageTimeoutRemovesLateStage(t *testing.T) {
+	// With no compression the fallback PUT shares its input with staging.
+	for _, algo := range []string{"none", "lz4", "zstd"} {
+		t.Run(algo, func(t *testing.T) { testWritebackStageTimeout(t, algo) })
+	}
+}
+
+func testWritebackStageTimeout(t *testing.T, algo string) {
 	mem, err := object.CreateStorage("mem", "", "", "", "")
 	require.NoError(t, err)
 	conf := defaultConf
 	conf.CacheDir = t.TempDir()
-	conf.Compress = "lz4"
+	conf.Compress = algo
 	conf.Writeback = true
 	conf.UploadDelay = time.Hour
 	conf.PutTimeout = 200 * time.Millisecond

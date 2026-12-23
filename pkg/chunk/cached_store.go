@@ -401,26 +401,25 @@ func (store *cachedStore) delete(key string, cleanup bool) error {
 
 func (store *cachedStore) upload(ctx context.Context, key string, block *Page, s *wSlice, uploads *uploadGroup) error {
 	blen := len(block.Data)
-	bufSize := store.compressor.CompressBound(blen)
-	var buf *Page
-	if bufSize > blen {
-		buf = NewOffPage(bufSize)
-	} else {
-		buf = block
-		buf.Acquire()
-	}
-	defer buf.Release()
 	if s != nil && (blen < store.conf.BlockSize || store.conf.CacheLargeWrite) {
-		// block will be freed after written into disk
 		store.bcache.cache(key, block, false, false)
 	}
-	n, err := store.compressor.Compress(buf.Data, block.Data)
-	block.Release()
-	if err != nil {
-		return fmt.Errorf("Compress block key %s: %s", key, err)
+	// Staging and cache writes can still be reading block. For uncompressed
+	// uploads, pass it through without copying onto it or reslicing it.
+	buf := block
+	if bound := store.compressor.CompressBound(blen); bound > blen {
+		buf = NewOffPage(bound)
+		n, err := store.compressor.Compress(buf.Data, block.Data)
+		block.Release()
+		if err != nil {
+			buf.Release()
+			return fmt.Errorf("Compress block key %s: %s", key, err)
+		}
+		buf.Data = buf.Data[:n]
 	}
-	buf.Data = buf.Data[:n]
+	defer buf.Release()
 
+	var err error
 	try, max := 0, 3
 	if s != nil {
 		max = store.conf.MaxRetries + 1
