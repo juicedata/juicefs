@@ -174,7 +174,8 @@ func produce(ctx context.Context, tasks chan<- object.Object, srckeys, dstkeys <
 	sendTask := func(obj object.Object) bool {
 		if checkpointMgr != nil && !checkpointMgr.AddPendingKey(prefix, obj) {
 			logger.Debugf("Skip %s: already pending in this run", obj.Key())
-			skipIt(obj)
+			// the size of a task that isn't a copy is a marker, not a number of bytes
+			skipIt(withoutSize(obj))
 			return true
 		}
 		select {

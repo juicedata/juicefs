@@ -648,14 +648,18 @@ func (m *CheckpointManager) AddPendingKey(prefix string, obj object.Object) bool
 	if m == nil {
 		return true
 	}
-	if _, loaded := m.keyPrefix.LoadOrStore(obj.Key(), prefix); loaded {
-		return false
-	}
+	// The claim is made under the prefix lock, so that a checkpoint can't see a key that was
+	// claimed but isn't in PendingKeys yet
+	added := false
 	m.updatePrefixState(prefix, func(state *PrefixState) {
+		if _, loaded := m.keyPrefix.LoadOrStore(obj.Key(), prefix); loaded {
+			return
+		}
 		state.PendingKeys[obj.Key()] = obj
 		state.LastListedKey = obj.Key()
+		added = true
 	})
-	return true
+	return added
 }
 
 func (m *CheckpointManager) UpdateLastListedKey(prefix string, obj object.Object) {
@@ -712,7 +716,10 @@ func (m *CheckpointManager) RestorePrefix(prefix string) (objs []object.Object, 
 	state.FailedKeys = make(map[string]object.Object)
 	objs = make([]object.Object, 0, len(state.PendingKeys))
 	for key, obj := range state.PendingKeys {
-		m.keyPrefix.Store(key, prefix)
+		// A key that an overlapping prefix is listing was claimed already and is dispatched there
+		if owner, loaded := m.keyPrefix.LoadOrStore(key, prefix); loaded && owner.(string) != prefix {
+			continue
+		}
 		objs = append(objs, obj)
 	}
 	listDone = state.ListDone
