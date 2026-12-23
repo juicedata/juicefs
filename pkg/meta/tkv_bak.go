@@ -258,7 +258,7 @@ func (m *kvMeta) dumpMix(ctx Context, opt *DumpOption, ch chan<- *dumpedResult) 
 				typ = segTypeSymlink
 				sym := pools[typ].Get().(*pb.Symlink)
 				sym.Inode = uint64(ino)
-				sym.Target = unescape(string(e.v))
+				sym.Target = e.v
 				lists[typ].Symlinks = append(lists[typ].Symlinks, sym)
 				n = len(lists[typ].Symlinks)
 			case 'X':

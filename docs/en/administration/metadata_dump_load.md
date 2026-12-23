@@ -44,6 +44,8 @@ juicefs dump redis://192.168.1.6:6379 meta-dump
 juicefs dump redis://192.168.1.6:6379 meta-dump --binary
 ```
 
+Binary backups preserve symbolic link targets byte for byte. When exporting from Redis or KV engines such as TiKV and BadgerDB, some older clients decoded `%` followed by two hexadecimal digits (`0–9`, `A–F`). For example, a link to `item%41` could be restored as a link to `itemA`. If your volume contains such targets, use an updated client to create a new backup from the original metadata. Upgrading only the client running `load` cannot recover bytes lost during export.
+
 The JSON or binary file exported by using the `dump` command provided by the JuiceFS client can have any filename and extension that you prefer, as shown in the example above. In particular, if the file extension is `.gz` (e.g. `meta-dump.gz`), the exported data will be compressed using the Gzip algorithm. Starting from version 1.3, the Zstandard compression algorithm is also supported, using .zstd as the file extension.
 
 By default, the `dump` command starts from the root directory `/` and iterates recursively through all the files in the directory tree, and writes the metadata of each file to a JSON output. The object storage credentials will be omitted for data security, but it can be preserved using the `--keep-secret-key` option.
