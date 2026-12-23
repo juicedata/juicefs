@@ -642,15 +642,20 @@ func (m *CheckpointManager) MarkFailed(key string) {
 	})
 }
 
-func (m *CheckpointManager) AddPendingKey(prefix string, obj object.Object) {
+// AddPendingKey tracks obj as pending under prefix. It returns false if the key is
+// already pending or failed, e.g. listed again under an overlapping --files-from prefix.
+func (m *CheckpointManager) AddPendingKey(prefix string, obj object.Object) bool {
 	if m == nil {
-		return
+		return true
+	}
+	if _, loaded := m.keyPrefix.LoadOrStore(obj.Key(), prefix); loaded {
+		return false
 	}
 	m.updatePrefixState(prefix, func(state *PrefixState) {
 		state.PendingKeys[obj.Key()] = obj
 		state.LastListedKey = obj.Key()
 	})
-	m.TrackKey(obj.Key(), prefix)
+	return true
 }
 
 func (m *CheckpointManager) UpdateLastListedKey(prefix string, obj object.Object) {

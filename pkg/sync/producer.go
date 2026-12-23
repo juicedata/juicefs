@@ -172,8 +172,10 @@ func produce(ctx context.Context, tasks chan<- object.Object, srckeys, dstkeys <
 	}
 
 	sendTask := func(obj object.Object) bool {
-		if checkpointMgr != nil {
-			checkpointMgr.AddPendingKey(prefix, obj)
+		if checkpointMgr != nil && !checkpointMgr.AddPendingKey(prefix, obj) {
+			logger.Debugf("Skip %s: already pending in this run", obj.Key())
+			skipIt(obj)
+			return true
 		}
 		select {
 		case tasks <- obj:

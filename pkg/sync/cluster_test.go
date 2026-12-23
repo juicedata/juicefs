@@ -371,6 +371,54 @@ func TestRetryUnfinished(t *testing.T) {
 		}
 	})
 
+	t.Run("overlapping prefixes", func(t *testing.T) {
+		// --files-from lists both d/ and d/s/, and the worker holding d/s/k is lost
+		src, dst, mgr, config := setup("retry-unfinished-overlap", 0, 0)
+		putObjects(t, src, "d/1", "d/2", "d/3", "d/4", "d/s/k")
+		list := func(keys ...string) <-chan object.Object {
+			ch := make(chan object.Object, len(keys))
+			for _, key := range keys {
+				o, err := src.Head(ctx, key)
+				if err != nil {
+					t.Fatalf("head %s: %v", key, err)
+				}
+				ch <- o
+			}
+			close(ch)
+			return ch
+		}
+		empty := make(chan object.Object)
+		close(empty)
+		tasks := make(chan object.Object, 10)
+		if err := produce(ctx, tasks, list("d/1", "d/2", "d/3", "d/4", "d/s/k"), empty, config, mgr, "d/"); err != nil {
+			t.Fatalf("produce d/: %v", err)
+		}
+		if err := produce(ctx, tasks, list("d/s/k"), empty, config, mgr, "d/s/"); err != nil {
+			t.Fatalf("produce d/s/: %v", err)
+		}
+		close(tasks)
+		if got := collectTasks(tasks); len(got) != 5 {
+			t.Fatalf("expect each key dispatched once, got %v", got)
+		}
+		for _, key := range []string{"d/1", "d/2", "d/3", "d/4"} {
+			mgr.MarkCompleted(key)
+		}
+		handled.IncrInt64(4)
+
+		retryUnfinished(ctx, src, dst, config, mgr, 0)
+
+		assertDstHasKeys(t, dst, "d/s/k")
+		incrHandled(0)
+		if handled.Current() != handled.GetTotal() {
+			t.Fatalf("handled %d != total %d", handled.Current(), handled.GetTotal())
+		}
+		for _, prefix := range []string{"d/", "d/s/"} {
+			if state := mgr.GetOrCreatePrefixState(prefix); len(state.PendingKeys) != 0 || len(state.FailedKeys) != 0 {
+				t.Fatalf("expect no keys left under %s, got pending %v, failed %v", prefix, state.PendingKeys, state.FailedKeys)
+			}
+		}
+	})
+
 	t.Run("give up based on objects in this run when resumed", func(t *testing.T) {
 		// 2 of 5 unfinished in this run, but only 2 of 11 including the resumed ones
 		src, dst, mgr, config := setup("retry-unfinished-resumed", 5, 6)
