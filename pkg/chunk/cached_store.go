@@ -147,14 +147,12 @@ func (s *rSlice) ReadAt(ctx context.Context, page *Page, off int) (n int, err er
 		}
 	}
 
+	// A shared fetch may be retained by the block cache or outlive this call on
+	// timeout. Keep it on a private page so the caller can reuse its own buffer
+	// as soon as ReadAt returns, without mutating coalesced or cached reads.
 	block, err := s.store.group.Execute(ctx, key, func() (*Page, error) {
-		tmp := page
-		if boff > 0 || len(p) < blockSize {
-			tmp = NewOffPage(blockSize)
-		} else {
-			tmp.Acquire()
-		}
-		err = s.store.load(ctx, key, tmp, s.store.shouldCache(blockSize), false)
+		tmp := NewOffPage(blockSize)
+		err := s.store.load(ctx, key, tmp, s.store.shouldCache(blockSize), false)
 		return tmp, err
 	})
 	if block != nil {
@@ -163,9 +161,7 @@ func (s *rSlice) ReadAt(ctx context.Context, page *Page, off int) (n int, err er
 	if err != nil {
 		return 0, err
 	}
-	if block != page {
-		copy(p, block.Data[boff:])
-	}
+	copy(p, block.Data[boff:])
 	return len(p), nil
 }
 
