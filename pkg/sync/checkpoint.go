@@ -716,8 +716,11 @@ func (m *CheckpointManager) RestorePrefix(prefix string) (objs []object.Object, 
 	state.FailedKeys = make(map[string]object.Object)
 	objs = make([]object.Object, 0, len(state.PendingKeys))
 	for key, obj := range state.PendingKeys {
-		// A key that an overlapping prefix is listing was claimed already and is dispatched there
+		// A key that an overlapping prefix is listing was claimed already and is dispatched there.
+		// Drop it here too, or a later checkpoint keeps it pending under this prefix and the
+		// next resume dispatches it again after the owner completed it.
 		if owner, loaded := m.keyPrefix.LoadOrStore(key, prefix); loaded && owner.(string) != prefix {
+			delete(state.PendingKeys, key)
 			continue
 		}
 		objs = append(objs, obj)
