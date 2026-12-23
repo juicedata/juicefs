@@ -17,6 +17,7 @@
 package vfs
 
 import (
+	"bytes"
 	"syscall"
 	"testing"
 
@@ -205,4 +206,57 @@ func TestTruncateCanceledLockReleasesContexts(t *testing.T) {
 	require.Zero(t, first.writing)
 	require.Equal(t, []Context{blocker}, second.ops, "the existing operation must remain registered")
 	require.EqualValues(t, 1, second.writing)
+}
+
+type failOnceFlushWriter struct {
+	DataWriter
+	err syscall.Errno
+}
+
+func (w *failOnceFlushWriter) Flush(ctx meta.Context, ino Ino) syscall.Errno {
+	if err := w.err; err != 0 {
+		w.err = 0
+		return err
+	}
+	return w.DataWriter.Flush(ctx, ino)
+}
+
+func TestTruncateFlushError(t *testing.T) {
+	v, _ := createTestVFS(nil, "")
+	t.Cleanup(func() { require.NoError(t, v.Meta.Shutdown()) })
+	ctx := NewLogContext(meta.Background())
+	fe, fh, st := v.Create(ctx, 1, "truncate-flush-err", 0644, 0, syscall.O_RDWR)
+	require.Zero(t, st)
+	t.Cleanup(func() {
+		require.Zero(t, v.Meta.Close(ctx, fe.Inode))
+		v.ReleaseHandler(fe.Inode, fh)
+	})
+
+	old := bytes.Repeat([]byte("A"), 1024)
+	data := []byte("new")
+	require.Zero(t, v.Write(ctx, fe.Inode, old, 0, fh))
+	require.Zero(t, v.Fsync(ctx, fe.Inode, 1, fh))
+
+	// Queue a new write and fail the flush triggered by Truncate.
+	require.Zero(t, v.Write(ctx, fe.Inode, old, 0, fh))
+	fw := &failOnceFlushWriter{DataWriter: v.writer, err: syscall.EIO}
+	v.writer = fw
+
+	require.Equal(t, syscall.EIO, v.Truncate(ctx, fe.Inode, int64(len(data)), fh, &Attr{}))
+	require.Zero(t, fw.err, "truncate must call writer.Flush")
+
+	var attr Attr
+	require.Zero(t, v.Meta.GetAttr(ctx, fe.Inode, &attr))
+	require.EqualValues(t, len(old), attr.Length)
+	require.EqualValues(t, len(old), v.writer.GetLength(fe.Inode))
+
+	// Retry once flush can succeed, then overwrite and verify final content.
+	require.Zero(t, v.Truncate(ctx, fe.Inode, 0, fh, &Attr{}))
+	require.Zero(t, v.Write(ctx, fe.Inode, data, 0, fh))
+	require.Zero(t, v.Fsync(ctx, fe.Inode, 1, fh))
+
+	buf := make([]byte, len(old))
+	n, st := v.Read(ctx, fe.Inode, buf, 0, fh)
+	require.Zero(t, st)
+	require.Equal(t, data, buf[:n])
 }
