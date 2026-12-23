@@ -3014,6 +3014,9 @@ func (m *baseMeta) compactChunk(inode Ino, indx uint32, once, force bool, tierID
 	if once && len(ss) < maxSlices {
 		return 0
 	}
+	// Under memory pressure an automatic compaction may yield to the
+	// writer for at most one extra batch. Check before trimming the input.
+	mayDefer := !force && len(ss) < maxSlices+maxCompactSlices
 	if len(ss) > maxCompactSlices {
 		ss = ss[:maxCompactSlices]
 	}
@@ -3045,7 +3048,7 @@ func (m *baseMeta) compactChunk(inode Ino, indx uint32, once, force bool, tierID
 		}
 		tierID = int(attr.Tier)
 	}
-	err := m.newMsg(CompactChunk, slices, id, uint8(tierID))
+	err := m.newMsg(CompactChunk, slices, id, uint8(tierID), mayDefer)
 	if err != nil {
 		if errors.Is(err, syscall.EINTR) {
 			return syscall.EINTR

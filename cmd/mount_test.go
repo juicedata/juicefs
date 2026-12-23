@@ -306,10 +306,13 @@ func TestMountShutdownDuringMemoryPressure(t *testing.T) {
 	pressure := utils.Alloc(2 << 20)
 	release := sync.OnceFunc(func() { utils.Free(pressure) })
 	defer release()
+	// Start explicit compaction before Read can schedule an automatic one.
+	manual := make(chan syscall.Errno, 1)
+	go func() { manual <- m.Compact(ctx, ino, 1, func() {}, func() {}) }()
+	require.Eventually(t, func() bool { return !chunk.CanRestart(store) }, 5*time.Second, time.Millisecond)
 	var before, after []meta.Slice
 	require.Zero(t, m.Read(ctx, ino, 0, &before))
 	require.Len(t, before, 5)
-	require.Eventually(t, func() bool { return !chunk.CanRestart(store) }, 5*time.Second, time.Millisecond)
 
 	done := make(chan error, 1)
 	go func() {
@@ -328,6 +331,12 @@ func TestMountShutdownDuringMemoryPressure(t *testing.T) {
 			t.Fatal("compaction did not release its reservation")
 		}
 		t.Fatal("shutdown waited for another client's memory")
+	}
+	select {
+	case st := <-manual:
+		require.Equal(t, syscall.EINTR, st)
+	case <-time.After(time.Second):
+		t.Fatal("explicit compaction did not observe session cancellation")
 	}
 	select {
 	case <-blob.closed:

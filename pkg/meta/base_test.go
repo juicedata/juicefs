@@ -2377,6 +2377,51 @@ func newSessionTestMeta(t *testing.T, engine string) Meta {
 	return m
 }
 
+type compactionInput struct {
+	engine
+	count int
+}
+
+func (e *compactionInput) doRead(Context, Ino, uint32) ([]*slice, syscall.Errno) {
+	ss := make([]*slice, e.count)
+	for i := range ss {
+		ss[i] = newSlice(0, uint64(i+1), 1, 0, 1)
+	}
+	return ss, 0
+}
+
+func TestCompactionMemoryPressure(t *testing.T) {
+	for _, engine := range []string{"badger", "sqlite3", "redis"} {
+		t.Run(engine, func(t *testing.T) {
+			m := newSessionTestMeta(t, engine)
+			require.NoError(t, m.Init(testFormat(), false))
+			base := m.getBase()
+			// Exercise the admission boundary without thousands of backend writes.
+			input := &compactionInput{engine: base.en}
+			base.en = input
+			defer func() { base.en = input.engine }()
+			for _, tc := range []struct {
+				count                 int
+				once, force, mayDefer bool
+			}{
+				{5, false, false, true},
+				{maxSlices, true, false, true},
+				{maxSlices + maxCompactSlices - 1, true, false, true},
+				{maxSlices + maxCompactSlices, true, false, false},
+				{5, false, true, false},
+			} {
+				input.count = tc.count
+				m.OnMsg(CompactChunk, func(args ...interface{}) error {
+					require.Len(t, args, 4)
+					require.Equal(t, tc.mayDefer, args[3], "slices=%d force=%v", tc.count, tc.force)
+					return syscall.EBUSY
+				})
+				require.Equal(t, syscall.EBUSY, base.compactChunk(2, 0, tc.once, tc.force, 0))
+			}
+		})
+	}
+}
+
 type failedSessionEngine struct{ engine }
 
 func (failedSessionEngine) cacheACLs(Context) error {

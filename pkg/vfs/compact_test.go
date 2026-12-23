@@ -270,6 +270,34 @@ func TestShutdownWaitsForTimedOutDelete(t *testing.T) {
 	chunk.Shutdown(store)
 }
 
+func TestAutoCompactionYieldsUnderMemoryPressure(t *testing.T) {
+	mem, err := object.CreateStorage("mem", "", "", "", "")
+	require.NoError(t, err)
+	conf := chunk.Config{BlockSize: 256 << 10, MaxUpload: 1, MaxDownload: 1, BufferSize: 1 << 20, CacheDir: "memory"}
+	store := chunk.NewCachedStore(mem, conf, nil)
+	defer chunk.Shutdown(store)
+	pressure := utils.Alloc(2 << 20)
+	release := sync.OnceFunc(func() { utils.Free(pressure) })
+	defer release()
+
+	// Model pages held by late PUTs with a compaction slot still available.
+	done := make(chan error, 1)
+	go func() { done <- compact(nil, true, conf, store, []meta.Slice{{Len: 4096}}, 42, 0) }()
+	select {
+	case err := <-done:
+		require.ErrorIs(t, err, syscall.EBUSY)
+	case <-time.After(time.Second):
+		t.Fatal("automatic compaction waited for memory")
+	}
+	require.Eventually(t, func() bool { return chunk.CanRestart(store) }, time.Second, time.Millisecond)
+	_, err = mem.Head(context.Background(), "chunks/0/0/42_0_4096")
+	require.ErrorIs(t, err, os.ErrNotExist)
+	release()
+	// A later attempt must be able to use the only slot.
+	conf.BufferSize = 64 << 20
+	require.NoError(t, compact(nil, true, conf, store, []meta.Slice{{Len: 4096}}, 43, 0))
+}
+
 func TestCompactBoundsAbortCleanup(t *testing.T) {
 	mem, err := object.CreateStorage("mem", "", "", "", "")
 	require.NoError(t, err)

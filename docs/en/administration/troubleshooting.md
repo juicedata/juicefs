@@ -206,6 +206,8 @@ During a graceful unmount, the client waits for active compactions, writeback up
 
 `--max-uploads` also limits concurrent compactions. Failed compactions retain their slots until cleanup finishes. When all slots are taken, new compactions return an error so foreground writes do not have to wait for cleanup.
 
+Under memory pressure, the client can defer automatic compaction for up to one extra batch of slices per chunk. If the pressure persists, foreground writes may wait for memory once the chunk reaches 3,500 slices by default (2,600 with etcd). Manual compaction still waits for memory.
+
 During a graceful upgrade (SIGHUP), the old client keeps serving requests if it detects busy storage. Retry the upgrade later. Once FUSE has stopped and the state has been saved, the old client waits up to 10 seconds for storage shutdown. If the timeout expires, the process exits and cleanup may be incomplete.
 
 ## Fail to mount jfs after system reboot {#netmount}

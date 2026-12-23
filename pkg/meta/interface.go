@@ -41,7 +41,9 @@ const (
 	ChunkSize = 1 << ChunkBits // 64M
 	// DeleteSlice is a message to delete a slice from object store.
 	DeleteSlice = 1000
-	// CompactChunk is a message to compact a chunk in object store.
+	// CompactChunk asks the object store to compact slices into a new slice.
+	// Arguments are the input slices, output ID, tier ID and a flag allowing
+	// the client to defer automatic compaction under memory pressure.
 	CompactChunk = 1001
 	// Rmr is a message to remove a directory recursively.
 	Rmr = 1002
