@@ -28,7 +28,6 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
-	"syscall"
 	"time"
 
 	"github.com/juicedata/juicefs/pkg/compress"
@@ -43,8 +42,7 @@ const pageSize = 1 << 16  // 64K
 const SlowRequest = time.Second * time.Duration(10)
 
 var (
-	logger         = utils.GetLogger("juicefs")
-	errStoreClosed = fmt.Errorf("chunk store: %w", os.ErrClosed)
+	logger = utils.GetLogger("juicefs")
 )
 
 type pendingItem struct {
@@ -244,32 +242,21 @@ func sliceForWrite(id uint64, store *cachedStore, tierID uint8) *wSlice {
 	}
 }
 
-// Track workers as well as requests which can outlive their worker's timeout.
+// Background compaction can fail before all workers and timed-out PUTs
+// return. Keep the output private until those requests have finished.
 type uploadGroup struct {
 	sync.WaitGroup
-	active atomic.Int32
+	active  atomic.Int32
+	cleanup func(func())
 }
 
-// NewCompactionWriter reserves the store until Finish succeeds or Abort cleans up.
-// The caller must Abort on any error, including a failed Finish.
-func NewCompactionWriter(store ChunkStore, id uint64, tierID uint8) (Writer, error) {
+func NewCompactionWriter(store ChunkStore, id uint64, tierID uint8, cleanup func(func())) Writer {
 	w := store.NewWriter(id, tierID)
 	w.SetWriteback(false)
-	if s, ok := w.(*wSlice); ok {
-		if !s.store.beginJob() {
-			return nil, errStoreClosed
-		}
-		// Reserve cleanup capacity before starting. Two concurrent failures
-		// must never block a foreground Abort waiting for each other.
-		select {
-		case s.store.compactionSlots <- struct{}{}:
-		default:
-			s.store.jobs.RUnlock()
-			return nil, fmt.Errorf("compaction capacity exhausted: %w", syscall.EBUSY)
-		}
-		s.uploads = new(uploadGroup)
+	if s, ok := w.(*wSlice); ok && cleanup != nil {
+		s.uploads = &uploadGroup{cleanup: cleanup}
 	}
-	return w, nil
+	return w
 }
 
 func (s *wSlice) SetID(id uint64) {
@@ -329,9 +316,6 @@ func (store *cachedStore) put(ctx context.Context, key string, p *Page, uploads 
 	if store.upLimit != nil {
 		store.upLimit.Wait(int64(len(p.Data)))
 	}
-	if !store.beginRequest() {
-		return errStoreClosed
-	}
 	p.Acquire()
 	var (
 		reqID string
@@ -342,7 +326,6 @@ func (store *cachedStore) put(ctx context.Context, key string, p *Page, uploads 
 		uploads.active.Add(1)
 	}
 	return utils.WithTimeout(ctx, func(ctx context.Context) error {
-		defer store.requests.RUnlock()
 		if uploads != nil {
 			defer uploads.Done()
 			defer uploads.active.Add(-1)
@@ -362,18 +345,14 @@ func (store *cachedStore) put(ctx context.Context, key string, p *Page, uploads 
 }
 
 func (store *cachedStore) delete(key string, cleanup bool) error {
-	if !store.beginRequest() {
-		return errStoreClosed
-	}
 	st := time.Now()
 	var reqID string
 	remove := func(ctx context.Context) error {
-		defer store.requests.RUnlock()
 		return store.storage.Delete(ctx, key, object.WithRequestID(&reqID))
 	}
 	var err error
 	if cleanup {
-		// The cleanup worker owns its slot until the actual request returns.
+		// Session cleanup must join the actual DELETE, even on timeout.
 		ctx, cancel := context.WithTimeout(context.Background(), store.conf.PutTimeout)
 		defer cancel()
 		err = remove(ctx)
@@ -399,29 +378,35 @@ func (store *cachedStore) delete(key string, cleanup bool) error {
 	return err
 }
 
-func (store *cachedStore) upload(ctx context.Context, key string, block *Page, s *wSlice, uploads *uploadGroup) error {
-	blen := len(block.Data)
-	if s != nil && (blen < store.conf.BlockSize || store.conf.CacheLargeWrite) {
-		store.bcache.cache(key, block, false, false)
+func (store *cachedStore) upload(ctx context.Context, key string, block *Page, s *wSlice) error {
+	var uploads *uploadGroup
+	if s != nil {
+		uploads = s.uploads
 	}
-	// Staging and cache writes can still be reading block. For uncompressed
-	// uploads, pass it through without copying onto it or reslicing it.
-	buf := block
-	if bound := store.compressor.CompressBound(blen); bound > blen {
-		buf = NewOffPage(bound)
-		n, err := store.compressor.Compress(buf.Data, block.Data)
-		block.Release()
-		if err != nil {
-			buf.Release()
-			return fmt.Errorf("Compress block key %s: %s", key, err)
-		}
-		buf.Data = buf.Data[:n]
+	sync := s != nil
+	blen := len(block.Data)
+	bufSize := store.compressor.CompressBound(blen)
+	var buf *Page
+	if bufSize > blen {
+		buf = NewOffPage(bufSize)
+	} else {
+		buf = block
+		buf.Acquire()
 	}
 	defer buf.Release()
+	if sync && (blen < store.conf.BlockSize || store.conf.CacheLargeWrite) {
+		// block will be freed after written into disk
+		store.bcache.cache(key, block, false, false)
+	}
+	n, err := store.compressor.Compress(buf.Data, block.Data)
+	block.Release()
+	if err != nil {
+		return fmt.Errorf("Compress block key %s: %s", key, err)
+	}
+	buf.Data = buf.Data[:n]
 
-	var err error
 	try, max := 0, 3
-	if s != nil {
+	if sync {
 		max = store.conf.MaxRetries + 1
 	}
 	for ; try < max; try++ {
@@ -430,7 +415,7 @@ func (store *cachedStore) upload(ctx context.Context, key string, block *Page, s
 			err = fmt.Errorf("(cancelled) upload block %s: %s (after %d tries)", key, err, try)
 			break
 		}
-		if err = store.put(ctx, key, buf, uploads); err == nil || errors.Is(err, errStoreClosed) {
+		if err = store.put(ctx, key, buf, uploads); err == nil {
 			break
 		}
 		logger.Debugf("Upload %s: %s (try %d)", key, err, try+1)
@@ -472,13 +457,6 @@ func (s *wSlice) upload(indx int) {
 		}
 		ctx := context.WithValue(context.Background(), object.TierKey{}, s.tierID)
 		if s.writeback && blen < s.store.conf.WritebackThresholdSize {
-			// Admit staging before touching disk. Keep the job through the
-			// acknowledgement or transfer it to the immediate uploader.
-			if !s.store.beginJob() {
-				block.Release()
-				s.errors <- errStoreClosed
-				return
-			}
 			block.Acquire()
 			const (
 				stagePending int32 = iota
@@ -488,12 +466,7 @@ func (s *wSlice) upload(indx int) {
 			stagingPath := "unknown"
 			var stageState atomic.Int32
 			stageState.Store(stagePending)
-			// The job keeps the store open here, but a timed-out stage can
-			// outlive the fallback PUT. Track it through removeStage so a
-			// restarted client cannot pick up the abandoned file.
-			s.store.requests.RLock()
-			err := utils.WithTimeout(context.TODO(), func(context.Context) error {
-				defer s.store.requests.RUnlock()
+			err := utils.WithTimeout(context.TODO(), func(context.Context) (err error) { // In case it hangs for more than 5 minutes(see fileWriter.flush), fallback to uploading directly to avoid `EIO`
 				defer block.Release()
 				var stageErr error
 				stagingPath, stageErr = s.store.bcache.stage(key, block.Data, s.tierID)
@@ -503,8 +476,6 @@ func (s *wSlice) upload(indx int) {
 				return stageErr
 			}, s.store.conf.PutTimeout)
 			if err != nil {
-				// The direct upload below still belongs to this write.
-				defer s.store.jobs.RUnlock()
 				if !stageState.CompareAndSwap(stagePending, stageAbandoned) {
 					_ = s.store.bcache.removeStage(key)
 				}
@@ -513,20 +484,18 @@ func (s *wSlice) upload(indx int) {
 					logger.Warnf("write %s to disk: %s, upload it directly", key, err)
 				}
 			} else {
+				s.errors <- nil
 				if s.store.conf.UploadDelay == 0 && s.store.canUpload() {
 					select {
 					case s.store.currentUpload <- struct{}{}:
-						// Publish the pending key before acknowledging the write:
-						// Remove can run as soon as Finish returns.
-						item := s.store.trackStaging(key, stagingPath, time.Now())
-						if item.uploading.CompareAndSwap(false, true) {
-							s.errors <- nil
-							s.store.uploadStagedBlock(ctx, item, block)
-						} else {
-							<-s.store.currentUpload
-							block.Release()
-							s.errors <- nil
-							s.store.jobs.RUnlock()
+						defer func() { <-s.store.currentUpload }()
+						if err = s.store.upload(ctx, key, block, nil); err == nil {
+							s.store.bcache.uploaded(key, blen)
+							if err := s.store.bcache.removeStage(key); err != nil {
+								logger.Warnf("failed to remove stage %s in upload", stagingPath)
+							}
+						} else { // add to delay list and wait for later scanning
+							s.store.addDelayedStaging(key, stagingPath, time.Now(), false)
 						}
 						return
 					default:
@@ -534,14 +503,12 @@ func (s *wSlice) upload(indx int) {
 				}
 				block.Release()
 				s.store.addDelayedStaging(key, stagingPath, time.Now(), false)
-				s.errors <- nil
-				s.store.jobs.RUnlock()
 				return
 			}
 		}
 		s.store.currentUpload <- struct{}{}
 		defer func() { <-s.store.currentUpload }()
-		s.errors <- s.store.upload(ctx, key, block, s, s.uploads)
+		s.errors <- s.store.upload(ctx, key, block, s)
 	}()
 }
 
@@ -586,20 +553,12 @@ func (s *wSlice) Finish(length int) error {
 			return err
 		}
 	}
-	if s.uploads != nil {
+	if s.uploads != nil && s.uploads.active.Load() != 0 {
 		// A retry succeeded, but publishing its key while an old PUT can still
 		// overwrite it would race later deletion, even from another client.
-		if s.uploads.active.Load() != 0 {
-			return fmt.Errorf("compaction PUT still running after retry: %w", utils.ErrFuncTimeout)
-		}
-		s.endCompaction()
+		return fmt.Errorf("compaction PUT still running after retry: %w", utils.ErrFuncTimeout)
 	}
 	return nil
-}
-
-func (s *wSlice) endCompaction() {
-	<-s.store.compactionSlots
-	s.store.jobs.RUnlock()
 }
 
 func (s *wSlice) Abort() {
@@ -611,27 +570,20 @@ func (s *wSlice) Abort() {
 		}
 		s.pages[i] = nil
 	}
-	if s.uploads != nil {
-		s.uploadFailed.Store(true)
-		// A foreground write can be waiting for this compaction. Keep the
-		// reservation through cleanup without holding up that write.
-		go func() {
-			defer s.endCompaction()
-			s.uploads.Wait()
-			s.abort()
-		}()
+	if s.uploads == nil {
+		s.length = s.uploaded
+		_ = s.remove(false)
 		return
 	}
-	s.abort()
-}
-
-func (s *wSlice) abort() {
-	// Delete only submitted blocks. The last key uses the actual length,
-	// even though FlushTo rounds up to a block boundary.
-	s.length = min(s.uploaded, s.length)
-	if err := s.remove(s.uploads != nil); err != nil {
-		logger.Warnf("remove aborted slice %d: %s", s.id, err)
-	}
+	s.uploadFailed.Store(true)
+	s.uploads.cleanup(func() {
+		s.uploads.Wait()
+		// FlushTo rounds up, but a partial block's key uses the real length.
+		s.length = min(s.uploaded, s.length)
+		if err := s.remove(true); err != nil {
+			logger.Warnf("remove aborted slice %d: %s", s.id, err)
+		}
+	})
 }
 
 // Config contains options for cachedStore
@@ -774,14 +726,6 @@ func (c *Config) CacheEnabled() bool {
 }
 
 type cachedStore struct {
-	shutdown sync.Once
-	// Shutdown holds both locks when setting closed. Either read lock
-	// protects a check followed by admission of work.
-	jobs            sync.RWMutex
-	requests        sync.RWMutex
-	compactionSlots chan struct{}
-	lateWritebacks  chan struct{}
-	closed          bool
 	storage         object.ObjectStorage
 	bcache          CacheManager
 	fetcher         *prefetcher
@@ -846,12 +790,8 @@ func (store *cachedStore) loadRange(ctx context.Context, key string, page *Page,
 
 	tmp := getResult{sc: object.DefaultStorageClass}
 	start := time.Now()
-	if !store.beginRequest() {
-		return 0, errStoreClosed
-	}
 	page.Acquire()
 	err = utils.WithTimeout(ctx, func(cCtx context.Context) error {
-		defer store.requests.RUnlock()
 		defer page.Release()
 		in, getErr := store.storage.Get(cCtx, key, int64(off), int64(len(p)), object.WithRequestID(&tmp.reqID), object.WithStorageClass(&tmp.sc))
 		if getErr == nil {
@@ -911,12 +851,8 @@ func (store *cachedStore) load(ctx context.Context, key string, page *Page, cach
 		p = page
 	}
 	tmp := getResult{sc: object.DefaultStorageClass}
-	if !store.beginRequest() {
-		return errStoreClosed
-	}
 	p.Acquire()
 	err = utils.WithTimeout(ctx, func(cCtx context.Context) error {
-		defer store.requests.RUnlock()
 		defer p.Release()
 		// it will be retried in the upper layer.
 		in, getErr := store.storage.Get(cCtx, key, 0, -1, object.WithRequestID(&tmp.reqID), object.WithStorageClass(&tmp.sc))
@@ -978,8 +914,6 @@ func NewCachedStore(storage object.ObjectStorage, config Config, reg prometheus.
 		storage:         storage,
 		conf:            config,
 		currentUpload:   make(chan struct{}, config.MaxUpload),
-		compactionSlots: make(chan struct{}, max(1, config.MaxUpload)),
-		lateWritebacks:  make(chan struct{}, config.MaxUpload),
 		currentDownload: make(chan struct{}, config.MaxDownload),
 		compressor:      compressor,
 		seekable:        compressor.CompressBound(0) == 0,
@@ -1171,10 +1105,25 @@ func parseObjOrigSize(key string) int {
 	return l
 }
 
-func (store *cachedStore) readStagingFile(item *pendingItem) (*Page, uint8) {
-	key, stagingPath := item.key, item.fpath
-	if !store.canUpload() || !store.isPendingValid(key) {
-		return nil, 0
+func (store *cachedStore) uploadStagingFile(key string, stagingPath string) {
+	store.currentUpload <- struct{}{}
+	defer func() {
+		<-store.currentUpload
+	}()
+
+	store.pendingMutex.Lock()
+	item, ok := store.pendingKeys[key]
+	store.pendingMutex.Unlock()
+	if !ok {
+		logger.Debugf("Key %s is not needed, drop it", key)
+		return
+	}
+	defer func() {
+		item.uploading.Store(false)
+	}()
+
+	if !store.canUpload() {
+		return
 	}
 
 	blen := parseObjOrigSize(key)
@@ -1185,7 +1134,7 @@ func (store *cachedStore) readStagingFile(item *pendingItem) (*Page, uint8) {
 		} else {
 			logger.Debugf("Key %s is not needed, drop it", key)
 		}
-		return nil, 0
+		return
 	}
 	block := NewOffPage(blen)
 	_, err = f.ReadAt(block.Data, 0)
@@ -1202,62 +1151,30 @@ func (store *cachedStore) readStagingFile(item *pendingItem) (*Page, uint8) {
 	if err != nil {
 		block.Release()
 		logger.Errorf("Read staging file %s: %s", stagingPath, err)
-		return nil, 0
+		return
 	}
 	if !store.isPendingValid(key) {
 		block.Release()
 		logger.Debugf("Key %s is not needed, drop it", key)
-		return nil, 0
+		return
 	}
+	ctx := context.WithValue(context.Background(), object.TierKey{}, tierID)
 	store.stageBlockDelay.Add(time.Since(item.ts).Seconds())
-	return block, tierID
-}
-
-// Both immediate and delayed writeback transfer the job, upload slot and
-// pending item to this function. Only the slot can be released before cleanup.
-func (store *cachedStore) uploadStagedBlock(ctx context.Context, item *pendingItem, block *Page) {
-	blen := len(block.Data)
-	var uploads uploadGroup
-	err := store.upload(ctx, item.key, block, nil, &uploads)
-	<-store.currentUpload
-
-	// Keep the uploader available for other keys while a timed-out PUT
-	// finishes. Fall back to waiting here if all cleanup slots are busy.
-	if uploads.active.Load() != 0 {
-		select {
-		case store.lateWritebacks <- struct{}{}:
-			go func() {
-				defer func() { <-store.lateWritebacks }()
-				uploads.Wait()
-				store.finishWriteback(item, blen, err)
-			}()
-			return
-		default:
-		}
-	}
-	uploads.Wait()
-	store.finishWriteback(item, blen, err)
-}
-
-func (store *cachedStore) finishWriteback(item *pendingItem, blen int, err error) {
-	defer store.jobs.RUnlock()
-	defer item.uploading.Store(false)
-	key, stagingPath := item.key, item.fpath
-	// A late PUT can recreate a removed block even after a successful retry.
-	if !store.isPendingValid(key) {
-		if err := store.delete(key, true); err != nil {
-			logger.Warnf("remove abandoned block %s: %s", key, err)
-		}
-	} else if err == nil {
-		store.bcache.uploaded(key, blen)
-		store.removePending(key)
-		if err := store.bcache.removeStage(key); err != nil {
-			logger.Warnf("failed to remove stage %s, in upload staging file", stagingPath)
+	if err = store.upload(ctx, key, block, nil); err == nil {
+		if !store.isPendingValid(key) { // Delete leaked objects if it's already deleted by other goroutines
+			err := store.delete(key, false)
+			logger.Infof("Key %s is not needed, abandoned, err: %v", key, err)
+		} else {
+			store.bcache.uploaded(key, blen)
+			store.removePending(key)
+			if err := store.bcache.removeStage(key); err != nil {
+				logger.Warnf("failed to remove stage %s, in upload staging file", stagingPath)
+			}
 		}
 	}
 }
 
-func (store *cachedStore) trackStaging(key, stagingPath string, added time.Time) *pendingItem {
+func (store *cachedStore) addDelayedStaging(key, stagingPath string, added time.Time, force bool) bool {
 	store.pendingMutex.Lock()
 	item := store.pendingKeys[key]
 	if item == nil {
@@ -1265,11 +1182,6 @@ func (store *cachedStore) trackStaging(key, stagingPath string, added time.Time)
 		store.pendingKeys[key] = item
 	}
 	store.pendingMutex.Unlock()
-	return item
-}
-
-func (store *cachedStore) addDelayedStaging(key, stagingPath string, added time.Time, force bool) bool {
-	item := store.trackStaging(key, stagingPath, added)
 	if force || store.canUpload() && time.Since(added) > store.conf.UploadDelay {
 		if item.uploading.CompareAndSwap(false, true) {
 			select {
@@ -1315,19 +1227,8 @@ func (store *cachedStore) scanDelayedStaging() {
 }
 
 func (store *cachedStore) uploader() {
-	for item := range store.pendingCh {
-		if !store.beginJob() {
-			continue
-		}
-		block, tierID := store.readStagingFile(item)
-		if block == nil {
-			item.uploading.Store(false)
-			store.jobs.RUnlock()
-			continue
-		}
-		ctx := context.WithValue(context.Background(), object.TierKey{}, tierID)
-		store.currentUpload <- struct{}{}
-		store.uploadStagedBlock(ctx, item, block)
+	for it := range store.pendingCh {
+		store.uploadStagingFile(it.key, it.fpath)
 	}
 }
 
@@ -1455,77 +1356,6 @@ func (store *cachedStore) UpdateLimit(upload, download int64) {
 			store.downLimit = nil
 		}
 	}
-}
-
-// Always admit a job before acquiring an upload slot. Shutdown waits for
-// jobs first, so they can still submit their final requests.
-func (store *cachedStore) beginJob() bool {
-	store.jobs.RLock()
-	if store.closed {
-		store.jobs.RUnlock()
-		return false
-	}
-	return true
-}
-
-// beginRequest pairs with RUnlock in the backend goroutine, not the timeout caller.
-func (store *cachedStore) beginRequest() bool {
-	store.requests.RLock()
-	if store.closed {
-		store.requests.RUnlock()
-		return false
-	}
-	return true
-}
-
-// CanRestart checks for work that could stall the FUSE handoff. It does
-// not stop admission; Shutdown still has to drain newly started work.
-func CanRestart(store ChunkStore) bool {
-	s, ok := store.(*cachedStore)
-	if !ok {
-		return true
-	}
-	if !s.jobs.TryLock() {
-		return false
-	}
-	defer s.jobs.Unlock()
-	if s.closed || !s.requests.TryLock() {
-		return false
-	}
-	s.requests.Unlock()
-	return true
-}
-
-// Drain waits for started jobs and their requests without closing the store.
-// The caller must stop producing new work before relying on this barrier.
-func Drain(store ChunkStore) {
-	if s, ok := store.(*cachedStore); ok {
-		s.drain(false)
-	}
-}
-
-func (s *cachedStore) drain(shutdown bool) {
-	s.jobs.Lock()
-	s.requests.Lock()
-	if shutdown {
-		s.closed = true
-	}
-	s.requests.Unlock()
-	s.jobs.Unlock()
-}
-
-// Shutdown drains jobs before stopping requests, since cleanup itself
-// submits DELETEs. Call after shutting down the metadata session.
-func Shutdown(store ChunkStore) {
-	s, ok := store.(*cachedStore)
-	if !ok {
-		object.Shutdown(store.BlobStorage())
-		return
-	}
-	s.shutdown.Do(func() {
-		s.drain(true)
-		object.Shutdown(s.storage)
-	})
 }
 
 func (store *cachedStore) BlobStorage() object.ObjectStorage {

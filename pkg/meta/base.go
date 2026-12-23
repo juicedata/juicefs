@@ -307,6 +307,8 @@ type baseMeta struct {
 	sessionLifecycle sync.Mutex
 	sessCtx          Context
 	sessWG           sync.WaitGroup
+	compactDone      chan struct{}
+	cleaning         int // failed background compactions still using the store
 
 	dSliceMu sync.Mutex
 	dSliceWG sync.WaitGroup
@@ -803,16 +805,25 @@ func (m *baseMeta) currentSessionInfo() []byte {
 	return m.newSessionInfo()
 }
 
-// SessionDone returns the current session's cancellation signal, or nil
-// before NewSession. Callbacks may be registered before the session starts.
-func SessionDone(m Meta) <-chan struct{} {
-	b := m.getBase()
-	b.sesMu.RLock()
-	defer b.sesMu.RUnlock()
-	if b.sessCtx == nil {
-		return nil
+// StopCompactions releases memory waits before the mount flushes pending
+// writes. Those writes may themselves be waiting for compaction.
+func StopCompactions(m Meta) {
+	m.getBase().stopCompactions()
+}
+
+func (b *baseMeta) stopCompactions() {
+	b.sesMu.Lock()
+	defer b.sesMu.Unlock()
+	if !b.umounting && b.compactDone != nil {
+		close(b.compactDone)
 	}
-	return b.sessCtx.Done()
+	b.umounting = true
+}
+
+func (m *baseMeta) compactionDone() <-chan struct{} {
+	m.sesMu.RLock()
+	defer m.sesMu.RUnlock()
+	return m.compactDone
 }
 
 func (m *baseMeta) NewSession(record bool) error {
@@ -825,6 +836,7 @@ func (m *baseMeta) NewSession(record bool) error {
 func (m *baseMeta) startSession(record bool) error {
 	m.sesMu.Lock()
 	m.umounting = false
+	m.compactDone = make(chan struct{})
 	m.sessCtx = Background()
 	ctx := m.sessCtx
 	m.sesMu.Unlock()
@@ -1046,10 +1058,8 @@ func (m *baseMeta) CleanStaleSessions(ctx Context) {
 func (m *baseMeta) CloseSession() error {
 	m.sessionLifecycle.Lock()
 	defer m.sessionLifecycle.Unlock()
+	m.stopCompactions()
 	m.FlushSession()
-	m.sesMu.Lock()
-	m.umounting = true
-	m.sesMu.Unlock()
 	var err error
 	if m.sid > 0 {
 		err = m.en.doCleanStaleSession(m.sid)
@@ -2308,7 +2318,7 @@ func (m *baseMeta) Write(ctx Context, inode Ino, indx uint32, off uint32, slice 
 			if numSlices < maxSlices {
 				m.compactChunkAsync(inode, indx, int(attr.Tier))
 			} else {
-				_ = m.compactChunk(inode, indx, true, false, int(attr.Tier))
+				m.compactChunk(inode, indx, true, false, int(attr.Tier))
 			}
 		}
 	}
@@ -2945,7 +2955,7 @@ func (m *baseMeta) CompactAll(ctx Context, threads int, bar *utils.Bar) syscall.
 		go func() {
 			for c := range ch {
 				logger.Debugf("Compacting chunk %d:%d (%d slices)", c.inode, c.indx, c.slices)
-				_ = m.compactChunk(c.inode, c.indx, false, true, -1)
+				m.compactChunk(c.inode, c.indx, false, true, -1)
 				bar.Increment()
 			}
 			wg.Done()
@@ -2970,20 +2980,34 @@ func (m *baseMeta) compactChunkAsync(inode Ino, indx uint32, tierID int) {
 		return
 	}
 	m.sessWG.Go(func() {
-		_ = m.compactChunk(inode, indx, false, false, tierID)
+		m.compactChunk(inode, indx, false, false, tierID)
 	})
 }
 
-func (m *baseMeta) compactChunk(inode Ino, indx uint32, once, force bool, tierID int) syscall.Errno {
+// Keep failed uploads within the existing background concurrency limit,
+// but release the chunk itself so foreground writes can proceed.
+func (m *baseMeta) cleanupCompaction(cleanup func()) {
+	m.Lock()
+	m.cleaning++
+	m.Unlock()
+	m.sessWG.Go(func() {
+		cleanup()
+		m.Lock()
+		m.cleaning--
+		m.Unlock()
+	})
+}
+
+func (m *baseMeta) compactChunk(inode Ino, indx uint32, once, force bool, tierID int) {
 	if m.conf.NoCompact {
-		return syscall.EPERM
+		return
 	}
 	// avoid too many or duplicated compaction
 	k := uint64(inode) + (uint64(indx) << 40)
 	m.Lock()
 	if m.sessCtx != nil && m.sessCtx.Canceled() {
 		m.Unlock()
-		return syscall.EINTR
+		return
 	}
 	if once || force {
 		for m.compacting[k] {
@@ -2991,9 +3015,9 @@ func (m *baseMeta) compactChunk(inode Ino, indx uint32, once, force bool, tierID
 			time.Sleep(time.Millisecond * 10)
 			m.Lock()
 		}
-	} else if len(m.compacting) > 10 || m.compacting[k] {
+	} else if len(m.compacting)+m.cleaning > 10 || m.compacting[k] {
 		m.Unlock()
-		return 0
+		return
 	}
 	m.compacting[k] = true
 	m.Unlock()
@@ -3005,18 +3029,15 @@ func (m *baseMeta) compactChunk(inode Ino, indx uint32, once, force bool, tierID
 
 	ss, st := m.en.doRead(Background(), inode, indx)
 	if st != 0 {
-		return st
+		return
 	}
 	if ss == nil {
 		logger.Errorf("Corrupt value for inode %d chunk indx %d", inode, indx)
-		return syscall.EIO
+		return
 	}
 	if once && len(ss) < maxSlices {
-		return 0
+		return
 	}
-	// Under memory pressure an automatic compaction may yield to the
-	// writer for at most one extra batch. Check before trimming the input.
-	mayDefer := !force && len(ss) < maxSlices+maxCompactSlices
 	if len(ss) > maxCompactSlices {
 		ss = ss[:maxCompactSlices]
 	}
@@ -3024,7 +3045,7 @@ func (m *baseMeta) compactChunk(inode Ino, indx uint32, once, force bool, tierID
 	compacted := ss[skipped:]
 	pos, size, slices := compactChunk(compacted)
 	if len(compacted) < 2 || size == 0 {
-		return 0
+		return
 	}
 	for _, s := range ss[:skipped] {
 		if pos+size > s.pos && s.pos+s.len > pos {
@@ -3038,28 +3059,26 @@ func (m *baseMeta) compactChunk(inode Ino, indx uint32, once, force bool, tierID
 
 	var id uint64
 	if st = m.NewSlice(Background(), &id); st != 0 {
-		return st
+		return
 	}
 	logger.Debugf("compact %d:%d: skipped %d slices (%d bytes) %d slices (%d bytes)", inode, indx, skipped, pos, len(compacted), size)
 	if tierID == -1 {
 		var attr Attr
 		if eno := m.GetAttr(Background(), inode, &attr); eno != 0 {
-			return eno
+			return
 		}
 		tierID = int(attr.Tier)
 	}
-	err := m.newMsg(CompactChunk, slices, id, uint8(tierID), mayDefer)
+	opts := CompactionOptions{Done: m.compactionDone()}
+	if !once && !force {
+		opts.Cleanup = m.cleanupCompaction
+	}
+	err := m.newMsg(CompactChunk, slices, id, uint8(tierID), opts)
 	if err != nil {
-		if errors.Is(err, syscall.EINTR) {
-			return syscall.EINTR
-		}
-		if errors.Is(err, syscall.EBUSY) {
-			return syscall.EBUSY
-		}
 		if !strings.Contains(err.Error(), "not exist") && !strings.Contains(err.Error(), "not found") {
 			logger.Warnf("compact %d %d with %d slices: %s", inode, indx, len(compacted), err)
 		}
-		return syscall.EIO
+		return
 	}
 
 	var dsbuf []byte
@@ -3085,16 +3104,14 @@ func (m *baseMeta) compactChunk(inode Ino, indx uint32, once, force bool, tierID
 	} else {
 		logger.Warnf("compact %d %d: %s; slice %d (%d bytes) may be orphaned, will be cleaned by gc",
 			inode, indx, st, id, size)
-		return st
 	}
 
 	if force {
 		m.Lock()
 		delete(m.compacting, k)
 		m.Unlock()
-		return m.compactChunk(inode, indx, once, force, tierID)
+		m.compactChunk(inode, indx, once, force, tierID)
 	}
-	return 0
 }
 
 func (m *baseMeta) Compact(ctx Context, inode Ino, concurrency int, preFunc, postFunc func()) syscall.Errno {
@@ -3105,8 +3122,6 @@ func (m *baseMeta) Compact(ctx Context, inode Ino, concurrency int, preFunc, pos
 	}
 	inode = m.checkRoot(inode)
 	var wg sync.WaitGroup
-	var firstErr syscall.Errno
-	var once sync.Once
 	// compact
 	chunkChan := make(chan cchunk, 10000)
 	for i := 0; i < concurrency; i++ {
@@ -3114,26 +3129,10 @@ func (m *baseMeta) Compact(ctx Context, inode Ino, concurrency int, preFunc, pos
 		go func() {
 			defer wg.Done()
 			for c := range chunkChan {
-				// Only explicit compaction retries admission. Drop the per-chunk
-				// reservation between attempts so foreground writes can proceed.
-				for attempt := 0; ; attempt++ {
-					if ctx.Canceled() {
-						return
-					}
-					st := m.compactChunk(c.inode, c.indx, false, true, int(attr.Tier))
-					if st == 0 {
-						postFunc()
-						break
-					}
-					if st != syscall.EBUSY || attempt >= m.conf.Retries {
-						once.Do(func() { firstErr = st })
-						break
-					}
-					select {
-					case <-ctx.Done():
-						return
-					case <-time.After(10 * time.Millisecond << min(attempt, 7)):
-					}
+				m.compactChunk(c.inode, c.indx, false, true, int(attr.Tier))
+				postFunc()
+				if ctx.Canceled() {
+					return
 				}
 			}
 		}()
@@ -3162,12 +3161,8 @@ func (m *baseMeta) Compact(ctx Context, inode Ino, concurrency int, preFunc, pos
 
 	if st != 0 {
 		logger.Errorf("walk error [inode %v]: %v", inode, st)
-		return st
 	}
-	if ctx.Canceled() {
-		return syscall.EINTR
-	}
-	return firstErr
+	return st
 }
 
 func (m *baseMeta) fileDeleted(opened, force bool, inode Ino, length uint64) {

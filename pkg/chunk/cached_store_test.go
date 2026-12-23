@@ -31,6 +31,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/juicedata/juicefs/pkg/compress"
 	"github.com/juicedata/juicefs/pkg/object"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -191,144 +192,43 @@ type blockingStageCache struct {
 	started chan struct{}
 	release chan struct{}
 	removed chan string
-	done    <-chan struct{}
 }
 
 func (c *blockingStageCache) cache(string, *Page, bool, bool) {}
 
-func (c *blockingStageCache) stage(key string, data []byte, tierID uint8) (string, error) {
-	path, err := c.CacheManager.stage(key, data, tierID)
-	if err == nil {
-		close(c.started)
-		<-c.release
-	}
-	return path, err
+func (c *blockingStageCache) stage(string, []byte, uint8) (string, error) {
+	close(c.started)
+	<-c.release
+	return "late-stage", nil
 }
 
 func (c *blockingStageCache) removeStage(key string) error {
-	select {
-	case c.removed <- key:
-	case <-c.done:
-	}
-	return c.CacheManager.removeStage(key)
-}
-
-func TestWritebackAfterShutdown(t *testing.T) {
-	for _, delay := range []time.Duration{0, time.Hour} {
-		t.Run(delay.String(), func(t *testing.T) {
-			mem, err := object.CreateStorage("mem", "", "", "", "")
-			require.NoError(t, err)
-			conf := defaultConf
-			conf.CacheDir = t.TempDir()
-			conf.Writeback = true
-			conf.UploadDelay = delay
-			conf.SelfCheck("test")
-			store := NewCachedStore(mem, conf, nil).(*cachedStore)
-			shutdownOnCleanup(t, store)
-
-			// Buffered data must not enter staging after the store closes.
-			w := store.NewWriter(42, 0)
-			_, err = w.WriteAt([]byte("data"), 0)
-			require.NoError(t, err)
-			Shutdown(store)
-			require.ErrorIs(t, w.Finish(4), errStoreClosed)
-			key := sliceForRead(42, 4, store).key(0)
-			require.False(t, store.isPendingValid(key))
-			require.NoFileExists(t, filepath.Join(conf.CacheDir, stagingDir, key))
-		})
-	}
-}
-
-func TestShutdownWaitsForWritebackStaging(t *testing.T) {
-	mem, err := object.CreateStorage("mem", "", "", "", "")
-	require.NoError(t, err)
-	conf := defaultConf
-	conf.CacheDir = t.TempDir()
-	conf.Writeback = true
-	conf.UploadDelay = time.Hour
-	conf.PutTimeout = 5 * time.Second
-	conf.SelfCheck("test")
-	store := NewCachedStore(mem, conf, nil).(*cachedStore)
-	shutdownOnCleanup(t, store)
-	cache := &blockingStageCache{
-		CacheManager: store.bcache,
-		started:      make(chan struct{}),
-		release:      make(chan struct{}),
-		removed:      make(chan string, 1),
-	}
-	store.bcache = cache
-	release := sync.OnceFunc(func() { close(cache.release) })
-	defer release()
-
-	written := make(chan error, 1)
-	go func() { written <- forgetSlice(store, 42, 4) }()
-	select {
-	case <-cache.started:
-	case <-time.After(time.Second):
-		t.Fatal("staging did not start")
-	}
-	assert.False(t, CanRestart(store))
-	closed := make(chan struct{})
-	go func() { Shutdown(store); close(closed) }()
-	select {
-	case <-closed:
-		t.Fatal("store closed during staging")
-	case <-time.After(50 * time.Millisecond):
-	}
-	release()
-	select {
-	case <-closed:
-	case <-time.After(time.Second):
-		t.Fatal("shutdown waited for a delayed upload")
-	}
-	select {
-	case err := <-written:
-		require.NoError(t, err)
-	case <-time.After(time.Second):
-		t.Fatal("staged write was not acknowledged")
-	}
-	key := sliceForRead(42, 4, store).key(0)
-	require.True(t, store.isPendingValid(key))
-	_, err = mem.Head(ctx, key)
-	require.ErrorIs(t, err, os.ErrNotExist)
+	c.removed <- key
+	return nil
 }
 
 func TestWritebackStageTimeoutRemovesLateStage(t *testing.T) {
-	// With no compression the fallback PUT shares its input with staging.
-	for _, algo := range []string{"none", "lz4", "zstd"} {
-		t.Run(algo, func(t *testing.T) { testWritebackStageTimeout(t, algo) })
-	}
-}
-
-func testWritebackStageTimeout(t *testing.T, algo string) {
 	mem, err := object.CreateStorage("mem", "", "", "", "")
 	require.NoError(t, err)
-	conf := defaultConf
-	conf.CacheDir = t.TempDir()
-	conf.Compress = algo
-	conf.Writeback = true
-	conf.UploadDelay = time.Hour
-	conf.PutTimeout = 200 * time.Millisecond
-	conf.SelfCheck("test")
-	store := NewCachedStore(mem, conf, nil).(*cachedStore)
-	shutdownOnCleanup(t, store)
-
-	// Leave a valid delayed write in the same directory as the timed-out one.
-	require.NoError(t, forgetSlice(store, 124, 4))
-	retained := sliceForRead(124, 4, store).key(0)
-	_, err = mem.Head(ctx, retained)
-	require.ErrorIs(t, err, os.ErrNotExist)
-
 	cache := &blockingStageCache{
-		CacheManager: store.bcache,
-		started:      make(chan struct{}),
-		release:      make(chan struct{}),
-		done:         t.Context().Done(),
-		removed:      make(chan string), // Hold removeStage until the test receives the key.
+		started: make(chan struct{}),
+		release: make(chan struct{}),
+		removed: make(chan string, 1),
 	}
-	store.bcache = cache
-	release := sync.OnceFunc(func() { close(cache.release) })
-	defer release()
+	conf := defaultConf
+	conf.Compress = "lz4"
+	conf.PutTimeout = 20 * time.Millisecond
+	conf.Writeback = true
+	conf.WritebackThresholdSize = conf.BlockSize + 1
+	store := &cachedStore{
+		storage:       mem,
+		conf:          conf,
+		bcache:        cache,
+		currentUpload: make(chan struct{}, 1),
+		compressor:    compress.NewCompressor(conf.Compress),
+	}
+	store.initMetrics()
+
 	writer := store.NewWriter(123, 0)
 	data := []byte("late")
 	_, err = writer.WriteAt(data, 0)
@@ -341,64 +241,21 @@ func testWritebackStageTimeout(t *testing.T, algo string) {
 	case <-time.After(time.Second):
 		t.Fatal("stage did not start")
 	}
+	timer := time.AfterFunc(5*conf.PutTimeout, func() { close(cache.release) })
+	defer timer.Stop()
+
 	select {
 	case err = <-done:
 		require.NoError(t, err)
 	case <-time.After(time.Second):
 		t.Fatal("direct upload did not finish after stage timeout")
 	}
-
-	// Simulate another client deleting the fallback PUT before staging returns.
-	abandoned := sliceForRead(123, len(data), store).key(0)
-	require.FileExists(t, filepath.Join(conf.CacheDir, stagingDir, abandoned))
-	_, err = mem.Head(ctx, abandoned)
-	require.NoError(t, err)
-	require.NoError(t, mem.Delete(ctx, abandoned))
-	_, err = mem.Head(ctx, abandoned)
-	require.ErrorIs(t, err, os.ErrNotExist)
-
-	assert.False(t, CanRestart(store))
-	release()
-	drained := make(chan struct{})
-	go func() { Drain(store); close(drained) }()
-	select {
-	case <-drained:
-		t.Error("store drained before late staging cleanup")
-	case <-time.After(50 * time.Millisecond):
-	}
 	select {
 	case key := <-cache.removed:
-		require.Equal(t, abandoned, key)
+		require.Equal(t, "chunks/0/0/123_0_4", key)
 	case <-time.After(time.Second):
 		t.Fatal("late stage was not removed")
 	}
-	select {
-	case <-drained:
-		require.True(t, CanRestart(store))
-	case <-time.After(time.Second):
-		t.Fatal("store did not drain after late staging cleanup")
-	}
-	Shutdown(store)
-	require.NoFileExists(t, filepath.Join(conf.CacheDir, stagingDir, abandoned))
-	retainedPath := filepath.Join(conf.CacheDir, stagingDir, retained)
-	require.FileExists(t, retainedPath)
-
-	// Only the retained block should be uploaded when the cache reopens.
-	conf.UploadDelay = 0
-	reopened := NewCachedStore(mem, conf, nil).(*cachedStore)
-	shutdownOnCleanup(t, reopened)
-	defer Shutdown(reopened)
-	require.Eventually(t, func() bool {
-		_, err := os.Stat(retainedPath)
-		return os.IsNotExist(err)
-	}, 5*time.Second, 10*time.Millisecond)
-	// Bypass the local cache so a cache hit cannot hide a missing upload.
-	got := NewPage(make([]byte, 4))
-	defer got.Release()
-	require.NoError(t, reopened.load(ctx, retained, got, false, false))
-	require.Equal(t, []byte("AAAA"), got.Data)
-	_, err = mem.Head(ctx, abandoned)
-	require.ErrorIs(t, err, os.ErrNotExist)
 }
 
 func TestStoreAsync(t *testing.T) {
@@ -786,185 +643,4 @@ func TestReadAtNeverReportsSuccessWithUnfilledBuffer(t *testing.T) {
 
 	t.Logf("reads: ok=%d failed=%d CORRUPT=%d", ok.Load(), failed.Load(), bad.Load())
 	require.Zero(t, bad.Load(), "ReadAt reported success but delivered another block's bytes")
-}
-
-type pendingWritebackStore struct {
-	object.ObjectStorage
-	started                  chan string
-	release, retried, closed chan struct{}
-	puts, deletes            atomic.Int32
-}
-
-func (b *pendingWritebackStore) Put(_ context.Context, key string, r io.Reader, a ...object.AttrGetter) error {
-	n := b.puts.Add(1)
-	if n == 1 {
-		b.started <- key
-		<-b.release
-	}
-	err := b.ObjectStorage.Put(context.Background(), key, r, a...)
-	if n == 2 && err == nil {
-		close(b.retried)
-	}
-	return err
-}
-
-func (b *pendingWritebackStore) Delete(ctx context.Context, key string, a ...object.AttrGetter) error {
-	b.deletes.Add(1)
-	return b.ObjectStorage.Delete(ctx, key, a...)
-}
-
-func (b *pendingWritebackStore) Shutdown() { close(b.closed) }
-
-func TestAbortReleasesUnsubmittedPages(t *testing.T) {
-	mem, err := object.CreateStorage("mem", "", "", "", "")
-	require.NoError(t, err)
-	b := &pendingWritebackStore{ObjectStorage: mem, started: make(chan string, 1), release: make(chan struct{}), closed: make(chan struct{})}
-	const size = 256 << 10
-	store := NewCachedStore(b, Config{BlockSize: size, MaxUpload: 1, CacheDir: "memory", Compress: "none"}, nil)
-	defer Shutdown(store)
-	release := sync.OnceFunc(func() { close(b.release) })
-	defer release()
-
-	w, err := NewCompactionWriter(store, 42, 0)
-	require.NoError(t, err)
-	abort := sync.OnceFunc(w.Abort)
-	defer abort()
-	_, err = w.WriteAt(make([]byte, 2*size), 0)
-	require.NoError(t, err)
-	require.NoError(t, w.FlushTo(size))
-	select {
-	case <-b.started:
-	case <-time.After(5 * time.Second):
-		t.Fatal("first PUT did not start")
-	}
-	// A sparse compaction can fail a read with a large hole still buffered.
-	// Keeping those pages until the PUT returns stalls the memory throttle.
-	pending := w.(*wSlice).pages[1][0]
-	abort()
-	require.Empty(t, pending.Data, "unsubmitted page still held by abort cleanup")
-	require.False(t, CanRestart(store))
-	require.Zero(t, b.deletes.Load())
-	release()
-	Drain(store)
-	require.Equal(t, int32(1), b.deletes.Load())
-}
-
-func TestShutdownWaitsForWritebackCleanup(t *testing.T) {
-	for _, tc := range []struct {
-		delay time.Duration
-		retry bool
-	}{{0, false}, {0, true}, {100 * time.Millisecond, false}, {100 * time.Millisecond, true}} {
-		t.Run(fmt.Sprintf("delay=%s/retry=%t", tc.delay, tc.retry), func(t *testing.T) {
-			mem, err := object.CreateStorage("mem", "", "", "", "")
-			require.NoError(t, err)
-			b := &pendingWritebackStore{ObjectStorage: mem, started: make(chan string, 1), release: make(chan struct{}), retried: make(chan struct{}), closed: make(chan struct{})}
-			release := sync.OnceFunc(func() { close(b.release) })
-			defer release()
-			conf := Config{CacheDir: t.TempDir(), AutoCreate: true, CacheSize: 64 << 20, BlockSize: 256 << 10,
-				BufferSize: 64 << 20, Writeback: true, CacheFullBlock: true, UploadDelay: tc.delay,
-				MaxUpload: 1, MaxDownload: 1, CacheScanInterval: time.Hour, Compress: "lz4", PutTimeout: 5 * time.Second}
-			if tc.retry {
-				conf.PutTimeout = 150 * time.Millisecond
-			}
-			conf.SelfCheck("test")
-			store := NewCachedStore(b, conf, nil)
-			shutdownOnCleanup(t, store)
-			require.NoError(t, forgetSlice(store, 42, conf.BlockSize))
-			var key string
-			select {
-			case key = <-b.started:
-			case <-time.After(4 * time.Second):
-				t.Fatal("writeback not started")
-			}
-			require.NoError(t, store.Remove(42, conf.BlockSize))
-			if tc.retry {
-				select {
-				case <-b.retried:
-				case <-time.After(4 * time.Second):
-					t.Fatal("PUT retry did not finish")
-				}
-			}
-			if tc.retry && tc.delay > 0 {
-				// The only uploader must keep draining unrelated staged blocks
-				// while the original PUT is still running.
-				require.NoError(t, forgetSlice(store, 43, conf.BlockSize))
-				next := sliceForRead(43, conf.BlockSize, store.(*cachedStore)).key(0)
-				require.Eventually(t, func() bool {
-					_, err := mem.Head(context.Background(), next)
-					return err == nil
-				}, 2*time.Second, 10*time.Millisecond)
-			}
-			require.False(t, CanRestart(store))
-			go Shutdown(store)
-			select {
-			case <-b.closed:
-				t.Fatal("closed before pending upload")
-			case <-time.After(50 * time.Millisecond):
-			}
-			release()
-			select {
-			case <-b.closed:
-			case <-time.After(4 * time.Second):
-				t.Fatal("shutdown stalled")
-			}
-			require.Equal(t, int32(2), b.deletes.Load())
-			_, err = mem.Head(context.Background(), key)
-			require.ErrorIs(t, err, os.ErrNotExist)
-		})
-	}
-}
-
-type blockedReadStore struct {
-	object.ObjectStorage
-	reading, release, closed chan struct{}
-	bodyClosed               atomic.Bool
-}
-
-func (s *blockedReadStore) Get(context.Context, string, int64, int64, ...object.AttrGetter) (io.ReadCloser, error) {
-	return s, nil
-}
-
-func (s *blockedReadStore) Read([]byte) (int, error) {
-	close(s.reading)
-	<-s.release
-	return 0, io.EOF
-}
-func (s *blockedReadStore) Close() error { s.bodyClosed.Store(true); return nil }
-func (s *blockedReadStore) Shutdown()    { close(s.closed) }
-
-func TestShutdownWaitsForTimedOutRead(t *testing.T) {
-	for _, algo := range []string{"none", "lz4"} {
-		t.Run(algo, func(t *testing.T) {
-			b := &blockedReadStore{reading: make(chan struct{}), release: make(chan struct{}), closed: make(chan struct{})}
-			release := sync.OnceFunc(func() { close(b.release) })
-			defer release()
-			conf := Config{CacheDir: "memory", BlockSize: 256 << 10, MaxUpload: 1, MaxDownload: 1, Compress: algo, GetTimeout: 100 * time.Millisecond}
-			s := NewCachedStore(b, conf, nil)
-			p := NewOffPage(4096)
-			defer p.Release()
-			_, err := s.NewReader(9, 4096).ReadAt(context.Background(), p, 0)
-			require.Error(t, err)
-			select {
-			case <-b.reading:
-			case <-time.After(time.Second):
-				t.Fatal("reader not started")
-			}
-			require.False(t, CanRestart(s))
-			go Shutdown(s)
-			select {
-			case <-b.closed:
-				t.Fatal("closed with a live response body")
-			case <-time.After(50 * time.Millisecond):
-			}
-			release()
-			select {
-			case <-b.closed:
-			case <-time.After(time.Second):
-				t.Fatal("store did not close")
-			}
-			require.True(t, b.bodyClosed.Load())
-			_, err = s.NewReader(10, 4096).ReadAt(context.Background(), p, 0)
-			require.ErrorContains(t, err, "chunk store")
-		})
-	}
 }

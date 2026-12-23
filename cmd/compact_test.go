@@ -71,11 +71,6 @@ func initForCompactTest(mountDir string, dirs map[string]testDir) {
 	}
 }
 
-func TestCompactReportsFailure(t *testing.T) {
-	// A directory outside a mount has no control file.
-	require.Error(t, Main([]string{"juicefs", "compact", t.TempDir()}))
-}
-
 func TestCompact(t *testing.T) {
 	var bucket string
 	mountTemp(t, &bucket, []string{"--trash-days=0"}, nil)
