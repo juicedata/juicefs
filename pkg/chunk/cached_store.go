@@ -385,26 +385,25 @@ func (store *cachedStore) upload(ctx context.Context, key string, block *Page, s
 	}
 	sync := s != nil
 	blen := len(block.Data)
-	bufSize := store.compressor.CompressBound(blen)
-	var buf *Page
-	if bufSize > blen {
-		buf = NewOffPage(bufSize)
-	} else {
-		buf = block
-		buf.Acquire()
-	}
-	defer buf.Release()
 	if sync && (blen < store.conf.BlockSize || store.conf.CacheLargeWrite) {
-		// block will be freed after written into disk
 		store.bcache.cache(key, block, false, false)
 	}
-	n, err := store.compressor.Compress(buf.Data, block.Data)
-	block.Release()
-	if err != nil {
-		return fmt.Errorf("Compress block key %s: %s", key, err)
+	// Staging or a cache write may still be reading block. Pass uncompressed
+	// data directly to PUT without copying onto it or reslicing it.
+	buf := block
+	if bound := store.compressor.CompressBound(blen); bound > blen {
+		buf = NewOffPage(bound)
+		n, err := store.compressor.Compress(buf.Data, block.Data)
+		block.Release()
+		if err != nil {
+			buf.Release()
+			return fmt.Errorf("Compress block key %s: %s", key, err)
+		}
+		buf.Data = buf.Data[:n]
 	}
-	buf.Data = buf.Data[:n]
+	defer buf.Release()
 
+	var err error
 	try, max := 0, 3
 	if sync {
 		max = store.conf.MaxRetries + 1
