@@ -1156,9 +1156,9 @@ func (n *jfsObjects) NewMultipartUpload(ctx context.Context, bucket string, obje
 			_ = n.fs.Delete(mctx, p)
 			return
 		}
-		eno := n.fs.SetXattr(mctx, p, uploadKeyName, []byte(object), 0)
-		if eno != 0 {
-			logger.Warnf("set object %s on upload %s: %s", object, uploadID, eno)
+		if eno := n.fs.SetXattr(mctx, p, uploadKeyName, []byte(object), 0); eno != 0 {
+			_ = n.fs.Delete(mctx, p)
+			return "", jfsToObjectErr(ctx, eno, bucket, object)
 		}
 		if n.gConf.ObjTag && opts.UserDefined != nil {
 			if tagStr := opts.UserDefined[xhttp.AmzObjectTagging]; tagStr != "" {
@@ -1370,7 +1370,10 @@ func (n *jfsObjects) checkUploadIDExists(ctx context.Context, bucket, object, up
 	if err = n.checkObject(ctx, bucket, object); err != nil {
 		return
 	}
-	_, eno := n.fs.Stat(mctx, n.upath(bucket, uploadID))
+	key, eno := n.fs.GetXattr(mctx, n.upath(bucket, uploadID), uploadKeyName)
+	if eno == meta.ENOATTR || (eno == 0 && string(key) != object) {
+		return minio.InvalidUploadID{Bucket: bucket, Object: object, UploadID: uploadID}
+	}
 	return jfsToObjectErr(ctx, eno, bucket, object, uploadID)
 }
 
@@ -1426,9 +1429,6 @@ func (n *jfsObjects) ListObjectParts(ctx context.Context, bucket, object, upload
 func (n *jfsObjects) CopyObjectPart(ctx context.Context, srcBucket, srcObject, dstBucket, dstObject, uploadID string, partID int,
 	startOffset int64, length int64, srcInfo minio.ObjectInfo, srcOpts, dstOpts minio.ObjectOptions) (result minio.PartInfo, err error) {
 	if err = n.checkObject(ctx, srcBucket, srcObject); err != nil {
-		return
-	}
-	if err = n.checkUploadIDExists(ctx, dstBucket, dstObject, uploadID); err != nil {
 		return
 	}
 	// TODO: use CopyFileRange

@@ -25,6 +25,7 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"sync/atomic"
 	"syscall"
 	"testing"
 	"testing/iotest"
@@ -368,4 +369,70 @@ func TestJFS(t *testing.T) {
 			t.Fatalf("Chown(%q, %q) = %v, want not found error", tc.owner, tc.group, err)
 		}
 	}
+
+	t.Run("no read amplification", func(t *testing.T) {
+		m := meta.NewClient("memkv://", nil)
+		format := &meta.Format{
+			Name:        "amp-test",
+			UUID:        uuid.New().String(),
+			BlockSize:   4096,
+			Compression: "lz4",
+			Capacity:    1 << 30,
+		}
+		if err := m.Init(format, true); err != nil {
+			t.Fatal(err)
+		}
+		raw, err := object.CreateStorage("mem", "", "", "", "")
+		if err != nil {
+			t.Fatal(err)
+		}
+		counting := &countingObjectStorage{ObjectStorage: raw}
+		chunkConf := DefaultChunkConf(format)
+		store := chunk.NewCachedStore(counting, *chunkConf, nil)
+		jfs, err := NewFileSystem(&vfs.Config{
+			Meta:   meta.DefaultConf(),
+			Format: *format,
+			Chunk:  chunkConf,
+		}, m, store, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer jfs.Close()
+		jstore := &juiceFS{object.DefaultObjectStorage{}, format.Name, uint16(utils.GetUmask()), jfs}
+
+		data := bytes.Repeat([]byte("0123456789abcdef"), (384<<10)/16)
+		size := int64(len(data))
+		if err := jstore.Put(ctx, "src", bytes.NewReader(data)); err != nil {
+			t.Fatal(err)
+		}
+		src, err := jstore.Get(ctx, "src", 0, size)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer src.Close()
+		if err := jstore.Put(ctx, "dst", io.LimitReader(src, size)); err != nil {
+			t.Fatal(err)
+		}
+		if gets := counting.gets.Load(); gets != 1 {
+			t.Fatalf("copy 384 KiB: got %d object GETs, want 1", gets)
+		}
+		dst, err := jstore.Get(ctx, "dst", 0, -1)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer dst.Close()
+		if got, err := io.ReadAll(dst); err != nil || !bytes.Equal(got, data) {
+			t.Fatalf("dst content mismatch: err=%v len=%d", err, len(got))
+		}
+	})
+}
+
+type countingObjectStorage struct {
+	object.ObjectStorage
+	gets atomic.Int64
+}
+
+func (c *countingObjectStorage) Get(ctx context.Context, key string, off, limit int64, getters ...object.AttrGetter) (io.ReadCloser, error) {
+	c.gets.Add(1)
+	return c.ObjectStorage.Get(ctx, key, off, limit, getters...)
 }

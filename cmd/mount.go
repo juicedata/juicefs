@@ -653,11 +653,21 @@ func mount(c *cli.Context) error {
 	v.UpdateFormat = updateFormat(c)
 	initBackgroundTasks(c, vfsConf, metaConf, metaCli, blob, registerer, registry)
 	mountMain(v, c)
-	if err := v.FlushAll(""); err != nil {
-		logger.Errorf("flush all delayed data: %s", err)
+	shutdownMount(metaConf.MountPoint, v.FlushAll, metaCli.CloseSession, blob)
+	return nil
+}
+
+func shutdownMount(mp string, flushAll func(string) error, closeSession func() error, blob object.ObjectStorage) {
+	flushErr := flushAll("")
+	if flushErr != nil {
+		logger.Errorf("flush all delayed data: %s, mountpoint: %q", flushErr, mp)
 	}
-	err = metaCli.CloseSession()
+	closeErr := closeSession()
+	if closeErr != nil {
+		logger.Errorf("close session: %s, mountpoint: %q", closeErr, mp)
+	}
 	object.Shutdown(blob)
-	logger.Infof("The juicefs mount process exit successfully, mountpoint: %q", metaConf.MountPoint)
-	return err
+	if flushErr == nil && closeErr == nil {
+		logger.Infof("The juicefs mount process exit successfully, mountpoint: %q", mp)
+	}
 }

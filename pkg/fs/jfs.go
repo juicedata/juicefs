@@ -28,7 +28,6 @@ import (
 	"sort"
 	"strconv"
 	"strings"
-	"sync"
 	"syscall"
 	"time"
 
@@ -116,13 +115,6 @@ func (j *juiceFS) Get(rCtx context.Context, key string, off, limit int64, getter
 	return &jFile{f, limit}, nil
 }
 
-var bufPool = sync.Pool{
-	New: func() interface{} {
-		buf := make([]byte, 128<<10)
-		return &buf
-	},
-}
-
 func (j *juiceFS) Put(rCtx context.Context, key string, in io.Reader, getters ...object.AttrGetter) (err error) {
 	if err := object.CheckKey(key); err != nil {
 		return err
@@ -171,9 +163,13 @@ func (j *juiceFS) Put(rCtx context.Context, key string, in io.Reader, getters ..
 	if eno != 0 {
 		return toError(eno)
 	}
-	buf := bufPool.Get().(*[]byte)
-	defer bufPool.Put(buf)
-	_, err = io.CopyBuffer(&jFile{f, 0}, in, *buf)
+	bufSize := 128 << 10
+	if lr, ok := in.(*io.LimitedReader); ok && lr.N > 0 {
+		bufSize = int(min(lr.N, max(int64(bufSize), int64(j.jfs.conf.Chunk.BlockSize))))
+	}
+	buf := utils.Alloc0(bufSize)
+	defer utils.Free0(buf)
+	_, err = io.CopyBuffer(&jFile{f, 0}, in, buf)
 	if err != nil {
 		_ = f.Close(ctx)
 		return

@@ -89,7 +89,40 @@ dump_playground_diagnostics() {
 }
 
 TIUP_PLAYGROUND_VERSION="v1.17.1"
-TIUP_CLUSTER_VERSION="v8.5.7"
+TIUP_CLUSTER_VERSION="stable-1" # Cache key only. Resolve the actual version at startup.
+
+cached_tiup_cluster_version() {
+    local components="$1/components" mode=$2 dir ver
+    for dir in "$components"/tikv/v*; do
+        ver=${dir##*/}
+        [[ "$ver" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] || continue
+        [[ -x "$dir/tikv-server" && -x "$components/pd/$ver/pd-server" ]] || continue
+        [[ "$mode" == tikv || -x "$components/tidb/$ver/tidb-server" ]] || continue
+        echo "$ver"
+    done | sort -V | tail -n 1
+}
+
+previous_tiup_cluster_version() {
+    local tiup=$1 mode=$2 os arch comp list version
+    local components=(pd tikv) lists=()
+    [[ "$mode" == tidb ]] && components+=(tidb)
+    os=$(uname -s | tr '[:upper:]' '[:lower:]')
+    case "$(uname -m)" in x86_64|amd64) arch=amd64 ;; aarch64|arm64) arch=arm64 ;; *) return 1 ;; esac
+    for comp in "${components[@]}"; do
+        list=$("$tiup" list "$comp") || return 1
+        lists+=("$list")
+    done
+
+    # Skip the newest release, then pick the first version shared by all components.
+    version=$(printf '%s\n' "${lists[@]}" |
+        awk -v platform="$os/$arch" '$1 ~ /^v[0-9]+\.[0-9]+\.[0-9]+$/ && index($NF, platform) {print $1}' |
+        sort -Vr | uniq -c | awk -v n="${#components[@]}" 'NR > 1 && $1 == n {print $2; exit}')
+    if [[ -z "$version" ]]; then
+        echo "No previous stable version available for $mode on $os/$arch" >&2
+        return 1
+    fi
+    echo "$version"
+}
 
 # Resolve a shared TIUP_HOME so both runner and sudo/root steps reuse the
 # GitHub Actions cache at /home/runner/.tiup.
@@ -143,6 +176,7 @@ install_tikv(){
     # Reap orphaned pd-server/tikv-server left behind by a previous retry
     # attempt so a fresh cluster can bootstrap cleanly, see tiup#2057.
     kill_tiup_playground "$tiup" 2379 2380 20160 20180
+    TIUP_CLUSTER_VERSION=$(cached_tiup_cluster_version "$tiup_home" tikv)
     playground_bin="$tiup_home/components/playground/$TIUP_PLAYGROUND_VERSION/tiup-playground"
     pd_bin="$tiup_home/components/pd/$TIUP_CLUSTER_VERSION/pd-server"
     tikv_bin="$tiup_home/components/tikv/$TIUP_CLUSTER_VERSION/tikv-server"
@@ -155,9 +189,7 @@ install_tikv(){
         # Drop stale manifest pointers so tiup re-resolves the current component
         # manifest version instead of a pruned one, see https://github.com/pingcap/tiup/issues/2057
         rm -f "$tiup_home/manifests/snapshot.json" "$tiup_home/manifests/timestamp.json"
-        # Pin v8.5.7: the tiup mirror currently serves tikv/pd tarballs for 8.5.3-8.5.6
-        # that no longer match their (republished) manifest checksums, so playground
-        # aborts with "sha256 checksum mismatch". v8.5.7 is consistent.
+        TIUP_CLUSTER_VERSION=$(previous_tiup_cluster_version "$tiup" tikv) || exit 1
         # Pin playground to skip the background update check racing with root manifest updates.
         "$tiup" "playground:$TIUP_PLAYGROUND_VERSION" "$TIUP_CLUSTER_VERSION" \
             --mode tikv-slim --without-monitor > tikv.log 2>&1 &
@@ -217,6 +249,7 @@ install_tidb(){
     # Reap orphaned pd-server/tikv-server/tidb-server left behind by a previous
     # retry attempt so a fresh cluster can bootstrap cleanly, see tiup#2057.
     kill_tiup_playground "$tiup" 4000 10080 2379 2380 20160 20180
+    TIUP_CLUSTER_VERSION=$(cached_tiup_cluster_version "$tiup_home" tidb)
     playground_bin="$tiup_home/components/playground/$TIUP_PLAYGROUND_VERSION/tiup-playground"
     pd_bin="$tiup_home/components/pd/$TIUP_CLUSTER_VERSION/pd-server"
     tikv_bin="$tiup_home/components/tikv/$TIUP_CLUSTER_VERSION/tikv-server"
@@ -230,7 +263,7 @@ install_tidb(){
         # Drop stale manifest pointers so tiup re-resolves the current component
         # manifest version instead of a pruned one, see https://github.com/pingcap/tiup/issues/2057
         rm -f "$tiup_home/manifests/snapshot.json" "$tiup_home/manifests/timestamp.json"
-        # Pin v8.5.7, see the note in install_tikv (mirror checksum mismatch on 8.5.3-8.5.6).
+        TIUP_CLUSTER_VERSION=$(previous_tiup_cluster_version "$tiup" tidb) || exit 1
         "$tiup" "playground:$TIUP_PLAYGROUND_VERSION" "$TIUP_CLUSTER_VERSION" \
             --tiflash 0 --without-monitor > tidb.log 2>&1 &
     fi

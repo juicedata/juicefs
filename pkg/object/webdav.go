@@ -162,12 +162,11 @@ func (w *webdav) List(ctx context.Context, prefix, marker, token, delimiter stri
 
 	infos, err := w.c.ReadDir(root)
 	if err != nil {
-		if gowebdav.IsErrCode(err, http.StatusForbidden) {
-			logger.Warnf("skip %s: %s", root, err)
-			return nil, false, "", nil
-		}
 		if gowebdav.IsErrNotFound(err) {
 			return nil, false, "", nil
+		}
+		if gowebdav.IsErrCode(err, http.StatusForbidden) {
+			return nil, false, "", fmt.Errorf("%w: %w", os.ErrPermission, err)
 		}
 		return nil, false, "", err
 	}
