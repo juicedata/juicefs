@@ -614,9 +614,9 @@ Without this step, writes from the new branch go to the parent's bucket and can 
 
 ### Hippius {#hippius}
 
-[Hippius](https://hippius.com) Object Storage is an S3-compatible storage, using `s3` for `--storage` option. Please refer to [Documentation](https://docs.hippius.com/use/console/s3) to learn how to create Access Key and Secret Key.
+[Hippius](https://hippius.com) Object Storage is compatible with the S3 API. Set `--storage` to `s3`. See the [Documentation](https://docs.hippius.com/use/console/s3) for instructions on creating an access key and secret key.
 
-Hippius only supports path-style requests, so the format of the option `--bucket` is `https://s3.hippius.com/<bucket>`. For example:
+Hippius only supports path-style requests, so set `--bucket` to `https://s3.hippius.com/<bucket>`. For example:
 
 ```shell
 juicefs format \
