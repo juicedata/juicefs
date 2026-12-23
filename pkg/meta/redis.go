@@ -3136,66 +3136,159 @@ func (m *redisMeta) doFindStaleSessions(limit int) ([]uint64, error) {
 	return sids, nil
 }
 
+var deleteLeakedLocksScript = redis.NewScript(scriptDeleteLeakedLocks)
+
 // doCleanupLeakedLocks deletes lock fields whose session no longer exists.
 // Clients before v1.4.2 (#7340) did not register read flocks in locked$<sid>, so
 // cleaning up their sessions left those flocks behind. This can be removed once
 // such clients and the locks they leaked are gone.
 func (m *redisMeta) doCleanupLeakedLocks(ctx Context, increProgress func()) error {
-	alive := make(map[string]bool)
-	isAlive := func(sid string) (bool, error) {
-		if ok, found := alive[sid]; found {
-			return ok, nil
-		}
-		ok := true
-		if _, err := m.rdb.ZScore(ctx, m.allSessions(), sid).Result(); err == redis.Nil {
-			if _, err = m.rdb.ZScore(ctx, legacySessions, sid).Result(); err == redis.Nil {
-				ok = false
-			} else if err != nil {
-				return false, err
-			}
-		} else if err != nil {
-			return false, err
-		}
-		alive[sid] = ok
-		return ok, nil
+	if m.conf.ReadOnly {
+		return syscall.EROFS
 	}
-	for _, pattern := range []string{"lockf*", "lockp*"} {
-		err := m.scan(ctx, pattern, func(keys []string) error {
-			for _, key := range keys {
-				owners, err := m.rdb.HKeys(ctx, key).Result()
-				if err != nil {
+	const (
+		scanBatchSize = 1000
+		delBatchSize  = 500
+	)
+	// Cache only live sessions; an absent session can revive via doRefreshSession
+	// during the sweep, so negative results are never cached and absence is
+	// re-checked atomically with deletion.
+	alive := make(map[string]struct{})
+	checkBatchAlive := func(sids []string) error {
+		for start := 0; start < len(sids); start += scanBatchSize {
+			end := start + scanBatchSize
+			if end > len(sids) {
+				end = len(sids)
+			}
+			chunk := sids[start:end]
+			p := m.rdb.Pipeline()
+			allCmds := make([]*redis.FloatCmd, len(chunk))
+			for i, sid := range chunk {
+				allCmds[i] = p.ZScore(ctx, m.allSessions(), sid)
+			}
+			if _, err := p.Exec(ctx); err != nil && err != redis.Nil {
+				return err
+			}
+			var checkLegacy []string
+			for i, sid := range chunk {
+				if err := allCmds[i].Err(); err == nil {
+					alive[sid] = struct{}{}
+				} else if err == redis.Nil {
+					checkLegacy = append(checkLegacy, sid)
+				} else {
 					return err
 				}
-				var leaked []string
-				for _, o := range owners {
-					ok, err := isAlive(strings.Split(o, "_")[0])
-					if err != nil {
-						return err
+			}
+			if len(checkLegacy) == 0 || m.prefix != "" {
+				continue
+			}
+			p = m.rdb.Pipeline()
+			legacyCmds := make([]*redis.FloatCmd, len(checkLegacy))
+			for i, sid := range checkLegacy {
+				legacyCmds[i] = p.ZScore(ctx, legacySessions, sid)
+			}
+			if _, err := p.Exec(ctx); err != nil && err != redis.Nil {
+				return err
+			}
+			for i, sid := range checkLegacy {
+				if err := legacyCmds[i].Err(); err == nil {
+					alive[sid] = struct{}{}
+				} else if err != redis.Nil {
+					return err
+				}
+			}
+		}
+		return nil
+	}
+
+	return m.scan(ctx, "lock[fp][0-9]*", func(keys []string) error {
+		for start := 0; start < len(keys); start += scanBatchSize {
+			end := start + scanBatchSize
+			if end > len(keys) {
+				end = len(keys)
+			}
+			batch := keys[start:end]
+			p := m.rdb.Pipeline()
+			cmds := make([]*redis.StringSliceCmd, len(batch))
+			for i, key := range batch {
+				cmds[i] = p.HKeys(ctx, key)
+			}
+			if _, err := p.Exec(ctx); err != nil {
+				return err
+			}
+
+			var unknownSids []string
+			seenUnknown := make(map[string]struct{})
+			for _, cmd := range cmds {
+				for _, o := range cmd.Val() {
+					sid, _, ok := strings.Cut(o, "_")
+					if !ok || sid == "" {
+						continue
 					}
-					if !ok {
-						leaked = append(leaked, o)
+					if _, ok := alive[sid]; ok {
+						continue
+					}
+					if _, ok := seenUnknown[sid]; !ok {
+						seenUnknown[sid] = struct{}{}
+						unknownSids = append(unknownSids, sid)
 					}
 				}
-				if len(leaked) == 0 {
+			}
+			if err := checkBatchAlive(unknownSids); err != nil {
+				return err
+			}
+
+			for i, key := range batch {
+				var candidates []string // pairs of (sid, field)
+				for _, o := range cmds[i].Val() {
+					sid, _, ok := strings.Cut(o, "_")
+					if !ok || sid == "" {
+						continue
+					}
+					if _, ok := alive[sid]; !ok {
+						candidates = append(candidates, sid, o)
+					}
+				}
+				if len(candidates) == 0 {
 					continue
 				}
-				if err = m.rdb.HDel(ctx, key, leaked...).Err(); err != nil {
-					return err
+				scriptKeys := []string{key, m.allSessions()}
+				if m.prefix == "" {
+					scriptKeys = append(scriptKeys, legacySessions)
 				}
-				logger.Infof("Deleted leaked locks %v of %s", leaked, key)
-				if increProgress != nil {
-					for range leaked {
-						increProgress()
+				var deleted []string
+				flushDeleted := func() {
+					if len(deleted) == 0 {
+						return
+					}
+					logger.Infof("Deleted leaked locks %v of %s", deleted, key)
+					if increProgress != nil {
+						for range deleted {
+							increProgress()
+						}
 					}
 				}
+				for cStart := 0; cStart < len(candidates); cStart += delBatchSize * 2 {
+					cEnd := cStart + delBatchSize*2
+					if cEnd > len(candidates) {
+						cEnd = len(candidates)
+					}
+					args := make([]interface{}, cEnd-cStart)
+					for j := cStart; j < cEnd; j++ {
+						args[j-cStart] = candidates[j]
+					}
+					res, err := deleteLeakedLocksScript.Run(ctx, m.rdb, scriptKeys, args...).StringSlice()
+					if err != nil {
+						flushDeleted()
+						return err
+					}
+					deleted = append(deleted, res...)
+				}
+				flushDeleted()
 			}
-			return nil
-		})
-		if err != nil {
-			return err
 		}
-	}
-	return nil
+		return nil
+	})
 }
 
 func (m *redisMeta) doRefreshSession() error {

@@ -4315,20 +4315,9 @@ func TestRedisLockIndexRelease(t *testing.T) {
 // exist and were never registered in their locked$<sid> index, such as read
 // flocks taken by clients before #7340 (#7821).
 func TestRedisLeakedLocks(t *testing.T) {
-	testRedisLeakedLocks(t, func(r *redisMeta) {
-		var cleaned int
-		if err := r.CleanupLeakedLocks(Background(), func() { cleaned++ }); err != nil {
-			t.Fatalf("cleanup leaked locks: %s", err)
-		}
-		if cleaned != 2 {
-			t.Fatalf("cleaned %d leaked locks, expect 2", cleaned)
-		}
-	})
-}
-
-func testRedisLeakedLocks(t *testing.T, reconcile func(r *redisMeta)) {
-	newMeta := func(init bool) *redisMeta {
-		m, err := newRedisMeta("redis", "127.0.0.1:6379/10", testConfig())
+	newMeta := func(t *testing.T, init bool, conf *Config) *redisMeta {
+		t.Helper()
+		m, err := newRedisMeta("redis", "127.0.0.1:6379/10", conf)
 		if err != nil {
 			t.Fatalf("create meta: %s", err)
 		}
@@ -4347,72 +4336,190 @@ func testRedisLeakedLocks(t *testing.T, reconcile func(r *redisMeta)) {
 		}
 		return m.(*redisMeta)
 	}
-	r1 := newMeta(true)
-	defer r1.CloseSession()
-	r2 := newMeta(false)
-	defer r2.CloseSession()
 
-	ctx := Background()
-	var flockIno, plockIno Ino
-	for name, ino := range map[string]*Ino{"leaked_flock": &flockIno, "leaked_plock": &plockIno} {
-		if st := r1.Create(ctx, 1, name, 0644, 0, 0, ino, &Attr{}); st != 0 {
-			t.Fatalf("create %s: %s", name, st)
+	t.Run("basic", func(t *testing.T) {
+		r1 := newMeta(t, true, testConfig())
+		defer r1.CloseSession()
+		r2 := newMeta(t, false, testConfig())
+		defer r2.CloseSession()
+
+		ctx := Background()
+		var flockIno, plockIno Ino
+		for name, ino := range map[string]*Ino{"leaked_flock": &flockIno, "leaked_plock": &plockIno} {
+			if st := r1.Create(ctx, 1, name, 0644, 0, 0, ino, &Attr{}); st != 0 {
+				t.Fatalf("create %s: %s", name, st)
+			}
+			defer r1.Unlink(ctx, 1, name)
 		}
-		defer r1.Unlink(ctx, 1, name)
-	}
 
-	const deadSid, legacySid = 999, 998
-	deadFlock := fmt.Sprintf("%d_%016X", deadSid, 1)
-	deadPlock := fmt.Sprintf("%d_%016X", deadSid, 2)
-	legacyFlock := fmt.Sprintf("%d_%016X", legacySid, 3)
-	// a live legacy session that still holds a read flock
-	if err := r1.rdb.ZAdd(ctx, legacySessions, redis.Z{Score: float64(time.Now().Add(time.Hour).Unix()), Member: strconv.Itoa(legacySid)}).Err(); err != nil {
-		t.Fatalf("add legacy session: %s", err)
-	}
-	defer r1.rdb.ZRem(ctx, legacySessions, strconv.Itoa(legacySid))
-	// locks left by a crashed client whose session is gone, missing from its locked$ index
-	if err := r1.rdb.HSet(ctx, r1.flockKey(flockIno), deadFlock, "R", legacyFlock, "R").Err(); err != nil {
-		t.Fatalf("leak flock: %s", err)
-	}
-	if err := r1.rdb.HSet(ctx, r1.plockKey(plockIno), deadPlock, dumpLocks([]plockRecord{{syscall.F_WRLCK, 1, 0, 100}})).Err(); err != nil {
-		t.Fatalf("leak plock: %s", err)
-	}
-	// a live session holds a read flock on the same file
-	if st := r1.Flock(ctx, flockIno, 4, syscall.F_RDLCK, false); st != 0 {
-		t.Fatalf("flock by a live session: %s", st)
-	}
+		const deadSid, legacySid = 999, 998
+		deadFlock := fmt.Sprintf("%d_%016X", deadSid, 1)
+		deadPlock := fmt.Sprintf("%d_%016X", deadSid, 2)
+		legacyFlock := fmt.Sprintf("%d_%016X", legacySid, 3)
+		// a live legacy session that still holds a read flock
+		if err := r1.rdb.ZAdd(ctx, legacySessions, redis.Z{Score: float64(time.Now().Add(time.Hour).Unix()), Member: strconv.Itoa(legacySid)}).Err(); err != nil {
+			t.Fatalf("add legacy session: %s", err)
+		}
+		defer r1.rdb.ZRem(ctx, legacySessions, strconv.Itoa(legacySid))
+		// locks left by a crashed client whose session is gone, missing from its locked$ index
+		if err := r1.rdb.HSet(ctx, r1.flockKey(flockIno), deadFlock, "R", legacyFlock, "R").Err(); err != nil {
+			t.Fatalf("leak flock: %s", err)
+		}
+		if err := r1.rdb.HSet(ctx, r1.plockKey(plockIno), deadPlock, dumpLocks([]plockRecord{{syscall.F_WRLCK, 1, 0, 100}})).Err(); err != nil {
+			t.Fatalf("leak plock: %s", err)
+		}
+		// a live session holds a read flock on the same file
+		if st := r1.Flock(ctx, flockIno, 4, syscall.F_RDLCK, false); st != 0 {
+			t.Fatalf("flock by a live session: %s", st)
+		}
 
-	reconcile(r2)
+		var cleaned int
+		if err := r2.CleanupLeakedLocks(ctx, func() { cleaned++ }); err != nil {
+			t.Fatalf("cleanup leaked locks: %s", err)
+		}
+		if cleaned != 2 {
+			t.Fatalf("cleaned %d leaked locks, expect 2", cleaned)
+		}
 
-	fields, err := r1.rdb.HGetAll(ctx, r1.flockKey(flockIno)).Result()
-	if err != nil {
-		t.Fatalf("HGetAll %s: %s", r1.flockKey(flockIno), err)
-	}
-	if _, ok := fields[deadFlock]; ok {
-		t.Fatalf("leaked read flock of session %d is not cleaned up: %v", deadSid, fields)
-	}
-	if _, ok := fields[legacyFlock]; !ok {
-		t.Fatalf("read flock of live legacy session %d was removed: %v", legacySid, fields)
-	}
-	if _, ok := fields[r1.ownerKey(4)]; !ok {
-		t.Fatalf("read flock of live session %d was removed: %v", r1.sid, fields)
-	}
-	if st := r2.Setlk(ctx, plockIno, 5, false, syscall.F_WRLCK, 0, 100, 1); st != 0 {
-		t.Fatalf("write plock after cleaning up a leaked one: %s", st)
-	}
-	_ = r2.Setlk(ctx, plockIno, 5, false, syscall.F_UNLCK, 0, 100, 1)
+		fields, err := r1.rdb.HGetAll(ctx, r1.flockKey(flockIno)).Result()
+		if err != nil {
+			t.Fatalf("HGetAll %s: %s", r1.flockKey(flockIno), err)
+		}
+		if _, ok := fields[deadFlock]; ok {
+			t.Fatalf("leaked read flock of session %d is not cleaned up: %v", deadSid, fields)
+		}
+		if _, ok := fields[legacyFlock]; !ok {
+			t.Fatalf("read flock of live legacy session %d was removed: %v", legacySid, fields)
+		}
+		if _, ok := fields[r1.ownerKey(4)]; !ok {
+			t.Fatalf("read flock of live session %d was removed: %v", r1.sid, fields)
+		}
+		if st := r2.Setlk(ctx, plockIno, 5, false, syscall.F_WRLCK, 0, 100, 1); st != 0 {
+			t.Fatalf("write plock after cleaning up a leaked one: %s", st)
+		}
+		_ = r2.Setlk(ctx, plockIno, 5, false, syscall.F_UNLCK, 0, 100, 1)
 
-	// once the live holders release, a writer gets the lock
-	if st := r1.Flock(ctx, flockIno, 4, syscall.F_UNLCK, false); st != 0 {
-		t.Fatalf("unlock flock: %s", st)
-	}
-	if err := r1.rdb.HDel(ctx, r1.flockKey(flockIno), legacyFlock).Err(); err != nil {
-		t.Fatalf("release legacy flock: %s", err)
-	}
-	if st := r2.Flock(ctx, flockIno, 6, syscall.F_WRLCK, false); st != 0 {
-		t.Fatalf("write flock after live holders released: %s", st)
-	}
-	_ = r2.Flock(ctx, flockIno, 6, syscall.F_UNLCK, false)
+		// once the live holders release, a writer gets the lock
+		if st := r1.Flock(ctx, flockIno, 4, syscall.F_UNLCK, false); st != 0 {
+			t.Fatalf("unlock flock: %s", st)
+		}
+		if err := r1.rdb.HDel(ctx, r1.flockKey(flockIno), legacyFlock).Err(); err != nil {
+			t.Fatalf("release legacy flock: %s", err)
+		}
+		if st := r2.Flock(ctx, flockIno, 6, syscall.F_WRLCK, false); st != 0 {
+			t.Fatalf("write flock after live holders released: %s", st)
+		}
+		_ = r2.Flock(ctx, flockIno, 6, syscall.F_UNLCK, false)
+	})
+
+	t.Run("revival_during_sweep", func(t *testing.T) {
+		r1Conf := testConfig()
+		r1Conf.Heartbeat = 0 // drive revival explicitly via doRefreshSession
+		r1 := newMeta(t, true, r1Conf)
+		defer r1.CloseSession()
+		r2 := newMeta(t, false, testConfig())
+		defer r2.CloseSession()
+
+		ctx := Background()
+		var inoA, inoB, inoC Ino
+		for name, ino := range map[string]*Ino{"revive_a": &inoA, "revive_b": &inoB, "revive_c": &inoC} {
+			if st := r1.Create(ctx, 1, name, 0644, 0, 0, ino, &Attr{}); st != 0 {
+				t.Fatalf("create %s: %s", name, st)
+			}
+			defer r1.Unlink(ctx, 1, name)
+		}
+
+		// Simulate r1's stale session being reaped while two leaked read flocks remain.
+		if err := r2.doCleanStaleSession(r1.sid); err != nil {
+			t.Fatalf("clean stale session %d: %s", r1.sid, err)
+		}
+		leakedA := r1.ownerKey(11)
+		leakedB := r1.ownerKey(12)
+		if err := r1.rdb.HSet(ctx, r1.flockKey(inoA), leakedA, "R").Err(); err != nil {
+			t.Fatalf("leak flock A: %s", err)
+		}
+		if err := r1.rdb.HSet(ctx, r1.flockKey(inoB), leakedB, "R").Err(); err != nil {
+			t.Fatalf("leak flock B: %s", err)
+		}
+
+		// Populate >1000 live locks so the sweep spans multiple pipeline batches.
+		const extraLive = 1050
+		liveOwner := r2.ownerKey(1)
+		p := r2.rdb.Pipeline()
+		for i := 0; i < extraLive; i++ {
+			p.HSet(ctx, r2.flockKey(Ino(100000+i)), liveOwner, "R")
+		}
+		if _, err := p.Exec(ctx); err != nil {
+			t.Fatalf("seed live locks: %s", err)
+		}
+		defer func() {
+			p := r2.rdb.Pipeline()
+			for i := 0; i < extraLive; i++ {
+				p.Del(ctx, r2.flockKey(Ino(100000+i)))
+			}
+			_, _ = p.Exec(ctx)
+		}()
+
+		var cleaned int
+		var revived bool
+		var reviveErr error
+		err := r2.CleanupLeakedLocks(ctx, func() {
+			cleaned++
+			if !revived {
+				revived = true
+				if err := r1.doRefreshSession(); err != nil {
+					reviveErr = fmt.Errorf("refresh revived session: %w", err)
+					return
+				}
+				if st := r1.Flock(ctx, inoC, 99, syscall.F_RDLCK, false); st != 0 {
+					reviveErr = fmt.Errorf("flock on inoC after revival: %s", st)
+				}
+			}
+		})
+		if err != nil {
+			t.Fatalf("cleanup leaked locks: %s", err)
+		}
+		if reviveErr != nil {
+			t.Fatalf("%s", reviveErr)
+		}
+		if cleaned != 1 {
+			t.Fatalf("cleaned %d locks, expect 1 (remaining lock must survive session revival)", cleaned)
+		}
+
+		mustHExists := func(key, field string) bool {
+			t.Helper()
+			ok, err := r2.rdb.HExists(ctx, key, field).Result()
+			if err != nil {
+				t.Fatalf("HExists %s %s: %s", key, field, err)
+			}
+			return ok
+		}
+
+		// Exactly one of inoA/inoB was cleaned before revival; the other must stay locked.
+		hasA := mustHExists(r2.flockKey(inoA), leakedA)
+		hasB := mustHExists(r2.flockKey(inoB), leakedB)
+		if hasA == hasB {
+			t.Fatalf("expected exactly one of inoA (%v) and inoB (%v) to remain locked after revival", hasA, hasB)
+		}
+		preservedIno := inoA
+		if hasB {
+			preservedIno = inoB
+		}
+		if st := r2.Flock(ctx, preservedIno, 101, syscall.F_WRLCK, false); st != syscall.EAGAIN {
+			t.Fatalf("writer lock on preserved inode %d: got %s, expect EAGAIN", preservedIno, st)
+		}
+		if !mustHExists(r2.flockKey(inoC), r1.ownerKey(99)) {
+			t.Fatalf("live lock acquired on inoC after revival was deleted")
+		}
+		if st := r2.Flock(ctx, inoC, 102, syscall.F_WRLCK, false); st != syscall.EAGAIN {
+			t.Fatalf("writer lock on revived inoC: got %s, expect EAGAIN", st)
+		}
+		_ = r1.Flock(ctx, inoC, 99, syscall.F_UNLCK, false)
+		if !mustHExists(r2.flockKey(Ino(100000)), liveOwner) ||
+			!mustHExists(r2.flockKey(Ino(100000+extraLive-1)), liveOwner) {
+			t.Fatalf("live locks in pipelined batches were removed")
+		}
+	})
 }
 
 func testIsUnderRoot(t *testing.T, m Meta) {

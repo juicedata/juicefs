@@ -128,7 +128,9 @@ func TestGc(t *testing.T) {
 	}
 
 	require.False(t, utils.Exists(leaked))
-	require.False(t, rdb.HExists(context.Background(), lockKey, lockField).Val())
+	exists, err := rdb.HExists(context.Background(), lockKey, lockField).Result()
+	require.NoError(t, err)
+	require.False(t, exists)
 
 	if err := Main([]string{"", "gc", testMeta}); err != nil {
 		t.Fatalf("gc failed: %s", err)
