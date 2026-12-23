@@ -293,7 +293,7 @@ func TestWritebackStageTimeoutRemovesLateStage(t *testing.T) {
 	cache := &blockingStageCache{
 		started: make(chan struct{}),
 		release: make(chan struct{}),
-		removed: make(chan string, 1),
+		removed: make(chan string), // Hold removeStage until the test receives the key.
 	}
 	conf := defaultConf
 	conf.Compress = "lz4"
@@ -321,8 +321,8 @@ func TestWritebackStageTimeoutRemovesLateStage(t *testing.T) {
 	case <-time.After(time.Second):
 		t.Fatal("stage did not start")
 	}
-	timer := time.AfterFunc(5*conf.PutTimeout, func() { close(cache.release) })
-	defer timer.Stop()
+	release := sync.OnceFunc(func() { close(cache.release) })
+	defer release()
 
 	select {
 	case err = <-done:
@@ -330,13 +330,30 @@ func TestWritebackStageTimeoutRemovesLateStage(t *testing.T) {
 	case <-time.After(time.Second):
 		t.Fatal("direct upload did not finish after stage timeout")
 	}
+
+	// The fallback PUT can finish before staging. A new client must not
+	// rediscover the abandoned file while the old one is removing it.
+	assert.False(t, CanRestart(store))
+	release()
+	drained := make(chan struct{})
+	go func() { Drain(store); close(drained) }()
+	select {
+	case <-drained:
+		t.Error("store drained before late staging cleanup")
+	case <-time.After(50 * time.Millisecond):
+	}
 	select {
 	case key := <-cache.removed:
 		require.Equal(t, "chunks/0/0/123_0_4", key)
 	case <-time.After(time.Second):
 		t.Fatal("late stage was not removed")
 	}
-	require.Eventually(t, func() bool { return CanRestart(store) }, time.Second, time.Millisecond)
+	select {
+	case <-drained:
+		require.True(t, CanRestart(store))
+	case <-time.After(time.Second):
+		t.Fatal("store did not drain after late staging cleanup")
+	}
 }
 
 func TestStoreAsync(t *testing.T) {

@@ -489,7 +489,12 @@ func (s *wSlice) upload(indx int) {
 			stagingPath := "unknown"
 			var stageState atomic.Int32
 			stageState.Store(stagePending)
-			err := utils.WithTimeout(context.TODO(), func(context.Context) (err error) { // In case it hangs for more than 5 minutes(see fileWriter.flush), fallback to uploading directly to avoid `EIO`
+			// The job keeps the store open here, but a timed-out stage can
+			// outlive the fallback PUT. Track it through removeStage so a
+			// restarted client cannot pick up the abandoned file.
+			s.store.requests.RLock()
+			err := utils.WithTimeout(context.TODO(), func(context.Context) error {
+				defer s.store.requests.RUnlock()
 				defer block.Release()
 				var stageErr error
 				stagingPath, stageErr = s.store.bcache.stage(key, block.Data, s.tierID)
