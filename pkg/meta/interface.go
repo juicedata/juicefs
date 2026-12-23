@@ -153,9 +153,9 @@ type internalNode struct {
 const CPROGRESS = 0xFE // 16 bytes: progress increment
 const CDATA = 0xFF     // 4 bytes: data length
 
-// CompactionOptions ties memory waits and asynchronous cleanup to a session.
+// CompactionOptions ties compaction I/O and asynchronous cleanup to a session.
 type CompactionOptions struct {
-	Done    <-chan struct{}
+	Context context.Context
 	Cleanup func(func()) // nil for synchronous calls
 }
 

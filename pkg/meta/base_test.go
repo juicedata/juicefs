@@ -2461,30 +2461,29 @@ func testCloseSessionWaitsForCompaction(t *testing.T, engine string) {
 				return nil
 			})
 			require.NoError(t, m.Init(f, false))
-			require.Nil(t, base.compactionDone())
+			require.Nil(t, base.compactionContext())
 			require.NoError(t, m.NewSession(true))
 			if tc.name == "reopen" {
-				first := base.compactionDone()
+				first := base.compactionContext()
 				StopCompactions(m)
-				require.True(t, base.umounting)
 				select {
-				case <-first:
+				case <-first.Done():
 				default:
 					t.Fatal("compaction still waiting before final flush")
 				}
 				require.False(t, base.sessCtx.Canceled())
 				require.NoError(t, m.CloseSession())
 				require.NoError(t, m.NewSession(true))
-				require.NotEqual(t, first, base.compactionDone())
+				require.NotEqual(t, first, base.compactionContext())
 			}
-			done := base.compactionDone()
-			require.NotNil(t, done)
+			compactCtx := base.compactionContext()
+			require.NotNil(t, compactCtx)
 			started, gate := make(chan struct{}), make(chan struct{})
 			release := sync.OnceFunc(func() { close(gate) })
 			defer release()
 			m.OnMsg(CompactChunk, func(args ...interface{}) error {
 				opts := args[3].(CompactionOptions)
-				if opts.Done != done || opts.Cleanup == nil {
+				if opts.Context != compactCtx || opts.Cleanup == nil {
 					t.Error("missing session compaction options")
 				}
 				if tc.fail && opts.Cleanup != nil {
@@ -2507,11 +2506,11 @@ func testCloseSessionWaitsForCompaction(t *testing.T, engine string) {
 				ids = append(ids, id)
 				require.Zero(t, m.Write(ctx, ino, 0, i*4096, Slice{Id: id, Size: 4096, Len: 4096}, time.Now()))
 			}
-			require.Zero(t, m.Close(ctx, ino))
 			if tc.name != "write" {
 				var ss []Slice
 				require.Zero(t, m.Read(ctx, ino, 0, &ss))
 			}
+			require.Zero(t, m.Close(ctx, ino))
 			select {
 			case <-started:
 			case <-time.After(5 * time.Second):
@@ -2520,7 +2519,7 @@ func testCloseSessionWaitsForCompaction(t *testing.T, engine string) {
 			closed := make(chan error, 1)
 			go func() { closed <- m.CloseSession() }()
 			select {
-			case <-done:
+			case <-compactCtx.Done():
 			case <-time.After(5 * time.Second):
 				t.Fatal("session not closing")
 			}
@@ -2559,6 +2558,50 @@ func testCloseSessionWaitsForCompaction(t *testing.T, engine string) {
 					require.Len(t, out[RootInode], int(tc.count))
 					require.Empty(t, deleted)
 				}
+			}
+		})
+	}
+}
+
+type heartbeatEngine struct {
+	engine
+	renewed chan struct{}
+}
+
+func (e *heartbeatEngine) doRefreshSession() error {
+	if err := e.engine.doRefreshSession(); err != nil {
+		return err
+	}
+	select {
+	case e.renewed <- struct{}{}:
+	default:
+	}
+	return nil
+}
+
+func TestStopCompactionsKeepsHeartbeat(t *testing.T) {
+	for _, name := range []string{"badger", "sqlite3", "redis"} {
+		t.Run(name, func(t *testing.T) {
+			m := newSessionTestMeta(t, name)
+			require.NoError(t, m.Init(testFormat(), false))
+			base := m.getBase()
+			base.conf.Heartbeat = 10 * time.Millisecond
+			e := &heartbeatEngine{base.en, make(chan struct{}, 1)}
+			base.en = e
+			require.NoError(t, m.NewSession(true))
+			defer func() { require.NoError(t, m.CloseSession()) }()
+
+			StopCompactions(m)
+			// A slow final FlushAll still needs a live session. Discard any
+			// renewal that may have started before StopCompactions returned.
+			select {
+			case <-e.renewed:
+			default:
+			}
+			select {
+			case <-e.renewed:
+			case <-time.After(2 * time.Second):
+				t.Fatal("session stopped renewing during final flush")
 			}
 		})
 	}

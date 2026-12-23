@@ -17,6 +17,7 @@
 package vfs
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"io"
@@ -109,6 +110,7 @@ type gatedCompactStore struct {
 	object.ObjectStorage
 	calls         atomic.Int32
 	gate, deleted chan struct{}
+	started       chan struct{}
 	firstKey      string
 	once          sync.Once
 	fail          bool
@@ -118,6 +120,9 @@ func (s *gatedCompactStore) Put(ctx context.Context, key string, in io.Reader, g
 	n := s.calls.Add(1)
 	if n == 1 {
 		s.firstKey = key
+		if s.started != nil {
+			close(s.started)
+		}
 		<-s.gate
 		return s.ObjectStorage.Put(context.Background(), key, in, getters...)
 	}
@@ -133,7 +138,7 @@ func (s *gatedCompactStore) Delete(ctx context.Context, key string, getters ...o
 }
 
 func TestCompactWaitsForOutstandingPuts(t *testing.T) {
-	for _, name := range []string{"block-error", "timeout-retry"} {
+	for _, name := range []string{"block-error", "timeout-retry", "cancel"} {
 		t.Run(name, func(t *testing.T) {
 			mem, err := object.CreateStorage("mem", "", "", "", "")
 			require.NoError(t, err)
@@ -152,17 +157,34 @@ func TestCompactWaitsForOutstandingPuts(t *testing.T) {
 				length = 4096
 				conf.PutTimeout = 100 * time.Millisecond
 			}
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			if name == "cancel" {
+				blob.started = make(chan struct{})
+				conf.PutTimeout = time.Minute
+			}
 			store := chunk.NewCachedStore(blob, conf, nil)
 			done := make(chan error, 1)
 			var session sync.WaitGroup
 			go func() {
-				done <- compact(meta.CompactionOptions{Cleanup: session.Go}, conf, store, []meta.Slice{{Len: uint32(length)}}, 9, 0)
+				done <- compact(meta.CompactionOptions{Context: ctx, Cleanup: session.Go}, conf, store, []meta.Slice{{Len: uint32(length)}}, 9, 0)
 			}()
+			if name == "cancel" {
+				select {
+				case <-blob.started:
+					cancel()
+				case <-time.After(3 * time.Second):
+					t.Fatal("PUT did not start")
+				}
+			}
 			// Compaction must give up its result so a foreground write can
 			// proceed, while cleanup and session shutdown still wait.
 			select {
 			case err := <-done:
-				if blob.fail {
+				if name == "cancel" {
+					require.ErrorIs(t, err, context.Canceled)
+					require.Equal(t, int32(1), blob.calls.Load())
+				} else if blob.fail {
 					require.ErrorContains(t, err, "failed block")
 				} else {
 					require.ErrorIs(t, err, utils.ErrFuncTimeout)
@@ -197,6 +219,79 @@ func TestCompactWaitsForOutstandingPuts(t *testing.T) {
 	}
 }
 
+type gatedReadStore struct {
+	object.ObjectStorage
+	closing chan int64
+	release chan struct{}
+}
+
+type gatedReadBody struct {
+	io.Reader
+	store *gatedReadStore
+	limit int64
+}
+
+func (s *gatedReadStore) Get(_ context.Context, _ string, _, limit int64, _ ...object.AttrGetter) (io.ReadCloser, error) {
+	return &gatedReadBody{bytes.NewReader(make([]byte, 4096)), s, limit}, nil
+}
+
+func (b *gatedReadBody) Close() error {
+	b.store.closing <- b.limit
+	<-b.store.release
+	return nil
+}
+
+func TestCompactWaitsForGetBody(t *testing.T) {
+	for _, name := range []string{"full", "range"} {
+		t.Run(name, func(t *testing.T) {
+			mem, err := object.CreateStorage("mem", "", "", "", "")
+			require.NoError(t, err)
+			blob := &gatedReadStore{mem, make(chan int64, 1), make(chan struct{})}
+			release := sync.OnceFunc(func() { close(blob.release) })
+			defer release()
+			conf := chunk.Config{BlockSize: 256 << 10, MaxUpload: 1, MaxDownload: 1, BufferSize: 64 << 20, CacheDir: "memory", GetTimeout: time.Minute}
+			if name == "full" {
+				conf.CacheSize = 1 << 20
+			}
+			store := chunk.NewCachedStore(blob, conf, nil)
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			var session sync.WaitGroup
+			result := make(chan error, 1)
+			go func() {
+				opts := meta.CompactionOptions{Context: ctx, Cleanup: session.Go}
+				result <- compact(opts, conf, store, []meta.Slice{{Id: 1, Size: 4096, Len: 4096}}, 2, 0)
+			}()
+			select {
+			case limit := <-blob.closing:
+				require.Equal(t, name == "full", limit < 0)
+			case <-time.After(3 * time.Second):
+				t.Fatal("GET body did not reach Close")
+			}
+			cancel()
+			select {
+			case err := <-result:
+				require.ErrorIs(t, err, context.Canceled)
+			case <-time.After(time.Second):
+				t.Fatal("compaction did not observe cancellation")
+			}
+			closed := make(chan struct{})
+			go func() { session.Wait(); close(closed) }()
+			select {
+			case <-closed:
+				t.Fatal("session closed while GET body was still closing")
+			case <-time.After(50 * time.Millisecond):
+			}
+			release()
+			select {
+			case <-closed:
+			case <-time.After(time.Second):
+				t.Fatal("session failed to drain GET")
+			}
+		})
+	}
+}
+
 func TestCompactCancelsMemoryWait(t *testing.T) {
 	mem, err := object.CreateStorage("mem", "", "", "", "")
 	require.NoError(t, err)
@@ -204,12 +299,12 @@ func TestCompactCancelsMemoryWait(t *testing.T) {
 	store := chunk.NewCachedStore(mem, conf, nil)
 	pressure := utils.Alloc(2 << 20)
 	defer utils.Free(pressure)
-	done := make(chan struct{})
+	ctx, cancel := context.WithCancel(context.Background())
 	result := make(chan error, 1)
 	go func() {
-		result <- compact(meta.CompactionOptions{Done: done}, conf, store, []meta.Slice{{Len: 4096}}, 42, 0)
+		result <- compact(meta.CompactionOptions{Context: ctx}, conf, store, []meta.Slice{{Len: 4096}}, 42, 0)
 	}()
-	close(done)
+	cancel()
 	select {
 	case err := <-result:
 		require.ErrorIs(t, err, syscall.EINTR)

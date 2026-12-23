@@ -298,7 +298,6 @@ type baseMeta struct {
 	msgCallbacks *msgCallbacks
 	reloadCb     []func(*Format) error
 	reloadFailed []func(*Format) error // only accessed by the refresh goroutine
-	umounting    bool
 	sesMu        sync.RWMutex
 	aclCache     aclAPI.Cache
 
@@ -307,7 +306,7 @@ type baseMeta struct {
 	sessionLifecycle sync.Mutex
 	sessCtx          Context
 	sessWG           sync.WaitGroup
-	compactDone      chan struct{}
+	compactCtx       Context
 	cleaning         int // failed background compactions still using the store
 
 	dSliceMu sync.Mutex
@@ -805,8 +804,8 @@ func (m *baseMeta) currentSessionInfo() []byte {
 	return m.newSessionInfo()
 }
 
-// StopCompactions releases memory waits before the mount flushes pending
-// writes. Those writes may themselves be waiting for compaction.
+// StopCompactions cancels background compaction before the final flush.
+// Pending writes may need to wait for compaction, but still need heartbeats.
 func StopCompactions(m Meta) {
 	m.getBase().stopCompactions()
 }
@@ -814,16 +813,16 @@ func StopCompactions(m Meta) {
 func (b *baseMeta) stopCompactions() {
 	b.sesMu.Lock()
 	defer b.sesMu.Unlock()
-	if !b.umounting && b.compactDone != nil {
-		close(b.compactDone)
+	if b.compactCtx == nil {
+		b.compactCtx = Background()
 	}
-	b.umounting = true
+	b.compactCtx.Cancel()
 }
 
-func (m *baseMeta) compactionDone() <-chan struct{} {
+func (m *baseMeta) compactionContext() context.Context {
 	m.sesMu.RLock()
 	defer m.sesMu.RUnlock()
-	return m.compactDone
+	return m.compactCtx
 }
 
 func (m *baseMeta) NewSession(record bool) error {
@@ -835,8 +834,7 @@ func (m *baseMeta) NewSession(record bool) error {
 // The caller holds sessionLifecycle until all session workers are registered.
 func (m *baseMeta) startSession(record bool) error {
 	m.sesMu.Lock()
-	m.umounting = false
-	m.compactDone = make(chan struct{})
+	m.compactCtx = Background()
 	m.sessCtx = Background()
 	ctx := m.sessCtx
 	m.sesMu.Unlock()
@@ -1000,7 +998,7 @@ func (m *baseMeta) refresh(ctx Context) {
 		case <-time.After(utils.JitterIt(heartbeat)):
 		}
 		m.sesMu.RLock()
-		if m.umounting || ctx.Canceled() {
+		if ctx.Canceled() {
 			m.sesMu.RUnlock()
 			return
 		}
@@ -1060,12 +1058,16 @@ func (m *baseMeta) CloseSession() error {
 	defer m.sessionLifecycle.Unlock()
 	m.stopCompactions()
 	m.FlushSession()
+	// Keep renewing the session through the final flush. Serialize cancellation
+	// with doRefreshSession so no heartbeat can recreate a cleaned session.
+	m.sesMu.Lock()
+	if m.sessCtx != nil {
+		m.sessCtx.Cancel()
+	}
+	m.sesMu.Unlock()
 	var err error
 	if m.sid > 0 {
 		err = m.en.doCleanStaleSession(m.sid)
-	}
-	if m.sessCtx != nil {
-		m.sessCtx.Cancel()
 	}
 	m.sessWG.Wait()
 	m.stopDeleteSliceTasks()
@@ -2976,7 +2978,7 @@ func (m *baseMeta) CompactAll(ctx Context, threads int, bar *utils.Bar) syscall.
 func (m *baseMeta) compactChunkAsync(inode Ino, indx uint32, tierID int) {
 	m.sesMu.RLock()
 	defer m.sesMu.RUnlock()
-	if m.umounting {
+	if m.compactCtx != nil && m.compactCtx.Canceled() {
 		return
 	}
 	m.sessWG.Go(func() {
@@ -3069,7 +3071,7 @@ func (m *baseMeta) compactChunk(inode Ino, indx uint32, once, force bool, tierID
 		}
 		tierID = int(attr.Tier)
 	}
-	opts := CompactionOptions{Done: m.compactionDone()}
+	opts := CompactionOptions{Context: m.compactionContext()}
 	if !once && !force {
 		opts.Cleanup = m.cleanupCompaction
 	}
