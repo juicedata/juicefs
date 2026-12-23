@@ -31,7 +31,6 @@ import (
 	"testing"
 	"time"
 
-	"github.com/juicedata/juicefs/pkg/compress"
 	"github.com/juicedata/juicefs/pkg/object"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -192,19 +191,26 @@ type blockingStageCache struct {
 	started chan struct{}
 	release chan struct{}
 	removed chan string
+	done    <-chan struct{}
 }
 
 func (c *blockingStageCache) cache(string, *Page, bool, bool) {}
 
-func (c *blockingStageCache) stage(string, []byte, uint8) (string, error) {
-	close(c.started)
-	<-c.release
-	return "late-stage", nil
+func (c *blockingStageCache) stage(key string, data []byte, tierID uint8) (string, error) {
+	path, err := c.CacheManager.stage(key, data, tierID)
+	if err == nil {
+		close(c.started)
+		<-c.release
+	}
+	return path, err
 }
 
 func (c *blockingStageCache) removeStage(key string) error {
-	c.removed <- key
-	return nil
+	select {
+	case c.removed <- key:
+	case <-c.done:
+	}
+	return c.CacheManager.removeStage(key)
 }
 
 func TestWritebackAfterShutdown(t *testing.T) {
@@ -290,25 +296,32 @@ func TestShutdownWaitsForWritebackStaging(t *testing.T) {
 func TestWritebackStageTimeoutRemovesLateStage(t *testing.T) {
 	mem, err := object.CreateStorage("mem", "", "", "", "")
 	require.NoError(t, err)
-	cache := &blockingStageCache{
-		started: make(chan struct{}),
-		release: make(chan struct{}),
-		removed: make(chan string), // Hold removeStage until the test receives the key.
-	}
 	conf := defaultConf
+	conf.CacheDir = t.TempDir()
 	conf.Compress = "lz4"
-	conf.PutTimeout = 20 * time.Millisecond
 	conf.Writeback = true
-	conf.WritebackThresholdSize = conf.BlockSize + 1
-	store := &cachedStore{
-		storage:       mem,
-		conf:          conf,
-		bcache:        cache,
-		currentUpload: make(chan struct{}, 1),
-		compressor:    compress.NewCompressor(conf.Compress),
-	}
-	store.initMetrics()
+	conf.UploadDelay = time.Hour
+	conf.PutTimeout = 200 * time.Millisecond
+	conf.SelfCheck("test")
+	store := NewCachedStore(mem, conf, nil).(*cachedStore)
+	shutdownOnCleanup(t, store)
 
+	// Leave a valid delayed write in the same directory as the timed-out one.
+	require.NoError(t, forgetSlice(store, 124, 4))
+	retained := sliceForRead(124, 4, store).key(0)
+	_, err = mem.Head(ctx, retained)
+	require.ErrorIs(t, err, os.ErrNotExist)
+
+	cache := &blockingStageCache{
+		CacheManager: store.bcache,
+		started:      make(chan struct{}),
+		release:      make(chan struct{}),
+		done:         t.Context().Done(),
+		removed:      make(chan string), // Hold removeStage until the test receives the key.
+	}
+	store.bcache = cache
+	release := sync.OnceFunc(func() { close(cache.release) })
+	defer release()
 	writer := store.NewWriter(123, 0)
 	data := []byte("late")
 	_, err = writer.WriteAt(data, 0)
@@ -321,9 +334,6 @@ func TestWritebackStageTimeoutRemovesLateStage(t *testing.T) {
 	case <-time.After(time.Second):
 		t.Fatal("stage did not start")
 	}
-	release := sync.OnceFunc(func() { close(cache.release) })
-	defer release()
-
 	select {
 	case err = <-done:
 		require.NoError(t, err)
@@ -331,8 +341,15 @@ func TestWritebackStageTimeoutRemovesLateStage(t *testing.T) {
 		t.Fatal("direct upload did not finish after stage timeout")
 	}
 
-	// The fallback PUT can finish before staging. A new client must not
-	// rediscover the abandoned file while the old one is removing it.
+	// Simulate another client deleting the fallback PUT before staging returns.
+	abandoned := sliceForRead(123, len(data), store).key(0)
+	require.FileExists(t, filepath.Join(conf.CacheDir, stagingDir, abandoned))
+	_, err = mem.Head(ctx, abandoned)
+	require.NoError(t, err)
+	require.NoError(t, mem.Delete(ctx, abandoned))
+	_, err = mem.Head(ctx, abandoned)
+	require.ErrorIs(t, err, os.ErrNotExist)
+
 	assert.False(t, CanRestart(store))
 	release()
 	drained := make(chan struct{})
@@ -344,7 +361,7 @@ func TestWritebackStageTimeoutRemovesLateStage(t *testing.T) {
 	}
 	select {
 	case key := <-cache.removed:
-		require.Equal(t, "chunks/0/0/123_0_4", key)
+		require.Equal(t, abandoned, key)
 	case <-time.After(time.Second):
 		t.Fatal("late stage was not removed")
 	}
@@ -354,6 +371,27 @@ func TestWritebackStageTimeoutRemovesLateStage(t *testing.T) {
 	case <-time.After(time.Second):
 		t.Fatal("store did not drain after late staging cleanup")
 	}
+	Shutdown(store)
+	require.NoFileExists(t, filepath.Join(conf.CacheDir, stagingDir, abandoned))
+	retainedPath := filepath.Join(conf.CacheDir, stagingDir, retained)
+	require.FileExists(t, retainedPath)
+
+	// Only the retained block should be uploaded when the cache reopens.
+	conf.UploadDelay = 0
+	reopened := NewCachedStore(mem, conf, nil).(*cachedStore)
+	shutdownOnCleanup(t, reopened)
+	defer Shutdown(reopened)
+	require.Eventually(t, func() bool {
+		_, err := os.Stat(retainedPath)
+		return os.IsNotExist(err)
+	}, 5*time.Second, 10*time.Millisecond)
+	// Bypass the local cache so a cache hit cannot hide a missing upload.
+	got := NewPage(make([]byte, 4))
+	defer got.Release()
+	require.NoError(t, reopened.load(ctx, retained, got, false, false))
+	require.Equal(t, []byte("AAAA"), got.Data)
+	_, err = mem.Head(ctx, abandoned)
+	require.ErrorIs(t, err, os.ErrNotExist)
 }
 
 func TestStoreAsync(t *testing.T) {
