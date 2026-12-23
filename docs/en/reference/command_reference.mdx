@@ -987,7 +987,7 @@ In which:
 |`--end-time` <VersionAdd>1.3</VersionAdd>|skip files modified after end-time. example: 2006-01-02 15:04:05|
 |`--limit=-1`|Limit the number of objects that will be processed, default to -1 which means unlimited.|
 |`--update, -u`|Update existing files if the source files' `mtime` is newer, default to false.|
-|`--force-update, -f`|Always update existing file, default to false.|
+|`--force-update, -f`|Overwrite existing files without comparing size or modification time, default to false. With `--existing`, skip new files. With `--ignore-existing`, preserve existing files and copy only new files.|
 |`--existing, --ignore-non-existing` <VersionAdd>1.1</VersionAdd> |Skip creating new files on destination, default to false.|
 |`--ignore-existing` <VersionAdd>1.1</VersionAdd> |Skip updating files that already exist on destination, default to false.|
 
