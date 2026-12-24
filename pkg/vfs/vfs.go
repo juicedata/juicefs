@@ -643,7 +643,9 @@ func (v *VFS) Truncate(ctx Context, ino Ino, size int64, fh uint64, attr *Attr) 
 			h.Wunlock()
 		}(h)
 	}
-	_ = v.writer.Flush(ctx, ino)
+	if err = v.writer.Flush(ctx, ino); err != 0 && err != syscall.ENOSPC && err != syscall.EDQUOT {
+		return
+	}
 	if fh == 0 {
 		err = v.Meta.Truncate(ctx, ino, 0, uint64(size), attr, false)
 	} else {
