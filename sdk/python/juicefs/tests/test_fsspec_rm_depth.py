@@ -40,6 +40,28 @@ def tree():
         fs.fs.close(terminate=True)
 
 
+@pytest.mark.parametrize("path,expected", [
+    ("/", errno.EBUSY), ("///", errno.EBUSY), ("jfs:///", errno.EBUSY),
+    (".", errno.EINVAL), ("/parent/./", errno.EINVAL),
+    ("..", errno.ENOTEMPTY), ("juicefs:///parent/..//", errno.ENOTEMPTY),
+])
+def test_rm_maxdepth_refuses_special_paths_before_listing(path, expected):
+    class Client:
+        def lstat(self, path):
+            return os.stat_result((stat.S_IFDIR,) + (0,) * 9)
+
+        def listdir(self, path, detail, **kwargs):
+            pytest.fail("a protected path must not be enumerated")
+
+        _listdir = listdir
+
+    fs = JuiceFS.__new__(JuiceFS)
+    fs.fs = Client()
+    with pytest.raises(OSError) as exc:
+        fs.rm(path, recursive=True, maxdepth=2)
+    assert exc.value.errno == expected
+
+
 @pytest.mark.parametrize("order", [("a", "direct", "b"), ("b", "direct", "a")])
 def test_rm_maxdepth_continues_after_nonempty_directory(order):
     directory = os.stat_result((stat.S_IFDIR,) + (0,) * 9)
@@ -52,15 +74,18 @@ def test_rm_maxdepth_continues_after_nonempty_directory(order):
         def lstat(self, path):
             return directory
 
-        def listdir(self, path, detail):
-            assert path == "/root"
-            return [(name, regular if name == "direct" else directory) for name in order]
+        def listdir(self, path, detail, return_bytes=False):
+            assert os.fsdecode(path) == "/root"
+            return [(name.encode() if return_bytes else name,
+                     regular if name == "direct" else directory) for name in order]
+
+        _listdir = listdir
 
         def remove(self, path):
-            files.remove(path)
+            files.remove(os.fsdecode(path))
 
         def rmdir(self, path):
-            raise errors[path]
+            raise errors[os.fsdecode(path)]
 
     fs = JuiceFS.__new__(JuiceFS)
     fs.fs = Client()
@@ -102,6 +127,50 @@ def test_rm_sufficient_maxdepth(tree):
     fs, root = tree
     fs.rm(root, recursive=True, maxdepth=3)
     assert not fs.exists(root)
+
+
+@pytest.mark.parametrize("suffix,expected", [("/.", errno.EINVAL), ("/nested/..", errno.ENOTEMPTY)])
+def test_rm_maxdepth_keeps_special_directory_contents(tree, suffix, expected):
+    fs, root = tree
+    with pytest.raises(OSError) as exc:
+        fs.rm(root + suffix + "/", recursive=True, maxdepth=1)
+    assert exc.value.errno == expected
+    assert fs.cat(root + "/direct") == b"abc"
+
+
+def test_rm_maxdepth_distinguishes_raw_and_replacement_names(tree):
+    fs, root = tree
+    parent = root + "/目录"
+    fs.fs.mkdir(parent)
+    # These are distinct entries even though lossy UTF-8 decoding prints them alike.
+    for name in (b"file-\xff", "file-\ufffd".encode("utf-8")):
+        with fs.fs.open(parent.encode("utf-8") + b"/" + name, "xb") as stream:
+            stream.write(b"data")
+
+    assert fs.fs.listdir(parent) == ["file-\ufffd", "file-\ufffd"]
+    fs.rm(parent, recursive=True, maxdepth=1)
+    assert not fs.exists(parent)
+    assert fs.exists(root + "/direct")
+
+
+def test_rm_maxdepth_preserves_raw_subdirectory_at_limit(tree):
+    fs, root = tree
+    parent = root + "/bounded"
+    fs.fs.mkdir(parent)
+    nested = parent.encode("utf-8") + b"/dir-\xfe"
+    fs.fs.mkdir(nested)
+    leaf = nested + b"/file-\xff"
+    with fs.fs.open(leaf, "xb") as stream:
+        stream.write(b"keep")
+
+    with pytest.raises(OSError) as exc:
+        fs.rm(parent, recursive=True, maxdepth=1)
+    assert exc.value.errno == errno.ENOTEMPTY
+    with fs.fs.open(leaf, "rb") as stream:
+        assert stream.read() == b"keep"
+
+    fs.rm(parent, recursive=True, maxdepth=2)
+    assert not fs.exists(parent)
 
 
 def test_rm_empty_directory(tree):

@@ -312,6 +312,9 @@ class Client(object):
 
     def listdir(self, path, detail=False):
         """Return a list containing the names of the entries in the directory given by path."""
+        return self._listdir(path, detail, return_bytes=False)
+
+    def _listdir(self, path, detail, return_bytes):
         buf = c_void_p()
         size = c_int64()
 
@@ -322,7 +325,9 @@ class Client(object):
         while pos < len(data):
             nlen, = unpack("H", data[pos:pos+2])
             pos += 2
-            name = six.ensure_str(data[pos : pos + nlen], errors='replace')
+            name = data[pos : pos + nlen]
+            if not return_bytes:
+                name = six.ensure_str(name, errors='replace')
             pos += nlen
             if detail:
                 mode, inode, nlink, uid, gid, length, atime, mtime, ctime = \

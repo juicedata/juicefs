@@ -123,7 +123,9 @@ jfs.ls('/')
 specified depth. If deeper contents remain, it raises a directory-not-empty
 error; entries already removed are not restored. Omitting `maxdepth` keeps
 unlimited recursive deletion. Directory symlinks are removed without deleting
-their targets.
+their targets. With `maxdepth` set, `rm` rejects the root directory and paths
+ending in `.` or `..` before removing any children of that path, even if the
+path has trailing slashes.
 
 ### Getting Help Information
 

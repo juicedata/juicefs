@@ -14,6 +14,7 @@
 # limitations under the License.
 
 import datetime
+import errno
 import logging
 import uuid
 import os
@@ -140,27 +141,39 @@ class JuiceFS(AbstractFileSystem):
             path = [path]
         for p in path:
             p = self._strip_protocol(p)
-            if recursive and maxdepth is not None and S_ISDIR(self.fs.lstat(p).st_mode):
-                first_error = None
-                for name, st in self.fs.listdir(p, detail=True):
-                    child = p.rstrip("/") + "/" + name
-                    try:
-                        if not S_ISDIR(st.st_mode):
-                            self.fs.remove(child)
-                        elif maxdepth > 1:
-                            self.rm(child, recursive=True, maxdepth=maxdepth - 1)
-                        else:
-                            self.fs.rmdir(child)
-                    except OSError as exc:
-                        if first_error is None:
-                            first_error = exc
-                if first_error is not None:
-                    raise first_error
-                self.fs.rmdir(p)
+            if recursive and maxdepth is not None:
+                # Reject special targets before listing or deleting any children.
+                last = p.rstrip("/").rsplit("/", 1)[-1]
+                err = {"": errno.EBUSY, ".": errno.EINVAL, "..": errno.ENOTEMPTY}.get(last)
+                if err is not None:
+                    raise OSError(err, os.strerror(err), p)
+                self._rm_bounded(p.encode("utf-8"), maxdepth)
             elif recursive:
                 self.fs.rmr(p)
             else:
                 self.fs.remove(p)
+
+    def _rm_bounded(self, path, depth):
+        if not S_ISDIR(self.fs.lstat(path).st_mode):
+            self.fs.remove(path)
+            return
+        # A decoded name can refer to a different entry if it contains invalid UTF-8.
+        first_error = None
+        for name, st in self.fs._listdir(path, detail=True, return_bytes=True):
+            child = path.rstrip(b"/") + b"/" + name
+            try:
+                if not S_ISDIR(st.st_mode):
+                    self.fs.remove(child)
+                elif depth > 1:
+                    self._rm_bounded(child, depth - 1)
+                else:
+                    self.fs.rmdir(child)
+            except OSError as exc:
+                if first_error is None:
+                    first_error = exc
+        if first_error is not None:
+            raise first_error
+        self.fs.rmdir(path)
 
     def _rm(self, path):
         self.fs.remove(self._strip_protocol(path))
