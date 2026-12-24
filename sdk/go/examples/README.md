@@ -11,7 +11,7 @@ Each directory is a program that uses the Go SDK (`github.com/juicedata/juicefs/
 
 ## Run
 
-Use Go 1.25.10 or later with cgo enabled and a C compiler installed. Run the following commands from the repository root. The `nogspt` tag prevents a dependency from modifying the process command line.
+Use Go 1.26 or later with cgo enabled and a C compiler installed. Run the following commands from the repository root. The `nogspt` tag prevents a dependency from modifying the process command line.
 
 Connect to an existing volume, or create one with SQLite metadata and local file storage:
 

@@ -10,7 +10,7 @@ The API follows the Go standard library: a `Client` is a handle to one volume mo
 
 ## Quick start
 
-Use Go 1.25.10 or later, with cgo enabled and a C compiler installed. The SDK's import path is `github.com/juicedata/juicefs/sdk/go`, and its package name is `juicefs`.
+Use Go 1.26 or later, with cgo enabled and a C compiler installed. The SDK's import path is `github.com/juicedata/juicefs/sdk/go`, and its package name is `juicefs`.
 
 If you are starting a new project, run `go mod init example.com/myapp`. Set `JUICEFS_VERSION` to a tag or commit that contains the SDK. The following command prints the path to that version's `go.mod`.
 

@@ -9,7 +9,7 @@ API 遵循 Go 标准库：`Client` 是绑定到一个文件系统的句柄，以
 
 ## 快速上手
 
-使用 Go 1.25.10 及以上版本，启用 cgo 并安装 C 编译器。SDK 的包路径为 `github.com/juicedata/juicefs/sdk/go`，包名为 `juicefs`。
+使用 Go 1.26 及以上版本，启用 cgo 并安装 C 编译器。SDK 的包路径为 `github.com/juicedata/juicefs/sdk/go`，包名为 `juicefs`。
 
 新项目先运行 `go mod init example.com/myapp`。将 `JUICEFS_VERSION` 设为包含 Go SDK 的 JuiceFS 标签或提交。下面的命令会输出对应版本的 `go.mod` 路径。
 
