@@ -31,6 +31,7 @@ import (
 
 	"github.com/juicedata/juicefs/pkg/object"
 	"github.com/juicedata/juicefs/pkg/utils"
+	"golang.org/x/sync/errgroup"
 )
 
 var dstDelayDelMu sync.Mutex
@@ -315,16 +316,35 @@ func restorePrefixFromCheckpoint(ctx context.Context, tasks chan<- object.Object
 	}
 
 	logger.Debugf("Restore prefix %q from checkpoint, restoreObjs: %d, listDone: %v", prefix, len(objs), listDone)
+	var g errgroup.Group
+	g.SetLimit(max(config.Threads, 1))
 	for _, obj := range objs {
 		incrTotal(1)
-		select {
-		case tasks <- obj:
-		case <-ctx.Done():
-			return true
+		g.Go(func() error {
+			if !config.Dry {
+				if err := checkRetrySource(ctx, src, obj, config); err != nil {
+					if ctx.Err() == nil {
+						skipChangedTask(obj.Key(), err, checkpointMgr)
+					}
+					return nil
+				}
+			}
+			select {
+			case tasks <- obj:
+			case <-ctx.Done():
+			}
+			return nil
+		})
+		if ctx.Err() != nil {
+			break
 		}
 	}
+	_ = g.Wait()
+	if ctx.Err() != nil {
+		return true
+	}
 
-	if !listDone && ctx.Err() == nil {
+	if !listDone {
 		if err := startProducer(ctx, tasks, src, dst, prefix, listDepth, config, checkpointMgr); err != nil && ctx.Err() == nil {
 			logger.Errorf("Failed to restart producer for prefix %s: %v", prefix, err)
 			failed.Increment()

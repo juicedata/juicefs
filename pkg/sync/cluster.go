@@ -415,10 +415,28 @@ func retryUnfinished(ctx context.Context, src, dst object.ObjectStorage, config 
 	var wg sync.WaitGroup
 	for range config.Threads {
 		wg.Go(func() {
-			worker(ctx, tasks, src, dst, config, checkpointMgr, checkpointMgr)
+			for o := range tasks {
+				if err := checkRetrySource(ctx, src, o, config); err != nil {
+					if ctx.Err() == nil {
+						skipChangedTask(o.Key(), err, checkpointMgr)
+					}
+					continue
+				}
+				task := make(chan object.Object, 1)
+				task <- o
+				close(task)
+				worker(ctx, task, src, dst, config, checkpointMgr, checkpointMgr)
+			}
 		})
 	}
 	wg.Wait()
+}
+
+func skipChangedTask(key string, err error, checkpointMgr *CheckpointManager) {
+	logger.Errorf("Neither copy nor delete %s: %s", key, err)
+	failed.Increment()
+	checkpointMgr.MarkFailed(key)
+	incrHandled(1)
 }
 
 func findSelfPath() (string, error) {

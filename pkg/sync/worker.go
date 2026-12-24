@@ -270,12 +270,7 @@ func checkChange(src, dst object.ObjectStorage, obj object.Object, key string, c
 			checked.Increment()
 			checkedBytes.IncrInt64(obj.Size())
 		}
-		equal := cur.Size() == obj.Size()
-		if equal && !cur.Mtime().Equal(obj.Mtime()) {
-			// Head of an object may not return the millisecond part of mtime as List
-			equal = cur.Mtime().Unix() == obj.Mtime().Unix() && cur.Mtime().UnixMilli()%1000 == 0
-		}
-		if !equal {
+		if cur.Size() != obj.Size() || !sameMtime(cur.Mtime(), obj.Mtime()) {
 			return fmt.Errorf("%s changed during sync. Original: size=%d, mtime=%s; Current: size=%d, mtime=%s",
 				cur.Key(), obj.Size(), obj.Mtime(), cur.Size(), cur.Mtime())
 		}
@@ -292,6 +287,46 @@ func checkChange(src, dst object.ObjectStorage, obj object.Object, key string, c
 	} else {
 		return fmt.Errorf("check %s in %s: %s", key, src, err)
 	}
+}
+
+func sameMtime(cur, old time.Time) bool {
+	// Head of an object may not return the millisecond part of mtime as List
+	return cur.Equal(old) || cur.Unix() == old.Unix() && cur.UnixMilli()%1000 == 0
+}
+
+func checkRetrySource(ctx context.Context, src object.ObjectStorage, obj object.Object, config *Config) error {
+	size := obj.Size()
+	if size == markDeleteDst || size == markCopyPerms || obj.IsDir() {
+		return nil
+	}
+	changed := errors.New("source changed since the task was created, use --checkpoint-force-reset to compare it again")
+	var isLink bool
+	if sl, ok := object.As[object.SupportSymlink](src); ok {
+		_, err := sl.Readlink(obj.Key())
+		isLink = err == nil
+	}
+	obj = withoutSize(obj)
+	if config.Links && (isLink || obj.IsSymlink()) {
+		if isLink && obj.IsSymlink() {
+			return nil
+		}
+		if isLink {
+			return changed
+		}
+	}
+	cur, err := src.Head(ctx, obj.Key())
+	if errors.Is(err, os.ErrNotExist) || errors.Is(err, utils.ErrExtlink) {
+		if isLink && size == markDeleteSrc {
+			return changed
+		}
+		return nil
+	} else if err != nil {
+		return fmt.Errorf("head %s in %s: %w", obj.Key(), src, err)
+	}
+	if config.Links && obj.IsSymlink() || obj.Size() >= 0 && cur.Size() != obj.Size() || !sameMtime(cur.Mtime(), obj.Mtime()) {
+		return changed
+	}
+	return nil
 }
 
 func copyLink(src object.ObjectStorage, dst object.ObjectStorage, key string) error {
