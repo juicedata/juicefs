@@ -711,6 +711,29 @@ func TestCheckpointSaveAndLoadWithSizeMarkers(t *testing.T) {
 		t.Fatalf("save checkpoint: %v", err)
 	}
 
+	// Verify the serialized JSON keeps the negative marker in "size" (so older clients
+	// still recognize sentinel tasks after a rollback) and stores real size in "real_size".
+	rawBytes := readObjectBytes(t, dst, mgr.checkpointKey)
+	var rawCkpt struct {
+		PrefixState map[string]prefixStateJSON `json:"prefix_state"`
+	}
+	if err := json.Unmarshal(rawBytes, &rawCkpt); err != nil {
+		t.Fatalf("unmarshal raw checkpoint: %v", err)
+	}
+	rawRoot := rawCkpt.PrefixState[""]
+	if got := int64(rawRoot.PendingKeys["check"]["size"].(float64)); got != markChecksum {
+		t.Fatalf("raw check size = %d, want %d", got, markChecksum)
+	}
+	if got := int64(rawRoot.PendingKeys["check"]["real_size"].(float64)); got != 4096 {
+		t.Fatalf("raw check real_size = %d, want 4096", got)
+	}
+	if got := int64(rawRoot.FailedKeys["del-dst"]["size"].(float64)); got != markDeleteDst {
+		t.Fatalf("raw del-dst size = %d, want %d", got, markDeleteDst)
+	}
+	if legacyObj := object.UnmarshalObject(rawRoot.FailedKeys["del-dst"]); legacyObj.Size() != markDeleteDst {
+		t.Fatalf("legacy unmarshal del-dst size = %d, want %d", legacyObj.Size(), markDeleteDst)
+	}
+
 	loaded, err := NewCheckpointManager(src, dst, nil).Load()
 	if err != nil {
 		t.Fatalf("load checkpoint: %v", err)
@@ -835,37 +858,17 @@ func TestCheckpointResumeCheckAll(t *testing.T) {
 		}
 	})
 
-	t.Run("legacy_checkpoint_without_nsize", func(t *testing.T) {
-		src, _ := object.CreateStorage("mem", "checkall-legacy-src", "", "", "")
-		dst, _ := object.CreateStorage("mem", "checkall-legacy-dst", "", "", "")
-
-		if err := src.Put(ctx, "diff.bin", bytes.NewReader(srcDiffContent)); err != nil {
-			t.Fatalf("put src diff.bin: %v", err)
-		}
-		if err := dst.Put(ctx, "diff.bin", bytes.NewReader(dstDiffContent)); err != nil {
-			t.Fatalf("put dst diff.bin: %v", err)
-		}
-
-		config := newTestConfig()
-		config.Update = false
-		config.CheckAll = true
-		config.Threads = 1
-
-		// Simulate a checkpoint saved before real size was preserved alongside markChecksum.
+	writeLegacyCheckpoint := func(t *testing.T, src, dst object.ObjectStorage, config *Config, key string, entry map[string]interface{}) *CheckpointManager {
+		t.Helper()
 		mgr := NewCheckpointManager(src, dst, config)
 		legacy := map[string]interface{}{
 			"prefix_state": map[string]interface{}{
 				"": map[string]interface{}{
 					"list_done":       true,
-					"last_listed_key": "diff.bin",
+					"last_listed_key": key,
 					"list_depth":      0,
 					"pending_keys": map[string]interface{}{
-						"diff.bin": map[string]interface{}{
-							"key":   "diff.bin",
-							"size":  markChecksum,
-							"mtime": "0",
-							"isdir": false,
-						},
+						key: entry,
 					},
 					"failed_keys": map[string]interface{}{},
 				},
@@ -881,6 +884,31 @@ func TestCheckpointResumeCheckAll(t *testing.T) {
 		if err := dst.Put(ctx, mgr.checkpointKey, bytes.NewReader(raw)); err != nil {
 			t.Fatalf("put legacy checkpoint: %v", err)
 		}
+		return mgr
+	}
+
+	t.Run("legacy_checkpoint_without_real_size", func(t *testing.T) {
+		src, _ := object.CreateStorage("mem", "checkall-legacy-src", "", "", "")
+		dst, _ := object.CreateStorage("mem", "checkall-legacy-dst", "", "", "")
+
+		if err := src.Put(ctx, "diff.bin", bytes.NewReader(srcDiffContent)); err != nil {
+			t.Fatalf("put src diff.bin: %v", err)
+		}
+		if err := dst.Put(ctx, "diff.bin", bytes.NewReader(dstDiffContent)); err != nil {
+			t.Fatalf("put dst diff.bin: %v", err)
+		}
+
+		config := newTestConfig()
+		config.Update = false
+		config.CheckAll = true
+		config.Threads = 1
+
+		writeLegacyCheckpoint(t, src, dst, config, "diff.bin", map[string]interface{}{
+			"key":   "diff.bin",
+			"size":  markChecksum,
+			"mtime": "0",
+			"isdir": false,
+		})
 
 		if err := Sync(ctx, src, dst, config); err != nil {
 			t.Fatalf("Sync: %v", err)
@@ -891,6 +919,155 @@ func TestCheckpointResumeCheckAll(t *testing.T) {
 		}
 		if checked.Current() != 2 || checkedBytes.Current() != 2*fileSize {
 			t.Fatalf("unexpected checked stats: count=%d bytes=%d", checked.Current(), checkedBytes.Current())
+		}
+	})
+
+	t.Run("legacy_checkpoint_shrunk_src_with_delete_src", func(t *testing.T) {
+		src, _ := object.CreateStorage("mem", "checkall-shrunk-src", "", "", "")
+		dst, _ := object.CreateStorage("mem", "checkall-shrunk-dst", "", "", "")
+
+		shortContent := bytes.Repeat([]byte("A"), fileSize/2)
+		longContent := append(bytes.Repeat([]byte("A"), fileSize/2), bytes.Repeat([]byte("B"), fileSize/2)...)
+		if err := src.Put(ctx, "shrunk.bin", bytes.NewReader(shortContent)); err != nil {
+			t.Fatalf("put src: %v", err)
+		}
+		if err := dst.Put(ctx, "shrunk.bin", bytes.NewReader(longContent)); err != nil {
+			t.Fatalf("put dst: %v", err)
+		}
+
+		config := newTestConfig()
+		config.Update = false
+		config.CheckAll = true
+		config.DeleteSrc = true
+		config.Threads = 1
+
+		writeLegacyCheckpoint(t, src, dst, config, "shrunk.bin", map[string]interface{}{
+			"key":   "shrunk.bin",
+			"size":  markChecksum,
+			"mtime": "0",
+			"isdir": false,
+		})
+
+		if err := Sync(ctx, src, dst, config); err != nil {
+			t.Fatalf("Sync: %v", err)
+		}
+		if got := readObjectBytes(t, dst, "shrunk.bin"); !bytes.Equal(got, shortContent) {
+			t.Fatalf("dst was not overwritten with shrunk src: got len=%d, want %d", len(got), len(shortContent))
+		}
+		if _, err := src.Head(ctx, "shrunk.bin"); err != nil {
+			t.Fatalf("src was unexpectedly deleted despite unequal content: %v", err)
+		}
+	})
+
+	t.Run("legacy_checkpoint_truncated_dst", func(t *testing.T) {
+		src, _ := object.CreateStorage("mem", "checkall-trunc-src", "", "", "")
+		dst, _ := object.CreateStorage("mem", "checkall-trunc-dst", "", "", "")
+
+		if err := src.Put(ctx, "trunc.bin", bytes.NewReader(srcDiffContent)); err != nil {
+			t.Fatalf("put src: %v", err)
+		}
+		if err := dst.Put(ctx, "trunc.bin", bytes.NewReader(srcDiffContent[:256])); err != nil {
+			t.Fatalf("put dst: %v", err)
+		}
+
+		config := newTestConfig()
+		config.Update = false
+		config.CheckAll = true
+		config.Threads = 1
+
+		writeLegacyCheckpoint(t, src, dst, config, "trunc.bin", map[string]interface{}{
+			"key":   "trunc.bin",
+			"size":  markChecksum,
+			"mtime": "0",
+			"isdir": false,
+		})
+
+		if err := Sync(ctx, src, dst, config); err != nil {
+			t.Fatalf("Sync: %v", err)
+		}
+		if got := readObjectBytes(t, dst, "trunc.bin"); !bytes.Equal(got, srcDiffContent) {
+			t.Fatalf("truncated dst was not overwritten: got len=%d, want %d", len(got), len(srcDiffContent))
+		}
+	})
+
+	t.Run("legacy_checkpoint_missing_src_stays_retryable", func(t *testing.T) {
+		src, _ := object.CreateStorage("mem", "checkall-missing-src", "", "", "")
+		dst, _ := object.CreateStorage("mem", "checkall-missing-dst", "", "", "")
+
+		if err := dst.Put(ctx, "gone.bin", bytes.NewReader(dstDiffContent)); err != nil {
+			t.Fatalf("put dst: %v", err)
+		}
+
+		config := newTestConfig()
+		config.Update = false
+		config.CheckAll = true
+		config.Threads = 1
+
+		mgr := writeLegacyCheckpoint(t, src, dst, config, "gone.bin", map[string]interface{}{
+			"key":   "gone.bin",
+			"size":  markChecksum,
+			"mtime": "0",
+			"isdir": false,
+		})
+
+		if err := Sync(ctx, src, dst, config); err == nil {
+			t.Fatalf("expected Sync to fail when legacy checksum source is missing")
+		}
+		loaded, err := mgr.Load()
+		if err != nil {
+			t.Fatalf("expected checkpoint to be retained after missing-source failure: %v", err)
+		}
+		state := loaded.PrefixState[""]
+		if state == nil || state.FailedKeys["gone.bin"] == nil {
+			t.Fatalf("expected gone.bin to remain in failed_keys for retry, got state=%+v", state)
+		}
+	})
+
+	t.Run("legacy_checkpoint_symlink_links", func(t *testing.T) {
+		srcDir := t.TempDir()
+		dstDir := t.TempDir()
+		target := "target-name"
+		if err := os.Symlink(target, srcDir+"/link"); err != nil {
+			t.Fatalf("create src symlink: %v", err)
+		}
+		if err := os.Symlink(target, dstDir+"/link"); err != nil {
+			t.Fatalf("create dst symlink: %v", err)
+		}
+
+		src, err := object.CreateStorage("file", srcDir+"/", "", "", "")
+		if err != nil {
+			t.Fatalf("create src storage: %v", err)
+		}
+		dst, err := object.CreateStorage("file", dstDir+"/", "", "", "")
+		if err != nil {
+			t.Fatalf("create dst storage: %v", err)
+		}
+
+		config := newTestConfig()
+		config.Update = false
+		config.CheckAll = true
+		config.Links = true
+		config.Threads = 1
+
+		writeLegacyCheckpoint(t, src, dst, config, "link", map[string]interface{}{
+			"key":       "link",
+			"size":      markChecksum,
+			"mtime":     "0",
+			"isdir":     false,
+			"owner":     "",
+			"group":     "",
+			"mode":      float64(os.ModeSymlink | 0777),
+			"isSymlink": true,
+		})
+
+		if err := Sync(ctx, src, dst, config); err != nil {
+			t.Fatalf("Sync: %v", err)
+		}
+		if skipped.Current() != 1 || skippedBytes.Current() != int64(len(target)) {
+			t.Fatalf("unexpected skipped stats for legacy symlink: count=%d bytes=%d (want %d)", skipped.Current(), skippedBytes.Current(), len(target))
+		}
+		if checked.Current() != 1 || checkedBytes.Current() != int64(len(target)) {
+			t.Fatalf("unexpected checked stats for legacy symlink: count=%d bytes=%d (want %d)", checked.Current(), checkedBytes.Current(), len(target))
 		}
 	})
 }

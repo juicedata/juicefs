@@ -155,50 +155,80 @@ func worker(ctx context.Context, tasks chan object.Object, src, dst object.Objec
 				break
 			}
 			obj = withoutSize(obj)
+			needCheck := true
 			if obj.Size() < 0 {
-				if o, err := src.Head(ctx, key); err == nil {
-					obj = o
-				} else if !(config.Links && obj.IsSymlink()) {
-					logger.Errorf("Failed to head %s from %s: %s", key, src, err)
+				if config.Links && obj.IsSymlink() {
+					if s, ok := object.As[object.SupportSymlink](src); ok {
+						if p, err := s.Readlink(key); err == nil {
+							obj = withSize(obj, int64(len(p)))
+						} else {
+							logger.Errorf("Failed to readlink %s from %s: %s", key, src, err)
+							failed.Increment()
+							taskErr = fmt.Errorf("readlink %s from %s: %s", key, src, err)
+							break
+						}
+					} else {
+						obj = withSize(obj, 0)
+					}
+				} else {
+					srcObj, err := src.Head(ctx, key)
+					if err != nil {
+						logger.Errorf("Failed to head %s from %s: %s", key, src, err)
+						failed.Increment()
+						taskErr = fmt.Errorf("head %s from %s: %s", key, src, err)
+						break
+					}
+					obj = withSize(obj, srcObj.Size())
+					if dstObj, err := dst.Head(ctx, key); err == nil {
+						if dstObj.Size() != srcObj.Size() {
+							needCheck = false
+						}
+					} else if errors.Is(err, os.ErrNotExist) {
+						needCheck = false
+					} else {
+						logger.Errorf("Failed to head %s from %s: %s", key, dst, err)
+						failed.Increment()
+						taskErr = fmt.Errorf("head %s from %s: %s", key, dst, err)
+						break
+					}
+				}
+			}
+			if needCheck {
+				if equal, err := checkSum(src, dst, key, nil, obj, config); err != nil {
 					failed.Increment()
 					taskErr = err
 					break
-				}
-			}
-			if equal, err := checkSum(src, dst, key, nil, obj, config); err != nil {
-				failed.Increment()
-				taskErr = err
-				break
-			} else if equal {
-				if config.DeleteSrc {
-					if obj.IsDir() {
-						srcDelayDelMu.Lock()
-						srcDelayDel = append(srcDelayDel, key)
-						srcDelayDelMu.Unlock()
-					} else {
-						taskErr = deleteObj(src, key, false)
-					}
-				} else if config.Perms && (!obj.IsSymlink() || !config.Links) {
-					if o, e := dst.Head(context.Background(), key); e == nil {
-						if needCopyPerms(obj, o) {
-							copyPerms(dst, obj, config)
-							copied.Increment()
+				} else if equal {
+					if config.DeleteSrc {
+						if obj.IsDir() {
+							srcDelayDelMu.Lock()
+							srcDelayDel = append(srcDelayDel, key)
+							srcDelayDelMu.Unlock()
 						} else {
-							skipped.Increment()
-							skippedBytes.IncrInt64(obj.Size())
+							taskErr = deleteObj(src, key, false)
+						}
+					} else if config.Perms && (!obj.IsSymlink() || !config.Links) {
+						if o, e := dst.Head(context.Background(), key); e == nil {
+							if needCopyPerms(obj, o) {
+								copyPerms(dst, obj, config)
+								copied.Increment()
+							} else {
+								skipped.Increment()
+								skippedBytes.IncrInt64(obj.Size())
+							}
+						} else {
+							logger.Warnf("Failed to head object %s: %s", key, e)
+							failed.Increment()
+							taskErr = e
 						}
 					} else {
-						logger.Warnf("Failed to head object %s: %s", key, e)
-						failed.Increment()
-						taskErr = e
+						skipped.Increment()
+						skippedBytes.IncrInt64(obj.Size())
 					}
-				} else {
-					skipped.Increment()
-					skippedBytes.IncrInt64(obj.Size())
+					break
 				}
-				break
 			}
-			// checkSum not equal, copy the object
+			// checkSum not equal or destination missing/size-mismatched, copy the object
 			fallthrough
 		default:
 			if config.Dry {

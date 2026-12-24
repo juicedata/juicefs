@@ -57,6 +57,37 @@ type prefixStateJSON struct {
 	FailedKeys    map[string]map[string]interface{} `json:"failed_keys"`
 }
 
+func marshalCheckpointObject(o object.Object) map[string]interface{} {
+	marker := o.Size()
+	base := withoutSize(o)
+	m := object.MarshalObject(base)
+	if marker != base.Size() {
+		// Keep the negative marker in "size" so older clients still recognize
+		// sentinel tasks (e.g., markDeleteDst) after a rollback.
+		m["real_size"] = base.Size()
+		m["size"] = marker
+	}
+	return m
+}
+
+func unmarshalCheckpointObject(m map[string]interface{}) object.Object {
+	if realSize, ok := m["real_size"].(float64); ok {
+		if marker, ok := m["size"].(float64); ok {
+			m2 := make(map[string]interface{}, len(m))
+			for k, v := range m {
+				m2[k] = v
+			}
+			m2["size"] = realSize
+			obj := object.UnmarshalObject(m2)
+			if obj == nil {
+				return nil
+			}
+			return withSize(obj, int64(marker))
+		}
+	}
+	return object.UnmarshalObject(m)
+}
+
 func (s *PrefixState) MarshalJSON() ([]byte, error) {
 	j := prefixStateJSON{
 		ListDone:      s.ListDone,
@@ -66,10 +97,10 @@ func (s *PrefixState) MarshalJSON() ([]byte, error) {
 		FailedKeys:    make(map[string]map[string]interface{}, len(s.FailedKeys)),
 	}
 	for k, obj := range s.PendingKeys {
-		j.PendingKeys[k] = marshalObject(obj)
+		j.PendingKeys[k] = marshalCheckpointObject(obj)
 	}
 	for k, obj := range s.FailedKeys {
-		j.FailedKeys[k] = marshalObject(obj)
+		j.FailedKeys[k] = marshalCheckpointObject(obj)
 	}
 	return json.Marshal(j)
 }
@@ -84,13 +115,13 @@ func (s *PrefixState) UnmarshalJSON(data []byte) error {
 	s.ListDepth = j.ListDepth
 	s.PendingKeys = make(map[string]object.Object, len(j.PendingKeys))
 	for k, m := range j.PendingKeys {
-		if obj := unmarshalObject(m); obj != nil {
+		if obj := unmarshalCheckpointObject(m); obj != nil {
 			s.PendingKeys[k] = obj
 		}
 	}
 	s.FailedKeys = make(map[string]object.Object, len(j.FailedKeys))
 	for k, m := range j.FailedKeys {
-		if obj := unmarshalObject(m); obj != nil {
+		if obj := unmarshalCheckpointObject(m); obj != nil {
 			s.FailedKeys[k] = obj
 		}
 	}
