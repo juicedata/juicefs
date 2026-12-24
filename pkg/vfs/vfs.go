@@ -181,19 +181,23 @@ func (v *VFS) Lookup(ctx Context, parent Ino, name string) (entry *meta.Entry, e
 	}
 	var inode Ino
 	var attr = &Attr{}
-	if parent == rootID || name == internalNodes[0].name { // 0 is the control file
+	if parent == rootID || (name == internalNodes[0].name && (!IsSpecialNode(parent) || (parent.IsTrash() && !isControlNode(parent)))) { // 0 is the control file
 		n := getInternalNodeByName(name)
 		if n != nil {
 			if v.Conf.NoInternal && n.inode != ConfigInode {
 				return nil, syscall.ENOENT
 			}
-			entry = &meta.Entry{Inode: n.inode, Attr: n.attr}
+			ino := n.inode
+			if ino == controlInode && parent != rootID {
+				ino = controlNodeForDir(parent)
+			}
+			entry = &meta.Entry{Inode: ino, Attr: n.attr}
 			return
 		}
 	}
 	if IsSpecialNode(parent) && name == "." {
 		if n := getInternalNode(parent); n != nil {
-			entry = &meta.Entry{Inode: n.inode, Attr: n.attr}
+			entry = &meta.Entry{Inode: parent, Attr: n.attr}
 			return
 		}
 	}
@@ -217,7 +221,7 @@ func (v *VFS) GetAttr(ctx Context, ino Ino, opened uint8) (entry *meta.Entry, er
 	}
 	if IsSpecialNode(ino) && getInternalNode(ino) != nil {
 		n := getInternalNode(ino)
-		entry = &meta.Entry{Inode: n.inode, Attr: n.attr}
+		entry = &meta.Entry{Inode: ino, Attr: n.attr}
 		return
 	}
 	defer func() { logit(ctx, "getattr", err, "(%d):%s", ino, (*Entry)(entry)) }()
@@ -573,7 +577,7 @@ func (v *VFS) Open(ctx Context, ino Ino, flags uint32) (entry *meta.Entry, fh ui
 	}()
 	var attr = &Attr{}
 	if IsSpecialNode(ino) {
-		if ino != controlInode && (flags&O_ACCMODE) != syscall.O_RDONLY {
+		if !isControlNode(ino) && (flags&O_ACCMODE) != syscall.O_RDONLY {
 			err = syscall.EACCES
 			return
 		}
@@ -720,8 +724,8 @@ func hasReadPerm(flag uint32) bool {
 func (v *VFS) Read(ctx Context, ino Ino, buf []byte, off uint64, fh uint64) (n int, err syscall.Errno) {
 	size := uint32(len(buf))
 	if IsSpecialNode(ino) {
-		if ino == controlInode && runtime.GOOS == "darwin" {
-			fh = v.getControlHandle(ctx.Pid())
+		if isControlNode(ino) && runtime.GOOS == "darwin" {
+			fh = v.getControlHandle(ctx.Pid(), ino)
 		}
 		h := v.findHandle(ino, fh)
 		if h == nil {
@@ -822,8 +826,8 @@ func (v *VFS) Read(ctx Context, ino Ino, buf []byte, off uint64, fh uint64) (n i
 
 func (v *VFS) Write(ctx Context, ino Ino, buf []byte, off, fh uint64) (err syscall.Errno) {
 	size := uint64(len(buf))
-	if ino == controlInode && runtime.GOOS == "darwin" {
-		fh = v.getControlHandle(ctx.Pid())
+	if isControlNode(ino) && runtime.GOOS == "darwin" {
+		fh = v.getControlHandle(ctx.Pid(), ino)
 	}
 	defer func() { logit(ctx, "write", err, "(%d,%d,%d,%d)", ino, size, off, fh) }()
 	h := v.findHandle(ino, fh)
@@ -836,7 +840,7 @@ func (v *VFS) Write(ctx Context, ino Ino, buf []byte, off, fh uint64) (err sysca
 		return
 	}
 
-	if ino == controlInode {
+	if isControlNode(ino) {
 		h.Lock()
 		defer h.Unlock()
 		h.pending = append(h.pending, buf...)
@@ -851,7 +855,7 @@ func (v *VFS) Write(ctx Context, ino Ino, buf []byte, off, fh uint64) (err sysca
 		h.pending = h.pending[:0]
 		if rb.Left() == size {
 			h.bctx = meta.NewContext(ctx.Pid(), ctx.Uid(), ctx.Gids())
-			go v.handleInternalMsg(h.bctx, cmd, rb, h)
+			go v.handleInternalMsg(h.bctx, controlScopeIno(ino), cmd, rb, h)
 		} else {
 			logger.Warnf("broken message: %d %d < %d", cmd, size, rb.Left())
 			h.data = append(h.data, uint8(syscall.EIO&0xff))
@@ -1011,9 +1015,9 @@ func (v *VFS) CopyFileRange(ctx Context, nodeIn Ino, fhIn, offIn uint64, nodeOut
 }
 
 func (v *VFS) Flush(ctx Context, ino Ino, fh uint64, lockOwner uint64) (err syscall.Errno) {
-	if ino == controlInode && runtime.GOOS == "darwin" {
-		fh = v.getControlHandle(ctx.Pid())
-		defer v.releaseControlHandle(ctx.Pid())
+	if isControlNode(ino) && runtime.GOOS == "darwin" {
+		fh = v.getControlHandle(ctx.Pid(), ino)
+		defer v.releaseControlHandle(ctx.Pid(), ino)
 	}
 	defer func() { logit(ctx, "flush", err, "(%d,%d,%016X)", ino, fh, lockOwner) }()
 	h := v.findHandle(ino, fh)
@@ -1022,7 +1026,7 @@ func (v *VFS) Flush(ctx Context, ino Ino, fh uint64, lockOwner uint64) (err sysc
 		return
 	}
 	if IsSpecialNode(ino) {
-		if ino == controlInode && h.bctx != nil {
+		if isControlNode(ino) && h.bctx != nil {
 			h.bctx.Cancel()
 		}
 		return

@@ -167,5 +167,14 @@ func findMountpoint(fpath string) (string, error) {
 			return p, nil
 		}
 	}
+	dir := fpath
+	if st, err := os.Stat(dir); err == nil && !st.IsDir() {
+		dir = filepath.Dir(dir)
+	}
+	mp := findMountRoot(dir)
+	if fp, err := openController(mp); err == nil {
+		_ = fp.Close()
+		return mp, nil
+	}
 	return "", fmt.Errorf("%s is not inside JuiceFS", fpath)
 }

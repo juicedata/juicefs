@@ -958,7 +958,7 @@ func TestInternalMsgWithSubdir(t *testing.T) {
 
 	send := func(cmd uint32, payload []byte) []byte {
 		out := &bytes.Buffer{}
-		v.handleInternalMsg(ctx, cmd, utils.FromBuffer(payload), out)
+		v.handleInternalMsg(ctx, rootID, cmd, utils.FromBuffer(payload), out)
 		return out.Bytes()
 	}
 	decode := func(out []byte, resp interface{}) syscall.Errno {
