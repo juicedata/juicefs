@@ -18,6 +18,7 @@ package fs
 
 import (
 	"context"
+	"encoding/xml"
 	"errors"
 	"io"
 	"io/fs"
@@ -335,6 +336,107 @@ func TestWebdavNoPprofExposure(t *testing.T) {
 		if strings.Contains(string(body), os.Args[0]) {
 			t.Fatalf("GET %s: response leaked process command line", path)
 		}
+	}
+}
+
+func TestWebdavCopySelf(t *testing.T) {
+	jfs := createTestFS(t)
+	ctx := meta.NewContext(uint32(os.Getpid()), uint32(utils.GetCurrentUID()), []uint32{uint32(utils.GetCurrentGID())})
+	for _, d := range []string{"/x/d", "/x/y"} {
+		if eno := jfs.MkdirAll(ctx, d, 0755, 0); eno != 0 {
+			t.Fatalf("mkdir %s: %s", d, eno)
+		}
+	}
+	for _, p := range []string{"/f", "/x/d/f"} {
+		f, eno := jfs.Create(ctx, p, 0644, 0)
+		if eno != 0 {
+			t.Fatalf("create %s: %s", p, eno)
+		}
+		if _, eno := f.Write(ctx, []byte("hello")); eno != 0 {
+			t.Fatalf("write %s: %s", p, eno)
+		}
+		_ = f.Close(ctx)
+	}
+	for link, target := range map[string]string{"/ln": "x/y", "/al": "x/d", "/x/sl": "y"} {
+		if eno := jfs.Symlink(ctx, target, link); eno != 0 {
+			t.Fatalf("symlink %s: %s", link, eno)
+		}
+	}
+
+	handler := newWebdavHandler(jfs, WebdavConfig{})
+	do := func(method, src, dst, lockToken string) int {
+		req := httptest.NewRequest(method, "http://example.com"+src, nil)
+		req.Header.Set("Destination", "http://example.com"+dst)
+		if method == "COPY" {
+			req.Header.Set("Depth", "0")
+		}
+		req.Header.Set("Overwrite", "T")
+		if lockToken != "" {
+			req.Header.Set("If", "(<"+lockToken+">)")
+		}
+		w := httptest.NewRecorder()
+		handler.ServeHTTP(w, req)
+		return w.Code
+	}
+	lock := func(p string) string {
+		const body = `<?xml version="1.0" encoding="utf-8"?><D:lockinfo xmlns:D="DAV:"><D:lockscope><D:exclusive/></D:lockscope><D:locktype><D:write/></D:locktype></D:lockinfo>`
+		req := httptest.NewRequest("LOCK", "http://example.com"+p, strings.NewReader(body))
+		w := httptest.NewRecorder()
+		handler.ServeHTTP(w, req)
+		if w.Code != http.StatusOK {
+			t.Fatalf("LOCK %s: %d", p, w.Code)
+		}
+		var resp struct {
+			Token string `xml:"lockdiscovery>activelock>locktoken>href"`
+		}
+		if err := xml.Unmarshal(w.Body.Bytes(), &resp); err != nil || resp.Token == "" {
+			t.Fatalf("parse lock token for %s: %v", p, err)
+		}
+		return resp.Token
+	}
+
+	// "/ln/../d" resolves to "/x/d" and "/al/" follows the symlink to "/x/d".
+	for _, c := range [][2]string{{"/x/d", "/x/d/"}, {"/x/d/", "/x/d"}, {"/x/d", "//x/d"}, {"/x/d", "/ln/../d"}, {"/al/", "/x/d"}} {
+		for _, method := range []string{"COPY", "MOVE"} {
+			if code := do(method, c[0], c[1], ""); code != http.StatusForbidden {
+				t.Fatalf("%s %s -> %s: expected 403, got %d", method, c[0], c[1], code)
+			}
+			if _, eno := jfs.Stat(ctx, "/x/d/f"); eno != 0 {
+				t.Fatalf("%s %s -> %s: /x/d/f lost: %s", method, c[0], c[1], eno)
+			}
+		}
+	}
+
+	// Trailing slash on a regular file source ("/f/" -> "/f") and self-MOVE of
+	// a symlink ("/ln" -> "//ln", "/x/sl" -> "/ln/../sl") must also be rejected.
+	fTok := lock("/f")
+	for _, method := range []string{"COPY", "MOVE"} {
+		if code := do(method, "/f/", "/f", fTok); code != http.StatusForbidden {
+			t.Fatalf("%s /f/ -> /f: expected 403, got %d", method, code)
+		}
+		if fi, eno := jfs.Lstat(ctx, "/f"); eno != 0 || fi.Size() != 5 {
+			t.Fatalf("%s /f/ -> /f: /f corrupted: eno=%s size=%v", method, eno, fi)
+		}
+	}
+	lnTok := lock("/ln")
+	for _, c := range []struct{ src, dst, tok, check string }{
+		{"/ln", "//ln", lnTok, "/ln"},
+		{"/x/sl", "/ln/../sl", "", "/x/sl"},
+	} {
+		if code := do("MOVE", c.src, c.dst, c.tok); code != http.StatusForbidden {
+			t.Fatalf("MOVE %s -> %s: expected 403, got %d", c.src, c.dst, code)
+		}
+		if _, eno := jfs.Lstat(ctx, c.check); eno != 0 {
+			t.Fatalf("MOVE %s -> %s: %s lost: %s", c.src, c.dst, c.check, eno)
+		}
+	}
+
+	// "/ln/../f" is "/x/f", not "/f".
+	if code := do("COPY", "/f", "/ln/../f", fTok); code != http.StatusCreated {
+		t.Fatalf("COPY /f -> /ln/../f: expected 201, got %d", code)
+	}
+	if _, eno := jfs.Stat(ctx, "/x/f"); eno != 0 {
+		t.Fatalf("stat /x/f: %s", eno)
 	}
 }
 
