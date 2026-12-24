@@ -71,8 +71,6 @@ juicefs sync --match-full-path --exclude='**/tmpdir/**' s3://xxx/ s3://xxx
 + `--exclude '/foo/*/bar'` 将排除根目录中名为 `foo` 的目录向下「两层」的目录中名为 `bar` 的文件；
 + `--exclude '/foo/**/bar'` 将排除根目录中名为 `foo` 的目录向下「任意层级」的目录中名为 `bar` 的文件。
 
-当 `--include` 或 `--exclude` 的模式中含有 `=` 时，选项名和模式之间可以用等号或空格分隔。例如，`--exclude='dt=2026/*'` 和 `--exclude 'dt=2026/*'` 都会排除 `dt=2026/save`。
-
 `sync` 命令支持「完整路径过滤」和「逐层过滤」两种模式，这两种模式都支持使用 `--include` 和 `--exclude` 来过滤文件，但是解析的行为并不一样：默认情况下，`sync` 命令使用逐层过滤模式，这种模式的过滤行为无论是理解还是使用都较为复杂，但是基本兼容 rsync 的 `--include/--exclude` 选项，所以只推荐已经习惯了 rsync 过滤行为的用户使用。对于大多数 JuiceFS 用户，推荐通过 `--match-full-path` 选项来使用完整路径过滤模式，他的工作流程更容易理解。
 
 ### 完整路径过滤模式（推荐） <VersionAdd>1.2.0</VersionAdd> {#full-path-filtering-mode}

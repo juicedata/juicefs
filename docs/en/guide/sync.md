@@ -61,8 +61,6 @@ Here are some examples of matching patterns:
 + `--exclude='/foo/*/bar'` excludes `bar` files located two levels under `/foo`, such as `/foo/spam/bar`, but not `/foo/spam/eggs/bar`.
 + `--exclude='/foo/**/bar'` excludes `bar` files at any level under `/foo`.
 
-You can pass `--include` and `--exclude` patterns containing `=` either inline or as a separate argument. For example, `--exclude='dt=2026/*'` and `--exclude 'dt=2026/*'` both exclude `dt=2026/save`.
-
 The `sync` command supports two filtering modes: *full path filtering* and *layer-by-layer filtering*. Both use `--include` and `--exclude` to filter files, but their behaviors are different. By default, `sync` employs the layer-by-layer filtering mode, which is more complicated but resembles rsync's usage. Therefore, it is only recommended for users familiar with rsync. For most people, `--match-full-path` is recommended because it is much easier to understand.
 
 ### Full path filtering (recommended) <VersionAdd>1.2.0</VersionAdd> {#full-path-filtering-mode}
