@@ -15,6 +15,7 @@ slug: /integrations
 - [UniSound](https://www.unisound.com) team participated in the development of [Fluid](https://github.com/fluid-cloudnative/fluid) JuiceFSRuntime cache engine, please refer to [this document](https://github.com/fluid-cloudnative/fluid/blob/master/docs/en/samples/juicefs_runtime.md).
 - [PaddlePaddle](https://github.com/paddlepaddle/paddle) team has integrated JuiceFS into [Paddle Operator](https://github.com/PaddleFlow/paddle-operator), please refer to [the document](https://github.com/PaddleFlow/paddle-operator/blob/sampleset/docs/en/ext-overview.md).
 - Build a distributed [Milvus](https://milvus.io) cluster based on JuiceFS, the Milvus team wrote a [case sharing](https://zilliz.com/blog/building-a-milvus-cluster-based-on-juicefs) and [tutorial](https://tutorials.milvus.io/en-juicefs/index.html?index=..%2F..index#0).
+- [vime](https://github.com/vllm-project/vime), the vLLM project's LLM post-training framework for RL scaling, can persist rollouts with [straw](https://github.com/zhuzilin/straw), a file-system-based queue and packed tensor store whose supported shared file system is JuiceFS. Please refer to [Persistent rollout with straw](https://docs.vllm.ai/projects/vime/en/latest/advanced/straw.html).
 
 ## Big data
 
