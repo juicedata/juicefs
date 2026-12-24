@@ -146,6 +146,7 @@ type engine interface {
 	doSyncVolumeStat(ctx Context, used, inodes int64) error
 
 	scanTrashSlices(Context, trashSliceScan) error
+	scanDelayedSlices(Context, delayedSliceVisitor) error
 	scanPendingSlices(Context, pendingSliceScan) error
 	scanPendingFiles(Context, pendingFileScan) error
 

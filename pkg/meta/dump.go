@@ -27,6 +27,7 @@ import (
 
 	"github.com/goccy/go-json"
 	aclAPI "github.com/juicedata/juicefs/pkg/acl"
+	"github.com/juicedata/juicefs/pkg/meta/pb"
 	"github.com/juicedata/juicefs/pkg/utils"
 )
 
@@ -331,9 +332,46 @@ func (de *DumpedEntry) writeJsonWithOutEntry(bw *bufio.Writer, depth int) error 
 	return nil
 }
 
+// Prefetch at most one batch per worker. The writer receives each result
+// in order, and stopping on a read or write error unblocks all workers.
+func prefetchDumpEntries(entries []*DumpedEntry, threads, batch int, fetch func([]*DumpedEntry) error) (wait func(int) error, stop func()) {
+	workers := min(max(1, threads), (len(entries)+batch-1)/batch)
+	ready := make([]chan error, workers)
+	done := make(chan struct{})
+	var wg sync.WaitGroup
+	for c := range ready {
+		ready[c] = make(chan error)
+		wg.Go(func() {
+			for i := c * batch; i < len(entries); i += workers * batch {
+				err := fetch(entries[i:min(i+batch, len(entries))])
+				select {
+				case ready[c] <- err:
+				case <-done:
+					return
+				}
+				if err != nil {
+					return
+				}
+			}
+		})
+	}
+	wait = func(i int) error {
+		if i%batch != 0 {
+			return nil
+		}
+		return <-ready[(i/batch)%workers]
+	}
+	stop = func() {
+		close(done)
+		wg.Wait()
+	}
+	return wait, stop
+}
+
 type DumpedMeta struct {
 	Setting     Format
-	Counters    *DumpedCounters
+	Counters    *DumpedCounters `json:",omitempty"`
+	CountersV2  *DumpedCounters `json:",omitempty"`
 	Sustained   []*DumpedSustained
 	DelFiles    []*DumpedDelFile
 	Quotas      map[Ino]*DumpedQuota    `json:",omitempty"`
@@ -351,19 +389,63 @@ func (dm *DumpedMeta) validate() error {
 	return nil
 }
 
-func (dm *DumpedMeta) writeJsonWithOutTree(w io.Writer) (*bufio.Writer, error) {
+// Put retained records before the trees. Legacy readers require "Counters";
+// use a distinct key so they cannot silently discard the new array.
+func (m *baseMeta) writeJSONHeader(ctx Context, w io.Writer, dm *DumpedMeta, includeTrash bool) (*bufio.Writer, error) {
 	if dm.FSTree != nil || dm.Trash != nil {
 		return nil, fmt.Errorf("invalid dumped meta")
 	}
-	data, err := json.MarshalIndent(dm, "", jsonIndent)
+	bw := bufio.NewWriterSize(w, jsonWriteSize)
+	started := false
+	if includeTrash {
+		err := m.en.scanDelayedSlices(ctx, func(d *pb.DelayedSlice) error {
+			if err := checkDelayedSlice(d); err != nil {
+				return err
+			}
+			sep := ",\n    "
+			if !started {
+				sep = "{\n  \"DelayedSlices\": [\n    "
+				started = true
+			}
+			data, err := json.Marshal(d)
+			if err != nil {
+				return err
+			}
+			if _, err = bw.WriteString(sep); err != nil {
+				return err
+			}
+			_, err = bw.Write(data)
+			return err
+		})
+		if err != nil {
+			return nil, err
+		}
+	}
+	header := *dm
+	if started {
+		header.CountersV2, header.Counters = header.Counters, nil
+	}
+	data, err := json.MarshalIndent(&header, "", jsonIndent)
 	if err != nil {
 		return nil, err
 	}
-	bw := bufio.NewWriterSize(w, jsonWriteSize)
+	if started {
+		if _, err = bw.WriteString("\n  ],"); err != nil {
+			return nil, err
+		}
+		data = data[1:] // already wrote {
+	}
 	if _, err = bw.Write(append(data[:len(data)-2], ',')); err != nil { // delete \n}
 		return nil, err
 	}
 	return bw, nil
+}
+
+func finishJSONDump(bw *bufio.Writer) error {
+	if _, err := bw.WriteString("\n}\n"); err != nil {
+		return err
+	}
+	return bw.Flush()
 }
 
 // scopeSubdirDump drops quotas that do not belong to a dump of the subtree at
@@ -495,7 +577,15 @@ type chunkKey struct {
 	size uint32
 }
 
-func loadEntries(r io.Reader, load func(*DumpedEntry), addChunk func(*chunkKey)) (dm *DumpedMeta,
+func (cs *DumpedCounters) addSliceRef(ck chunkKey, refs map[chunkKey]int64, addChunk func(*chunkKey)) {
+	refs[ck]++
+	if addChunk != nil && refs[ck] == 1 {
+		addChunk(&ck)
+	}
+	cs.NextChunk = max(cs.NextChunk, int64(ck.id)+1)
+}
+
+func (m *baseMeta) loadEntries(r io.Reader, load func(*DumpedEntry), addChunk func(*chunkKey), addDelayed func(uint64, int64, []byte)) (dm *DumpedMeta,
 	counters *DumpedCounters, parents map[Ino][]Ino, refs map[chunkKey]int64, err error) {
 	logger.Infoln("Loading from file ...")
 	dec := json.NewDecoder(r)
@@ -512,6 +602,8 @@ func loadEntries(r io.Reader, load func(*DumpedEntry), addChunk func(*chunkKey))
 	}
 	parents = make(map[Ino][]Ino)
 	refs = make(map[chunkKey]int64)
+	seenDelayed := make(map[uint64]bool)
+	var extended bool
 	var name json.Token
 	for dec.More() {
 		name, err = dec.Token()
@@ -524,14 +616,50 @@ func loadEntries(r io.Reader, load func(*DumpedEntry), addChunk func(*chunkKey))
 			if err = dec.Decode(&dm.Setting); err == nil {
 				_, err = json.MarshalIndent(dm.Setting, "", "")
 			}
-		case "Counters":
-			if err = dec.Decode(&dm.Counters); err == nil {
+		case "Counters", "CountersV2":
+			if dm.Counters != nil {
+				err = errors.New("duplicate counters")
+				return
+			}
+			extended = name == "CountersV2"
+			if err = dec.Decode(&dm.Counters); err == nil && dm.Counters != nil {
 				bar.SetTotal(dm.Counters.UsedInodes) // TODO
 			}
 		case "Sustained":
 			err = dec.Decode(&dm.Sustained)
 		case "DelFiles":
 			err = dec.Decode(&dm.DelFiles)
+		case "DelayedSlices":
+			var token json.Token
+			if token, err = dec.Token(); err != nil || token != json.Delim('[') {
+				err = fmt.Errorf("invalid DelayedSlices array")
+				return
+			}
+			var ss []Slice
+			for dec.More() {
+				var d pb.DelayedSlice
+				if err = dec.Decode(&d); err != nil {
+					return
+				}
+				if err = checkDelayedSlice(&d); err != nil {
+					return
+				}
+				if seenDelayed[d.Id] {
+					err = fmt.Errorf("duplicate delayed slice %d", d.Id)
+					return
+				}
+				seenDelayed[d.Id] = true
+				counters.NextChunk = max(counters.NextChunk, int64(d.Id)+1)
+				ss = ss[:0]
+				m.decodeDelayedSlices(d.Slices, &ss)
+				for _, s := range ss {
+					counters.addSliceRef(chunkKey{s.Id, s.Size}, refs, addChunk)
+				}
+				addDelayed(d.Id, d.Deleted, d.Slices)
+			}
+			if token, err = dec.Token(); err != nil || token != json.Delim(']') {
+				err = fmt.Errorf("unterminated DelayedSlices array")
+			}
 		case "Quotas":
 			err = dec.Decode(&dm.Quotas)
 		case "UserQuotas":
@@ -550,8 +678,14 @@ func loadEntries(r io.Reader, load func(*DumpedEntry), addChunk func(*chunkKey))
 			return
 		}
 	}
-	_, _ = dec.Token() // }
+	if _, err = dec.Token(); err != nil {
+		return
+	}
 	progress.Done()
+	if extended && len(seenDelayed) == 0 {
+		err = errors.New("missing delayed slices for CountersV2")
+		return
+	}
 
 	if err = dm.validate(); err != nil {
 		return
@@ -617,14 +751,7 @@ func decodeEntry(dec *json.Decoder, parent Ino, cs *DumpedCounters, parents map[
 							s.Id = s.Chunkid
 							s.Chunkid = 0
 						}
-						ck := chunkKey{s.Id, s.Size}
-						refs[ck]++
-						if addChunk != nil && refs[ck] == 1 {
-							addChunk(&ck)
-						}
-						if cs.NextChunk <= int64(s.Id) {
-							cs.NextChunk = int64(s.Id) + 1
-						}
+						cs.addSliceRef(chunkKey{s.Id, s.Size}, refs, addChunk)
 					}
 				}
 			}

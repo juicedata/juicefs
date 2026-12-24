@@ -37,6 +37,7 @@ import (
 type etcdTxn struct {
 	ctx      context.Context
 	kv       etcd.KV
+	scanRev  int64
 	observed map[string]int64
 	buffer   map[string][]byte
 }
@@ -108,6 +109,12 @@ func (tx *etcdTxn) gets(keys ...[]byte) [][]byte {
 }
 
 func (tx *etcdTxn) scan(begin, end []byte, keysOnly bool, handler func(k, v []byte) bool) {
+	if !keysOnly && tx.ctx.Value(snapshotScanKey{}) == true {
+		if err := scanEtcdRange(tx.ctx, tx.kv, begin, end, &tx.scanRev, handler); err != nil {
+			panic(err)
+		}
+		return
+	}
 	opts := []etcd.OpOption{etcd.WithRange(string(end))}
 	if keysOnly {
 		opts = append(opts, etcd.WithKeysOnly())
@@ -223,10 +230,10 @@ func (c *etcdClient) simpleTxn(ctx context.Context, f func(*kvTxn) error, retry 
 
 func (c *etcdClient) txn(ctx context.Context, f func(*kvTxn) error, retry int) (err error) {
 	tx := &etcdTxn{
-		ctx,
-		c.kv,
-		make(map[string]int64),
-		make(map[string][]byte),
+		ctx:      ctx,
+		kv:       c.kv,
+		observed: make(map[string]int64),
+		buffer:   make(map[string][]byte),
 	}
 	defer func() {
 		if r := recover(); r != nil {
@@ -251,39 +258,32 @@ func (c *etcdClient) txn(ctx context.Context, f func(*kvTxn) error, retry int) (
 var conflicted = errors.New("conflicted transaction")
 
 func (c *etcdClient) scan(prefix []byte, handler func(key []byte, value []byte) bool) error {
-	var start = prefix
-	var end = string(nextKey(prefix))
-	resp, err := c.client.Get(context.Background(), "anything")
-	if err != nil {
-		return err
-	}
-	currentRev := resp.Header.Revision
-	var following bool
+	var rev int64
+	return scanEtcdRange(context.Background(), c.kv, prefix, nextKey(prefix), &rev, handler)
+}
+
+func scanEtcdRange(ctx context.Context, kv etcd.KV, begin, end []byte, rev *int64, handler func(k, v []byte) bool) error {
+	start := string(begin)
 	for {
-		resp, err := c.client.Get(context.Background(),
-			string(start),
-			etcd.WithRange(end),
-			etcd.WithLimit(1024),
-			etcd.WithMaxModRev(currentRev),
-			etcd.WithSerializable())
+		resp, err := kv.Get(ctx, start,
+			etcd.WithRange(string(end)), etcd.WithLimit(512), etcd.WithRev(*rev))
 		if err != nil {
-			return fmt.Errorf("get start %v: %s", string(start), err)
+			return fmt.Errorf("get start %q: %w", start, err)
 		}
-		if following && len(resp.Kvs) > 0 {
-			resp.Kvs = resp.Kvs[1:]
-		}
-		if len(resp.Kvs) == 0 {
-			break
+		// MaxModRev would omit keys updated or deleted after the first page.
+		if *rev == 0 {
+			*rev = resp.Header.Revision
 		}
 		for _, kv := range resp.Kvs {
 			if !handler(kv.Key, kv.Value) {
 				return nil
 			}
 		}
-		start = resp.Kvs[len(resp.Kvs)-1].Key
-		following = true
+		if !resp.More || len(resp.Kvs) == 0 {
+			return nil
+		}
+		start = string(resp.Kvs[len(resp.Kvs)-1].Key) + "\x00"
 	}
-	return nil
 }
 
 func (c *etcdClient) reset(prefix []byte) error {

@@ -382,8 +382,53 @@ func (m *kvMeta) dumpDelFiles(ctx Context, opt *DumpOption, ch chan<- *dumpedRes
 	})
 }
 
+// snapshotScanKey requests read-only range scans at one revision.
+type snapshotScanKey struct{}
+
+func (m *kvMeta) scanDelayedSlices(ctx Context, visit delayedSliceVisitor) error {
+	prefix := m.fmtKey("L")
+	var visitErr error
+	handle := func(k, v []byte) bool {
+		if len(k) != 17 {
+			visitErr = fmt.Errorf("invalid delayed slice key length %d", len(k))
+			return false
+		}
+		b := utils.ReadBuffer(k[1:])
+		deleted := int64(b.Get64())
+		visitErr = visit(&pb.DelayedSlice{Id: b.Get64(), Deleted: deleted, Slices: bytes.Clone(v)})
+		return visitErr == nil
+	}
+	if tx, ok := ctx.Value(txSessionKey{}).(*kvTxn); ok {
+		tx.scan(prefix, nextKey(prefix), false, handle)
+		return visitErr
+	}
+	// FoundationDB can replay the callback after a range read fails.
+	begin, end := prefix, nextKey(prefix)
+	return m.client.txn(ctx.WithValue(snapshotScanKey{}, true), func(tx *kvTxn) error {
+		tx.scan(begin, end, false, func(k, v []byte) bool {
+			if !handle(k, v) {
+				return false
+			}
+			begin = nextKey(k)
+			return true
+		})
+		return visitErr
+	}, 0)
+}
+
 func (m *kvMeta) dumpSliceRef(ctx Context, opt *DumpOption, ch chan<- *dumpedResult) error {
-	return m.txn(ctx, func(tx *kvTxn) error {
+	// Cleanup removes L and decrements K atomically. Mixing revisions can
+	// cause cleanup after restore to delete a slice still used by a file.
+	started := false
+	return m.client.txn(ctx.WithValue(snapshotScanKey{}, true), func(tx *kvTxn) error {
+		// A retried transaction cannot retract batches already sent to the writer.
+		if started {
+			return errors.New("cannot replay slice dump at a new revision")
+		}
+		started = true
+		if err := m.dumpDelayedSlices(ctx.WithValue(txSessionKey{}, tx), opt, ch); err != nil {
+			return err
+		}
 		sliceRefs := make([]*pb.SliceRef, 0, kvDumpBatchSize)
 		tx.scan(m.fmtKey("K"), nextKey(m.fmtKey("K")), false, func(k, v []byte) bool {
 			b := utils.FromBuffer([]byte(k[1:])) // "K"
@@ -394,10 +439,13 @@ func (m *kvMeta) dumpSliceRef(ctx Context, opt *DumpOption, ch chan<- *dumpedRes
 			id := b.Get64()
 			size := b.Get32()
 			sliceRefs = append(sliceRefs, &pb.SliceRef{Id: id, Size: size, Refs: parseCounter(v) + 1})
-			return true
+			return ctx.Err() == nil
 		})
+		if err := ctx.Err(); err != nil {
+			return err
+		}
 		return dumpResult(ctx, ch, &dumpedResult{msg: &pb.Batch{SliceRefs: sliceRefs}})
-	})
+	}, 0)
 }
 
 func (m *kvMeta) dumpACL(ctx Context, opt *DumpOption, ch chan<- *dumpedResult) error {
@@ -747,6 +795,10 @@ func (m *kvMeta) LoadMetaV2(ctx Context, r io.Reader, opt *LoadOption) error {
 				m.loadSustained(ctx, task.msg, &pairs)
 			case segTypeDelFile:
 				m.loadDelFiles(ctx, task.msg, &pairs)
+			case segTypeDelayedSlice:
+				for _, d := range task.msg.(*pb.Batch).DelayedSlices {
+					pairs = append(pairs, &pair{m.delSliceKey(d.Deleted, d.Id), d.Slices})
+				}
 			case segTypeSliceRef:
 				m.loadSliceRefs(ctx, task.msg, &pairs)
 			case segTypeAcl:
@@ -756,7 +808,7 @@ func (m *kvMeta) LoadMetaV2(ctx Context, r io.Reader, opt *LoadOption) error {
 			case segTypeStat:
 				m.loadDirStats(ctx, task.msg, &pairs)
 			}
-			if len(pairs) >= maxNum {
+			if len(pairs) >= maxNum || task.typ == segTypeDelayedSlice {
 				if err := m.insertKVs(ctx, pairs, opt.Threads); err != nil {
 					logger.Errorf("insert kvs failed: %v", err)
 					ctx.Cancel()

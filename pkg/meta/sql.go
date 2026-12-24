@@ -5008,46 +5008,18 @@ func (m *dbMeta) dumpDir(s *xorm.Session, inode Ino, tree *DumpedEntry, bw *bufi
 	sort.Slice(entries, func(i, j int) bool { return entries[i].Name < entries[j].Name })
 	_ = tree.writeJsonWithOutEntry(bw, depth)
 
-	ms := make([]sync.Mutex, threads)
-	conds := make([]*sync.Cond, threads)
-	ready := make([]bool, threads)
-	var err error
-	for c := 0; c < threads; c++ {
-		conds[c] = sync.NewCond(&ms[c])
-		if c < len(entries) {
-			go func(c int) {
-				for i := c; i < len(entries) && err == nil; i += threads {
-					e := entries[i]
-					er := m.roTxn(Background(), func(s *xorm.Session) error {
-						return m.dumpEntry(s, e.Attr.Inode, 0, e, showProgress)
-					})
-					ms[c].Lock()
-					ready[c] = true
-					if er != nil {
-						err = er
-					}
-					conds[c].Signal()
-					for ready[c] && err == nil {
-						conds[c].Wait()
-					}
-					ms[c].Unlock()
-				}
-			}(c)
-		}
-	}
-
+	wait, stop := prefetchDumpEntries(entries, threads, 1, func(es []*DumpedEntry) error {
+		e := es[0]
+		return m.roTxn(Background(), func(s *xorm.Session) error {
+			return m.dumpEntry(s, e.Attr.Inode, 0, e, showProgress)
+		})
+	})
+	defer stop()
 	for i, e := range entries {
-		c := i % threads
-		ms[c].Lock()
-		for !ready[c] && err == nil {
-			conds[c].Wait()
-		}
-		ready[c] = false
-		conds[c].Signal()
-		ms[c].Unlock()
-		if err != nil {
+		if err := wait(i); err != nil {
 			return err
 		}
+		var err error
 		if e.Attr.Type == "directory" {
 			err = m.dumpDir(s, e.Attr.Inode, e, bw, depth+2, threads, showProgress)
 		} else {
@@ -5192,7 +5164,8 @@ func (m *dbMeta) DumpMeta(w io.Writer, root Ino, threads int, keepSecret, fast, 
 	defer progress.Done()
 	var tree, trash *DumpedEntry
 	root = m.checkRoot(root)
-	return m.roTxn(Background(), func(s *xorm.Session) error {
+	// Retrying after streaming the header would append a second document.
+	return m.roTxn(Background().WithValue(txMaxRetryKey{}, 1), func(s *xorm.Session) error {
 		var lastChangelog int64
 		var changeLogs []*DumpedChangeLog
 		if m.getFormat().ChangeLog {
@@ -5367,11 +5340,11 @@ func (m *dbMeta) DumpMeta(w io.Writer, root Ino, threads int, keepSecret, fast, 
 			dm.Setting.SessionToken = "removed"
 			logger.Warnf("Session token is removed for the sake of safety")
 		}
-		bw, err := dm.writeJsonWithOutTree(w)
+		useTotal := root == RootInode && !skipTrash
+		bw, err := m.writeJSONHeader(Background().WithValue(txSessionKey{}, s), w, &dm, useTotal)
 		if err != nil {
 			return err
 		}
-		useTotal := root == RootInode && !skipTrash
 		bar := progress.AddCountBar("Dumped entries", 1) // with root
 		if useTotal {
 			totalBean := &counter{Name: "totalInodes"}
@@ -5415,10 +5388,7 @@ func (m *dbMeta) DumpMeta(w io.Writer, root Ino, threads int, keepSecret, fast, 
 				}
 			}
 		}
-		if _, err = bw.WriteString("\n}\n"); err != nil {
-			return err
-		}
-		return bw.Flush()
+		return finishJSONDump(bw)
 	})
 }
 
@@ -5566,10 +5536,17 @@ func (m *dbMeta) LoadMeta(r io.Reader) error {
 	}
 
 	var aclMaxId uint32 = 0
-	dm, counters, parents, refs, err := loadEntries(r,
+	dm, counters, parents, refs, err := m.loadEntries(r,
 		func(e *DumpedEntry) { m.loadEntry(e, chs, &aclMaxId) },
-		func(ck *chunkKey) { chs[3] <- &sliceRef{ck.id, ck.size, 1} })
+		func(ck *chunkKey) { chs[3] <- &sliceRef{ck.id, ck.size, 1} },
+		func(id uint64, deleted int64, slices []byte) {
+			chs[5] <- &delslices{Id: id, Deleted: deleted, Slices: slices}
+		})
 	if err != nil {
+		for _, c := range chs {
+			close(c)
+		}
+		wg.Wait()
 		return err
 	}
 	m.setFormat(&dm.Setting)

@@ -5078,47 +5078,12 @@ func (m *redisMeta) dumpDir(inode Ino, tree *DumpedEntry, bw *bufio.Writer, dept
 		showProgress(int64(len(entries)), 0)
 	}
 
-	var batch = 100
-	ms := make([]sync.Mutex, threads)
-	conds := make([]*sync.Cond, threads)
-	ready := make([]int, threads)
-	for c := 0; c < threads; c++ {
-		conds[c] = sync.NewCond(&ms[c])
-		if c*batch < len(entries) {
-			go func(c int) {
-				for i := c * batch; i < len(entries) && err == nil; i += threads * batch {
-					es := entries[i:]
-					if len(es) > batch {
-						es = es[:batch]
-					}
-					e := m.dumpEntries(es...)
-					ms[c].Lock()
-					ready[c] = len(es)
-					if e != nil {
-						err = e
-					}
-					conds[c].Signal()
-					for ready[c] > 0 && err == nil {
-						conds[c].Wait()
-					}
-					ms[c].Unlock()
-				}
-			}(c)
-		}
-	}
+	wait, stop := prefetchDumpEntries(entries, threads, 100, func(es []*DumpedEntry) error {
+		return m.dumpEntries(es...)
+	})
+	defer stop()
 	for i, e := range entries {
-		b := i / batch
-		c := b % threads
-		ms[c].Lock()
-		for ready[c] == 0 && err == nil {
-			conds[c].Wait()
-		}
-		ready[c]--
-		if ready[c] == 0 {
-			conds[c].Signal()
-		}
-		ms[c].Unlock()
-		if err != nil {
+		if err := wait(i); err != nil {
 			return err
 		}
 		if e.Attr.Type == "directory" {
@@ -5248,14 +5213,14 @@ func (m *redisMeta) DumpMeta(w io.Writer, root Ino, threads int, keepSecret, fas
 		dm.Setting.SessionToken = "removed"
 		logger.Warnf("Session token is removed for the sake of safety")
 	}
-	bw, err := dm.writeJsonWithOutTree(w)
+	useTotal := root == RootInode && !skipTrash
+	bw, err := m.writeJSONHeader(ctx, w, dm, useTotal)
 	if err != nil {
 		return err
 	}
 	progress := utils.NewProgress(false)
 	defer progress.Done()
 	bar := progress.AddCountBar("Dumped entries", 1) // with root
-	useTotal := root == RootInode && !skipTrash
 	if useTotal {
 		bar.SetTotal(dm.Counters.UsedInodes)
 	}
@@ -5299,11 +5264,7 @@ func (m *redisMeta) DumpMeta(w io.Writer, root Ino, threads int, keepSecret, fas
 			return err
 		}
 	}
-	if _, err = bw.WriteString("\n}\n"); err != nil {
-		return err
-	}
-
-	return bw.Flush()
+	return finishJSONDump(bw)
 }
 
 func (m *redisMeta) loadEntry(e *DumpedEntry, p redis.Pipeliner, tryExec func(), aclMaxId *uint32) {
@@ -5423,7 +5384,11 @@ func (m *redisMeta) LoadMeta(r io.Reader) (err error) {
 	}()
 
 	var aclMaxId uint32
-	dm, counters, parents, refs, err := loadEntries(r, func(e *DumpedEntry) { m.loadEntry(e, p, tryExec, &aclMaxId) }, nil)
+	dm, counters, parents, refs, err := m.loadEntries(r, func(e *DumpedEntry) { m.loadEntry(e, p, tryExec, &aclMaxId) }, nil,
+		func(id uint64, deleted int64, slices []byte) {
+			p.HSet(ctx, m.delSlices(), fmt.Sprintf("%d_%d", id, deleted), slices)
+			tryExec()
+		})
 	if err != nil {
 		return err
 	}

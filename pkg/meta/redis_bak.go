@@ -52,6 +52,7 @@ func (m *redisMeta) dump(ctx Context, opt *DumpOption, ch chan<- *dumpedResult) 
 		m.dumpMix, // node, edge, chunk, symlink, xattr, parent
 		m.dumpSustained,
 		m.dumpDelFiles,
+		m.dumpDelayedSlices,
 		m.dumpSliceRef,
 		m.dumpACL,
 		m.dumpQuota,
@@ -273,6 +274,35 @@ func (m *redisMeta) dumpDelFiles(ctx Context, opt *DumpOption, ch chan<- *dumped
 		}
 	}
 	return dumpResult(ctx, ch, &dumpedResult{msg: &pb.Batch{Delfiles: delFiles}})
+}
+
+func (m *redisMeta) scanDelayedSlices(ctx Context, visit delayedSliceVisitor) error {
+	seen := make(map[uint64]int64)
+	return m.hscan(ctx, m.delSlices(), func(fields []string) error {
+		if len(fields)%2 != 0 {
+			return fmt.Errorf("invalid delayed slice HSCAN response")
+		}
+		for i := 0; i < len(fields); i += 2 {
+			key, ts, ok := strings.Cut(fields[i], "_")
+			id, idErr := strconv.ParseUint(key, 10, 64)
+			deleted, tsErr := strconv.ParseInt(ts, 10, 64)
+			if !ok || idErr != nil || tsErr != nil {
+				return fmt.Errorf("invalid delayed slice key %q", fields[i])
+			}
+			// HSCAN can return the same field on multiple pages.
+			if prev, ok := seen[id]; ok {
+				if prev != deleted {
+					return fmt.Errorf("conflicting timestamps for delayed slice %d", id)
+				}
+				continue
+			}
+			seen[id] = deleted
+			if err := visit(&pb.DelayedSlice{Id: id, Deleted: deleted, Slices: []byte(fields[i+1])}); err != nil {
+				return err
+			}
+		}
+		return nil
+	})
 }
 
 func (m *redisMeta) dumpSliceRef(ctx Context, opt *DumpOption, ch chan<- *dumpedResult) error {
@@ -708,6 +738,12 @@ func (m *redisMeta) load(ctx Context, typ int, opt *LoadOption, val proto.Messag
 		return m.loadSustained(ctx, val)
 	case segTypeDelFile:
 		return m.loadDelFiles(ctx, val)
+	case segTypeDelayedSlice:
+		fields := make(map[string]interface{})
+		for _, d := range val.(*pb.Batch).DelayedSlices {
+			fields[fmt.Sprintf("%d_%d", d.Id, d.Deleted)] = d.Slices
+		}
+		return m.rdb.HSet(ctx, m.delSlices(), fields).Err()
 	case segTypeSliceRef:
 		return m.loadSliceRefs(ctx, val)
 	case segTypeAcl:

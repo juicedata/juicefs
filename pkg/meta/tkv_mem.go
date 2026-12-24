@@ -224,12 +224,12 @@ func (c *memKV) set(key string, value []byte) {
 		return
 	}
 	it := c.items.Get(c.temp)
+	// Cloned trees share items, so updates must replace the whole item.
+	ver := 1
 	if it != nil {
-		it.(*kvItem).ver++
-		it.(*kvItem).value = value
-	} else {
-		c.items.ReplaceOrInsert(&kvItem{key: key, ver: 1, value: value})
+		ver += it.(*kvItem).ver
 	}
+	c.items.ReplaceOrInsert(&kvItem{key: key, ver: ver, value: value})
 }
 
 func (c *memKV) simpleTxn(ctx context.Context, f func(*kvTxn) error, retry int) (err error) {
@@ -237,6 +237,12 @@ func (c *memKV) simpleTxn(ctx context.Context, f func(*kvTxn) error, retry int) 
 }
 
 func (c *memKV) txn(ctx context.Context, f func(*kvTxn) error, retry int) error {
+	if ctx.Value(snapshotScanKey{}) == true {
+		c.Lock()
+		snapshot := c.items.Clone()
+		c.Unlock()
+		c = &memKV{items: snapshot, temp: &kvItem{}}
+	}
 	tx := &memTxn{
 		store:    c,
 		observed: make(map[string]int),

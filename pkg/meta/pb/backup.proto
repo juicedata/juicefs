@@ -113,6 +113,7 @@ message Batch {
   repeated ChangeLog changelogs = 14;
   repeated Quota userQuotas = 15;
   repeated Quota groupQuotas = 16;
+  repeated DelayedSlice delayedSlices = 17;
 }
 
 message Footer {
@@ -132,4 +133,11 @@ message Footer {
   uint32 version = 2;
   map<string, SegInfo> infos = 3;
   Engine source = 4;
+}
+
+// Old slice references retained after compaction until trash expiration.
+message DelayedSlice {
+  uint64 id = 1;
+  int64 deleted = 2;
+  bytes slices = 3; // repeated big-endian (uint64 id, uint32 size)
 }

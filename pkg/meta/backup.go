@@ -23,6 +23,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"math"
 	"os"
 
 	"github.com/juicedata/juicefs/pkg/meta/pb"
@@ -55,25 +56,27 @@ const (
 	segTypeQuota
 	segTypeParent // for redis/tkv only
 	segTypeChangeLog
+	segTypeDelayedSlice
 	segTypeMax
 )
 
 var SegType2Name = map[int]string{
-	segTypeFormat:    "format",
-	segTypeCounter:   "counter",
-	segTypeNode:      "node",
-	segTypeEdge:      "edge",
-	segTypeChunk:     "chunk",
-	segTypeSliceRef:  "sliceRef",
-	segTypeSymlink:   "symlink",
-	segTypeSustained: "sustained",
-	segTypeDelFile:   "delFile",
-	segTypeXattr:     "xattr",
-	segTypeAcl:       "acl",
-	segTypeStat:      "stat",
-	segTypeQuota:     "quota",
-	segTypeParent:    "parent",
-	segTypeChangeLog: "changeLog",
+	segTypeFormat:       "format",
+	segTypeCounter:      "counter",
+	segTypeNode:         "node",
+	segTypeEdge:         "edge",
+	segTypeChunk:        "chunk",
+	segTypeSliceRef:     "sliceRef",
+	segTypeSymlink:      "symlink",
+	segTypeSustained:    "sustained",
+	segTypeDelFile:      "delFile",
+	segTypeXattr:        "xattr",
+	segTypeAcl:          "acl",
+	segTypeStat:         "stat",
+	segTypeQuota:        "quota",
+	segTypeParent:       "parent",
+	segTypeChangeLog:    "changeLog",
+	segTypeDelayedSlice: "delayedSlice",
 }
 
 var errBakEOF = fmt.Errorf("reach backup EOF")
@@ -264,7 +267,7 @@ func readJSONBaseline(r io.Reader, format *Format, seen map[uint64]struct{}) (in
 		switch name {
 		case "Setting":
 			err = dec.Decode(format)
-		case "Counters":
+		case "Counters", "CountersV2":
 			var counters DumpedCounters
 			err = dec.Decode(&counters)
 			from = counters.LastChangelog
@@ -476,6 +479,8 @@ func newBakSegment(val proto.Message) *BakSegment {
 			s.typ = uint32(segTypeParent)
 		} else if v.Changelogs != nil {
 			s.typ = uint32(segTypeChangeLog)
+		} else if len(v.DelayedSlices) != 0 {
+			s.typ = uint32(segTypeDelayedSlice)
 		} else {
 			return nil
 		}
@@ -518,6 +523,8 @@ func (s *BakSegment) num() uint64 {
 			return uint64(len(b.Parents))
 		case segTypeChangeLog:
 			return uint64(len(b.Changelogs))
+		case segTypeDelayedSlice:
+			return uint64(len(b.DelayedSlices))
 		}
 		return 0
 	}
@@ -572,8 +579,62 @@ func (s *BakSegment) Unmarshal(r io.Reader) error {
 	if err = proto.Unmarshal(data, msg); err != nil {
 		return fmt.Errorf("failed to unmarshal segment msg %d: %w", s.typ, err)
 	}
+	if s.typ == segTypeDelayedSlice {
+		rows := msg.(*pb.Batch).DelayedSlices
+		if len(rows) == 0 {
+			return fmt.Errorf("empty delayed slice segment")
+		}
+		for _, d := range rows {
+			if err := checkDelayedSlice(d); err != nil {
+				return err
+			}
+		}
+	}
 	s.val = msg
 	return nil
+}
+
+type delayedSliceVisitor func(*pb.DelayedSlice) error
+
+func checkDelayedSlice(d *pb.DelayedSlice) error {
+	if d == nil || d.Id == 0 || d.Id >= math.MaxInt64 || d.Deleted <= 0 || len(d.Slices) == 0 || len(d.Slices)%12 != 0 {
+		return fmt.Errorf("invalid delayed slice record %d", d.GetId())
+	}
+	for b := d.Slices; len(b) > 0; b = b[12:] {
+		id := binary.BigEndian.Uint64(b)
+		if id == 0 || id >= math.MaxInt64 || binary.BigEndian.Uint32(b[8:]) == 0 {
+			return fmt.Errorf("invalid delayed slice reference for %d", d.Id)
+		}
+	}
+	return nil
+}
+
+func (m *baseMeta) dumpDelayedSlices(ctx Context, opt *DumpOption, ch chan<- *dumpedResult) error {
+	var rows []*pb.DelayedSlice
+	var size int
+	flush := func() error {
+		if len(rows) == 0 {
+			return nil
+		}
+		err := dumpResult(ctx, ch, &dumpedResult{msg: &pb.Batch{DelayedSlices: rows}})
+		rows, size = nil, 0
+		return err
+	}
+	err := m.en.scanDelayedSlices(ctx, func(d *pb.DelayedSlice) error {
+		if err := checkDelayedSlice(d); err != nil {
+			return err
+		}
+		rows = append(rows, d)
+		size += len(d.Slices)
+		if len(rows) >= 512 || size >= 1<<20 {
+			return flush()
+		}
+		return ctx.Err()
+	})
+	if err != nil {
+		return err
+	}
+	return flush()
 }
 
 type DumpOption struct {
@@ -675,6 +736,13 @@ func (c *DumpedCounters) updateFromSegment(seg *BakSegment, counters *[]*pb.Coun
 	case segTypeSliceRef:
 		for _, ref := range seg.val.(*pb.Batch).SliceRefs {
 			c.NextChunk = max(c.NextChunk, int64(ref.Id)+1)
+		}
+	case segTypeDelayedSlice:
+		for _, d := range seg.val.(*pb.Batch).DelayedSlices {
+			c.NextChunk = max(c.NextChunk, int64(d.Id)+1)
+			for b := d.Slices; len(b) > 0; b = b[12:] {
+				c.NextChunk = max(c.NextChunk, int64(binary.BigEndian.Uint64(b))+1)
+			}
 		}
 	case segTypeSustained:
 		for _, sustained := range seg.val.(*pb.Batch).Sustained {

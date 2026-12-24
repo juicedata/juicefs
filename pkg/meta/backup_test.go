@@ -18,15 +18,21 @@ package meta
 
 import (
 	"bytes"
+	"context"
 	"encoding/binary"
+	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/juicedata/juicefs/pkg/meta/pb"
+	"github.com/redis/go-redis/v9"
+	"github.com/stretchr/testify/require"
 	"google.golang.org/protobuf/proto"
 )
 
@@ -74,6 +80,296 @@ func TestDumpMetaV2RecordsSource(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestChangelogBaselineWithDelayedSlices(t *testing.T) {
+	m := newBackupTestMeta(t, "badger").(*kvMeta)
+	f := testFormat()
+	f.UUID, f.ChangeLog, f.TrashDays = "baseline", true, 1
+	require.NoError(t, m.Init(f, false))
+	require.NoError(t, m.client.txn(Background(), func(tx *kvTxn) error {
+		tx.set(m.logKey(42), []byte("entry"))
+		tx.set(m.delSliceKey(1, 12), m.encodeDelayedSlice(9, 4096))
+		return nil
+	}, 0))
+
+	// Skipping trash changes the counter key, but not the replay baseline.
+	for _, skipTrash := range []bool{true, false} {
+		var buf bytes.Buffer
+		require.NoError(t, m.DumpMeta(&buf, RootInode, 1, true, false, skipTrash))
+		require.Equal(t, !skipTrash, bytes.Contains(buf.Bytes(), []byte(`"CountersV2"`)))
+		format, from, seen, err := LoadChangelogBaseline(&buf)
+		require.NoError(t, err)
+		require.Equal(t, f.UUID, format.UUID)
+		require.EqualValues(t, 42, from)
+		require.Contains(t, seen, uint64(42))
+	}
+}
+
+func TestDelayedSlicesRoundTrip(t *testing.T) {
+	for _, driver := range []string{"badger", "sqlite3", "redis"} {
+		for _, format := range []string{"binary", "json"} {
+			t.Run(driver+"/"+format, func(t *testing.T) {
+				src := newBackupTestMeta(t, driver)
+				f := testFormat()
+				f.TrashDays, f.BlockSize = 1, 4096
+				require.NoError(t, src.Init(f, false))
+				ctx := Background()
+				var ino Ino
+				require.Zero(t, src.Create(ctx, RootInode, "f", 0644, 0, 0, &ino, &Attr{}))
+				for i := uint32(0); i < 2; i++ {
+					var id uint64
+					require.Zero(t, src.NewSlice(ctx, &id))
+					require.Zero(t, src.Write(ctx, ino, 0, i*4096, Slice{Id: id, Size: 4096, Len: 4096}, time.Now()))
+				}
+				require.Zero(t, src.Close(ctx, ino))
+				// The first old slice is still live through a second inode.
+				var linked Ino
+				require.Zero(t, src.Create(ctx, RootInode, "shared", 0644, 0, 0, &linked, &Attr{}))
+				var copied, length uint64
+				require.Zero(t, src.CopyFileRange(ctx, ino, 0, linked, 0, 4096, 0, &copied, &length))
+				require.EqualValues(t, 4096, copied)
+				require.Zero(t, src.Close(ctx, linked))
+				src.OnMsg(CompactChunk, func(...interface{}) error { return nil })
+				src.getBase().compactChunk(ino, 0, false, true, 0)
+				list := func(m Meta) map[Ino][]Slice {
+					out := make(map[Ino][]Slice)
+					require.Zero(t, m.ScanSlices(ctx, &ScanSlicesOption{}, func(ino Ino, s Slice) error {
+						out[ino] = append(out[ino], s)
+						return nil
+					}))
+					return out
+				}
+				timestamp := func(m Meta) int64 {
+					var deleted int64
+					require.NoError(t, m.getBase().en.scanTrashSlices(ctx, func(ss []Slice, ts int64) (bool, error) {
+						deleted = ts
+						return false, nil
+					}))
+					return deleted
+				}
+				before := list(src)
+				require.Len(t, before[ino], 1)
+				require.Len(t, before[RootInode], 2)
+				require.Equal(t, before[linked][0].Id, before[RootInode][0].Id)
+				deleted := timestamp(src)
+				require.Positive(t, deleted)
+				var buf bytes.Buffer
+				if format == "binary" {
+					require.NoError(t, src.DumpMetaV2(ctx, &buf, &DumpOption{Threads: 1, KeepSecret: true}))
+				} else {
+					require.NoError(t, src.DumpMeta(&buf, RootInode, 1, true, false, true))
+					require.NotContains(t, buf.String(), "DelayedSlices")
+					require.Contains(t, buf.String(), `"Counters":`)
+					buf.Reset()
+					require.NoError(t, src.DumpMeta(&buf, RootInode, 1, true, false, false))
+					// Legacy loaders must fail their mandatory Counters check.
+					var legacy DumpedMeta
+					require.NoError(t, json.Unmarshal(buf.Bytes(), &legacy))
+					require.ErrorContains(t, legacy.validate(), "missing 'Counters'")
+					require.NotNil(t, legacy.CountersV2)
+				}
+
+				dst := newBackupTestMeta(t, driver)
+				if format == "binary" {
+					require.NoError(t, dst.LoadMetaV2(ctx, &buf, &LoadOption{Threads: 2}))
+				} else {
+					require.NoError(t, dst.LoadMeta(&buf))
+				}
+				_, err := dst.Load(true)
+				require.NoError(t, err)
+				after := list(dst)
+				t.Logf("active=%d->%d delayed=%d->%d", len(before[ino]), len(after[ino]), len(before[RootInode]), len(after[RootInode]))
+				require.Equal(t, before, after)
+				require.Equal(t, deleted, timestamp(dst))
+				// Expiring the restored record must never delete the shared slice.
+				var removed []uint64
+				dst.OnMsg(DeleteSlice, func(args ...interface{}) error { removed = append(removed, args[0].(uint64)); return nil })
+				_, err = dst.getBase().en.doCleanupDelayedSlices(ctx, deleted)
+				require.NoError(t, err)
+				require.Empty(t, removed)
+				require.Equal(t, deleted, timestamp(dst))
+				_, err = dst.getBase().en.doCleanupDelayedSlices(ctx, deleted+1)
+				require.NoError(t, err)
+				require.Equal(t, []uint64{before[RootInode][1].Id}, removed)
+				require.Empty(t, list(dst)[RootInode])
+			})
+		}
+	}
+}
+
+type repeatedDelayedScan struct {
+	redis.UniversalClient
+}
+
+func (repeatedDelayedScan) HScan(_ context.Context, _ string, cursor uint64, _ string, _ int64) *redis.ScanCmd {
+	if cursor == 0 {
+		return redis.NewScanCmdResult([]string{"1_10", "a"}, 1, nil)
+	}
+	return redis.NewScanCmdResult([]string{"1_10", "a", "2_20", "b"}, 0, nil)
+}
+
+func TestDelayedRedisRepeatedField(t *testing.T) {
+	m := &redisMeta{rdb: repeatedDelayedScan{}}
+	var ids []uint64
+	require.NoError(t, m.scanDelayedSlices(Background(), func(d *pb.DelayedSlice) error {
+		ids = append(ids, d.Id)
+		return nil
+	}))
+	require.Equal(t, []uint64{1, 2}, ids)
+}
+
+type cleanupAfterScan struct {
+	engine
+	cleanup func() error
+}
+
+func (e cleanupAfterScan) scanDelayedSlices(ctx Context, visit delayedSliceVisitor) error {
+	if err := e.engine.scanDelayedSlices(ctx, visit); err != nil {
+		return err
+	}
+	return e.cleanup()
+}
+
+func TestDelayedSliceSnapshot(t *testing.T) {
+	m := newBackupTestMeta(t, "badger").(*kvMeta)
+	f := testFormat()
+	f.TrashDays = 1
+	require.NoError(t, m.Init(f, false))
+	ctx := Background()
+	// One live reference plus one retained reference. KV stores refs minus one.
+	require.NoError(t, m.client.txn(ctx, func(tx *kvTxn) error {
+		tx.set(m.delSliceKey(1, 12), m.encodeDelayedSlice(9, 4096))
+		tx.set(m.sliceKey(9, 4096), packCounter(1))
+		return nil
+	}, 0))
+	m.en = cleanupAfterScan{m.en, func() error {
+		_, err := m.doCleanupDelayedSlices(ctx, 2)
+		return err
+	}}
+	var buf bytes.Buffer
+	require.NoError(t, m.DumpMetaV2(ctx, &buf, &DumpOption{Threads: 1}))
+	dst := newBackupTestMeta(t, "badger").(*kvMeta)
+	require.NoError(t, dst.LoadMetaV2(Background(), &buf, &LoadOption{Threads: 1}))
+	_, err := dst.Load(true)
+	require.NoError(t, err)
+	refs := func(db *kvMeta) int64 {
+		value, err := db.get(db.sliceKey(9, 4096))
+		require.NoError(t, err)
+		return parseCounter(value) + 1
+	}
+	require.EqualValues(t, 1, refs(m))
+	require.EqualValues(t, 2, refs(dst))
+	n, err := dst.doCleanupDelayedSlices(ctx, 2)
+	require.NoError(t, err)
+	require.Zero(t, n)
+	require.EqualValues(t, 1, refs(dst))
+}
+
+type replayDelayedClient struct{ tkvClient }
+
+func (c replayDelayedClient) txn(ctx context.Context, f func(*kvTxn) error, retry int) error {
+	// Simulate a FoundationDB retry after the visitor received rows.
+	if err := c.tkvClient.txn(ctx, f, retry); err != nil {
+		return err
+	}
+	return c.tkvClient.txn(ctx, f, retry)
+}
+
+func TestDelayedScanReplay(t *testing.T) {
+	m := newBackupTestMeta(t, "badger").(*kvMeta)
+	ctx := Background()
+	require.NoError(t, m.client.txn(ctx, func(tx *kvTxn) error {
+		tx.set(m.delSliceKey(1, 255), m.encodeDelayedSlice(1, 10))
+		tx.set(m.delSliceKey(1, 256), m.encodeDelayedSlice(2, 10))
+		return nil
+	}, 0))
+	scanner := &kvMeta{client: replayDelayedClient{m.client}}
+	var ids []uint64
+	require.NoError(t, scanner.scanDelayedSlices(ctx, func(d *pb.DelayedSlice) error {
+		ids = append(ids, d.Id)
+		return nil
+	}))
+	require.Equal(t, []uint64{255, 256}, ids)
+
+	// Binary output also includes K. Resuming L at another revision is unsafe.
+	m.client = replayDelayedClient{m.client}
+	ch := make(chan *dumpedResult, 4)
+	require.ErrorContains(t, m.dumpSliceRef(ctx, &DumpOption{}, ch), "cannot replay")
+	require.Len(t, ch, 2)
+}
+
+type lockedDumpWriter struct{ calls int }
+
+func (w *lockedDumpWriter) Write(p []byte) (int, error) {
+	w.calls++
+	if w.calls == 1 {
+		return 0, errors.New("database is locked")
+	}
+	return len(p), nil
+}
+
+func TestDelayedSQLNoReplay(t *testing.T) {
+	m := newBackupTestMeta(t, "sqlite3").(*dbMeta)
+	require.NoError(t, m.Init(testFormat(), false))
+	require.NoError(t, m.loadDelayedSlices([]*pb.DelayedSlice{{Id: 12, Deleted: 1, Slices: m.encodeDelayedSlice(9, 4096)}}))
+	w := &lockedDumpWriter{}
+	require.ErrorContains(t, m.DumpMeta(w, RootInode, 1, true, false, false), "database is locked")
+	require.Equal(t, 1, w.calls)
+	calls := 0
+	err := m.scanDelayedSlices(Background().WithValue(txMaxRetryKey{}, 3), func(*pb.DelayedSlice) error {
+		calls++
+		return errors.New("database is locked")
+	})
+	require.ErrorContains(t, err, "database is locked")
+	require.Equal(t, 1, calls)
+}
+
+func TestDelayedSliceValidation(t *testing.T) {
+	m := &baseMeta{}
+	ref := m.encodeDelayedSlice(9, 4096)
+	good := &pb.DelayedSlice{Id: 12, Deleted: 1700000000, Slices: ref}
+	bad := []*pb.DelayedSlice{
+		{Id: 0, Deleted: 1, Slices: ref}, {Id: 12, Deleted: 0, Slices: ref},
+		{Id: 12, Deleted: 1, Slices: ref[:11]}, {Id: 12, Deleted: 1},
+		{Id: 12, Deleted: 1, Slices: m.encodeDelayedSlice(0, 4096)},
+		{Id: 12, Deleted: 1, Slices: m.encodeDelayedSlice(9, 0)},
+	}
+	readJSON := func(rows ...*pb.DelayedSlice) (*DumpedCounters, map[chunkKey]int64, error) {
+		data, err := json.Marshal(rows)
+		require.NoError(t, err)
+		r := bytes.NewBufferString(fmt.Sprintf("{\"Counters\":{},\"DelayedSlices\":%s}", data))
+		_, cs, _, refs, err := m.loadEntries(r, nil, nil, func(uint64, int64, []byte) {})
+		return cs, refs, err
+	}
+	for _, input := range []string{`{"CountersV2":{}}`, `{"Counters":{},"CountersV2":{}}`, `{"Counters":{}`, `{"Counters":null}`} {
+		_, _, _, _, err := m.loadEntries(strings.NewReader(input), nil, nil, nil)
+		require.Error(t, err, input)
+	}
+	for _, d := range bad {
+		var buf bytes.Buffer
+		seg := newBakSegment(&pb.Batch{DelayedSlices: []*pb.DelayedSlice{d}})
+		_, err := seg.Marshal(&buf)
+		require.NoError(t, err)
+		require.Error(t, new(BakSegment).Unmarshal(&buf))
+		_, _, err = readJSON(d)
+		require.Error(t, err)
+	}
+	_, _, err := readJSON(good, good)
+	require.Error(t, err)
+	// Neither the old slice nor the compaction output need be in the live tree.
+	cs, refs, err := readJSON(good)
+	require.NoError(t, err)
+	require.EqualValues(t, 13, cs.NextChunk)
+	require.EqualValues(t, 1, refs[chunkKey{9, 4096}])
+
+	// A retained reference can outlive the inode and its compaction output.
+	seg := newBakSegment(&pb.Batch{DelayedSlices: []*pb.DelayedSlice{
+		good, {Id: 13, Deleted: 1700000000, Slices: m.encodeDelayedSlice(15, 4096)},
+	}})
+	var counters DumpedCounters
+	counters.updateFromSegment(seg, nil)
+	require.EqualValues(t, 16, counters.NextChunk)
 }
 
 func makeCounterBackup(t *testing.T, source pb.Footer_Engine) []byte {
