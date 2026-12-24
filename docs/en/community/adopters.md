@@ -28,7 +28,7 @@ slug: /adopters
 | [Lawrence Berkeley Lab](https://www.lbl.gov) | BioTech, High performance file store |             |
 | [American Museum of Natural History](https://www.amnh.org) | Non-profit, HPC, File sharing |     |
 | [Argonne National Laboratory](https://www.anl.gov) | Non-profit |     |
-| [Texas A&M Unversity](https://www.tamu.edu) | Education |     |
+| [Texas A&M University](https://www.tamu.edu) | Education |     |
 | [Simon Fraser University](https://www.sfu.ca) | Education |     |
 | [University of Canberra](https://www.canberra.edu.au) | Education |     |
 | [PITS Globale Datenrettungsdienste](https://www.pitsdatenrettung.de)  | Data recovery service, File Sharing   |           |
@@ -54,7 +54,7 @@ slug: /adopters
 | [Unisound](https://www.unisound.com)  | AI, Training, Inference   | [Unisound’s HPC Platform accelerates AI model training and development with JuiceFS](https://juicefs.com/en/blog/unisounds-hpc-platform-accelerates-ai-model-training-and-development-with-juicefs)   |
 | [Yimian](https://www.yimian.io)  | Consulting, Data platform   | [Yimian Migrated Hadoop to the Cloud: 2x Storage Capacity & Fewer Ops Costs](https://juicefs.com/en/blog/user-stories/migrating-hadoop-to-cloud-2x-storage-capacity-fewer-ops-costs)  |
 | [Trip.com](https://www.trip.com)   | Internet service, Data platform, File sharing  | [Trip.com’s practice of massive cold data migrating to object storage with JuiceFS](https://juicefs.com/en/blog/user-stories/a-practice-of-massive-cold-data-migrating-to-oss-with-juicefs), [JuiceFS at Trip.com: Managing 10 PB of Data for Stable and Cost-Effective LLM Storage](https://juicefs.com/en/blog/user-stories/large-language-model-artificial-intelligence-storage-cost-effective)   |
-| [Beike](https://ke.com)  | Internet service, AI pipline   | [Beike Loads AI Models 20x Faster with Hybrid Cloud Storage](https://juicefs.com/en/blog/user-stories/ai-model-accelerate)    |
+| [Beike](https://ke.com)  | Internet service, AI pipeline   | [Beike Loads AI Models 20x Faster with Hybrid Cloud Storage](https://juicefs.com/en/blog/user-stories/ai-model-accelerate)    |
 | [Baidu](https://ir.baidu.com/company-overview)  | Internet Service    |             |
 | [Tongcheng Travel](https://www.tongchengir.com)  | Internet service, File sharing    | [Tongcheng Travel Chose JuiceFS over CephFS to Manage Hundreds of Millions of Files](https://juicefs.com/en/blog/user-stories/juicefs-vs-cephfs-distributed-file-system-artificial-intelligence-storage)          |
 | [Skyplatanus](https://www.kuaidianyuedu.com)  | Internet service, AI, File sharing |              |
