@@ -1998,6 +1998,7 @@ func TestShouldRetry(t *testing.T) {
 		want bool
 	}{
 		{nil, false},
+		{context.Canceled, false},
 		{utils.ErrSkipped, false},
 		{utils.ErrExtlink, false},
 		{utils.ErrUnsafeKey, false},
@@ -2016,6 +2017,7 @@ func TestShouldRetry(t *testing.T) {
 		{syscall.EBUSY, true},
 		{syscall.ETIMEDOUT, true},
 		{syscall.EIO, true},
+		{context.DeadlineExceeded, true},
 		{io.EOF, true},
 		{io.ErrUnexpectedEOF, true},
 		{errors.New("unknown"), true},

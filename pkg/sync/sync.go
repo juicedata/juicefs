@@ -171,7 +171,7 @@ var bufPool = sync.Pool{
 }
 
 func shouldRetry(err error) bool {
-	if err == nil || errors.Is(err, utils.ErrSkipped) || errors.Is(err, utils.ErrExtlink) || errors.Is(err, utils.ErrUnsafeKey) {
+	if err == nil || errors.Is(err, context.Canceled) || errors.Is(err, utils.ErrSkipped) || errors.Is(err, utils.ErrExtlink) || errors.Is(err, utils.ErrUnsafeKey) {
 		return false
 	}
 
@@ -200,7 +200,9 @@ func try(n int, f func() error) (err error) {
 			return
 		}
 		logger.Debugf("Try %d failed: %s", i+1, err)
-		time.Sleep(time.Second * time.Duration(i*i))
+		if i+1 < n {
+			time.Sleep(time.Second * time.Duration(i*i))
+		}
 	}
 	return
 }
