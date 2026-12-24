@@ -155,6 +155,16 @@ func worker(ctx context.Context, tasks chan object.Object, src, dst object.Objec
 				break
 			}
 			obj = withoutSize(obj)
+			if obj.Size() < 0 {
+				if o, err := src.Head(ctx, key); err == nil {
+					obj = o
+				} else if !(config.Links && obj.IsSymlink()) {
+					logger.Errorf("Failed to head %s from %s: %s", key, src, err)
+					failed.Increment()
+					taskErr = err
+					break
+				}
+			}
 			if equal, err := checkSum(src, dst, key, nil, obj, config); err != nil {
 				failed.Increment()
 				taskErr = err

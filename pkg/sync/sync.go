@@ -120,6 +120,27 @@ func withoutSize(o object.Object) object.Object {
 	return o
 }
 
+func marshalObject(o object.Object) map[string]interface{} {
+	nsize := o.Size()
+	o = withoutSize(o)
+	m := object.MarshalObject(o)
+	if nsize != o.Size() {
+		m["nsize"] = nsize
+	}
+	return m
+}
+
+func unmarshalObject(m map[string]interface{}) object.Object {
+	obj := object.UnmarshalObject(m)
+	if obj == nil {
+		return nil
+	}
+	if nsize, ok := m["nsize"].(float64); ok {
+		obj = withSize(obj, int64(nsize))
+	}
+	return obj
+}
+
 var (
 	handled                 *utils.Bar
 	pending                 *utils.Bar

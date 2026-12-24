@@ -18,6 +18,8 @@ package sync
 
 import (
 	"bytes"
+	"encoding/json"
+	"io"
 	"math"
 	"os"
 	"reflect"
@@ -682,4 +684,213 @@ func TestCheckpointPlacedAtParentForFileDst(t *testing.T) {
 	if _, err := base.Head(ctx, wrongBaseKey); err == nil {
 		t.Errorf("checkpoint should NOT exist at wrong path %q", wrongBaseKey)
 	}
+}
+
+func TestCheckpointSaveAndLoadWithSizeMarkers(t *testing.T) {
+	src, _ := object.CreateStorage("mem", "marker-src", "", "", "")
+	dst, _ := object.CreateStorage("mem", "marker-dst", "", "", "")
+
+	mgr := NewCheckpointManager(src, dst, nil)
+	ckpt := &Checkpoint{
+		PrefixState: map[string]*PrefixState{
+			"": {
+				ListDone: true,
+				PendingKeys: map[string]object.Object{
+					"check": withSize(&obj{key: "check", size: 4096}, markChecksum),
+					"perms": withSize(&file{obj{key: "perms", size: 512, isSymlink: true}}, markCopyPerms),
+				},
+				FailedKeys: map[string]object.Object{
+					"del-src": withSize(&obj{key: "del-src", size: 128}, markDeleteSrc),
+					"del-dst": withSize(&obj{key: "del-dst", size: 256}, markDeleteDst),
+				},
+			},
+		},
+	}
+
+	if err := mgr.Save(ckpt); err != nil {
+		t.Fatalf("save checkpoint: %v", err)
+	}
+
+	loaded, err := NewCheckpointManager(src, dst, nil).Load()
+	if err != nil {
+		t.Fatalf("load checkpoint: %v", err)
+	}
+	state := loaded.PrefixState[""]
+	if state == nil {
+		t.Fatalf("missing root prefix state")
+	}
+
+	checkMarker := func(name string, got object.Object, wantMarker, wantSize int64) {
+		t.Helper()
+		if got == nil {
+			t.Fatalf("%s: missing restored object", name)
+		}
+		if got.Size() != wantMarker {
+			t.Fatalf("%s: marker size = %d, want %d", name, got.Size(), wantMarker)
+		}
+		if baseSize := withoutSize(got).Size(); baseSize != wantSize {
+			t.Fatalf("%s: underlying size = %d, want %d", name, baseSize, wantSize)
+		}
+	}
+
+	checkMarker("check", state.PendingKeys["check"], markChecksum, 4096)
+	checkMarker("perms", state.PendingKeys["perms"], markCopyPerms, 512)
+	if f, ok := withoutSize(state.PendingKeys["perms"]).(object.File); !ok || !f.IsSymlink() {
+		t.Fatalf("perms: expected underlying object.File symlink, got %T (isSymlink=%v)", withoutSize(state.PendingKeys["perms"]), state.PendingKeys["perms"].IsSymlink())
+	}
+	checkMarker("del-src", state.FailedKeys["del-src"], markDeleteSrc, 128)
+	checkMarker("del-dst", state.FailedKeys["del-dst"], markDeleteDst, 256)
+}
+
+func readObjectBytes(t *testing.T, store object.ObjectStorage, key string) []byte {
+	t.Helper()
+	r, err := store.Get(ctx, key, 0, -1)
+	if err != nil {
+		t.Fatalf("get %s: %v", key, err)
+	}
+	defer r.Close()
+	data, err := io.ReadAll(r)
+	if err != nil {
+		t.Fatalf("read %s: %v", key, err)
+	}
+	return data
+}
+
+func TestCheckpointResumeCheckAll(t *testing.T) {
+	const fileSize = 1024
+	srcDiffContent := bytes.Repeat([]byte("A"), fileSize)
+	dstDiffContent := bytes.Repeat([]byte("B"), fileSize)
+	sameContent := bytes.Repeat([]byte("C"), fileSize)
+
+	t.Run("preserve_real_size", func(t *testing.T) {
+		src, _ := object.CreateStorage("mem", "checkall-ckpt-src", "", "", "")
+		dst, _ := object.CreateStorage("mem", "checkall-ckpt-dst", "", "", "")
+
+		if err := src.Put(ctx, "diff.bin", bytes.NewReader(srcDiffContent)); err != nil {
+			t.Fatalf("put src diff.bin: %v", err)
+		}
+		if err := dst.Put(ctx, "diff.bin", bytes.NewReader(dstDiffContent)); err != nil {
+			t.Fatalf("put dst diff.bin: %v", err)
+		}
+		if err := src.Put(ctx, "same.bin", bytes.NewReader(sameContent)); err != nil {
+			t.Fatalf("put src same.bin: %v", err)
+		}
+		if err := dst.Put(ctx, "same.bin", bytes.NewReader(sameContent)); err != nil {
+			t.Fatalf("put dst same.bin: %v", err)
+		}
+
+		srcDiff, err := src.Head(ctx, "diff.bin")
+		if err != nil {
+			t.Fatalf("head src diff.bin: %v", err)
+		}
+		srcSame, err := src.Head(ctx, "same.bin")
+		if err != nil {
+			t.Fatalf("head src same.bin: %v", err)
+		}
+
+		config := newTestConfig()
+		config.Update = false
+		config.CheckAll = true
+		config.Threads = 1
+
+		mgr := NewCheckpointManager(src, dst, config)
+		ckpt := &Checkpoint{
+			PrefixState: map[string]*PrefixState{
+				"": {
+					ListDone:      true,
+					LastListedKey: "same.bin",
+					PendingKeys: map[string]object.Object{
+						"diff.bin": withSize(srcDiff, markChecksum),
+					},
+					FailedKeys: map[string]object.Object{
+						"same.bin": withSize(srcSame, markChecksum),
+					},
+				},
+			},
+			Config: config,
+		}
+		if err := mgr.Save(ckpt); err != nil {
+			t.Fatalf("save checkpoint: %v", err)
+		}
+
+		if err := Sync(ctx, src, dst, config); err != nil {
+			t.Fatalf("Sync: %v", err)
+		}
+
+		if got := readObjectBytes(t, dst, "diff.bin"); !bytes.Equal(got, srcDiffContent) {
+			t.Fatalf("diff.bin was not overwritten on check-all checkpoint resume")
+		}
+		if got := readObjectBytes(t, dst, "same.bin"); !bytes.Equal(got, sameContent) {
+			t.Fatalf("same.bin content mismatch")
+		}
+		if copied.Current() != 1 || copiedBytes.Current() != fileSize {
+			t.Fatalf("unexpected copied stats: count=%d bytes=%d", copied.Current(), copiedBytes.Current())
+		}
+		if skipped.Current() != 1 || skippedBytes.Current() != fileSize {
+			t.Fatalf("unexpected skipped stats: count=%d bytes=%d", skipped.Current(), skippedBytes.Current())
+		}
+		// 1 check for same.bin + 1 check for diff.bin + 1 post-copy check for diff.bin
+		if checked.Current() != 3 || checkedBytes.Current() != 3*fileSize {
+			t.Fatalf("unexpected checked stats: count=%d bytes=%d", checked.Current(), checkedBytes.Current())
+		}
+	})
+
+	t.Run("legacy_checkpoint_without_nsize", func(t *testing.T) {
+		src, _ := object.CreateStorage("mem", "checkall-legacy-src", "", "", "")
+		dst, _ := object.CreateStorage("mem", "checkall-legacy-dst", "", "", "")
+
+		if err := src.Put(ctx, "diff.bin", bytes.NewReader(srcDiffContent)); err != nil {
+			t.Fatalf("put src diff.bin: %v", err)
+		}
+		if err := dst.Put(ctx, "diff.bin", bytes.NewReader(dstDiffContent)); err != nil {
+			t.Fatalf("put dst diff.bin: %v", err)
+		}
+
+		config := newTestConfig()
+		config.Update = false
+		config.CheckAll = true
+		config.Threads = 1
+
+		// Simulate a checkpoint saved before real size was preserved alongside markChecksum.
+		mgr := NewCheckpointManager(src, dst, config)
+		legacy := map[string]interface{}{
+			"prefix_state": map[string]interface{}{
+				"": map[string]interface{}{
+					"list_done":       true,
+					"last_listed_key": "diff.bin",
+					"list_depth":      0,
+					"pending_keys": map[string]interface{}{
+						"diff.bin": map[string]interface{}{
+							"key":   "diff.bin",
+							"size":  markChecksum,
+							"mtime": "0",
+							"isdir": false,
+						},
+					},
+					"failed_keys": map[string]interface{}{},
+				},
+			},
+			"config":     config,
+			"stats":      CheckpointStats{},
+			"updated_at": time.Now(),
+		}
+		raw, err := json.Marshal(legacy)
+		if err != nil {
+			t.Fatalf("marshal legacy checkpoint: %v", err)
+		}
+		if err := dst.Put(ctx, mgr.checkpointKey, bytes.NewReader(raw)); err != nil {
+			t.Fatalf("put legacy checkpoint: %v", err)
+		}
+
+		if err := Sync(ctx, src, dst, config); err != nil {
+			t.Fatalf("Sync: %v", err)
+		}
+
+		if got := readObjectBytes(t, dst, "diff.bin"); !bytes.Equal(got, srcDiffContent) {
+			t.Fatalf("diff.bin was not overwritten on legacy check-all checkpoint resume")
+		}
+		if checked.Current() != 2 || checkedBytes.Current() != 2*fileSize {
+			t.Fatalf("unexpected checked stats: count=%d bytes=%d", checked.Current(), checkedBytes.Current())
+		}
+	})
 }

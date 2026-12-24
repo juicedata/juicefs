@@ -589,12 +589,7 @@ func marshalObjects(objs []object.Object) ([]byte, error) {
 	for _, o := range objs {
 		cp := multipartCheckpoint(o)
 		o = withoutMultipart(o)
-		nsize := o.Size()
-		o = withoutSize(o)
-		obj := object.MarshalObject(o)
-		if nsize != o.Size() {
-			obj["nsize"] = nsize
-		}
+		obj := marshalObject(o)
 		if cp != nil {
 			obj["multipart_checkpoint"] = cp
 		}
@@ -611,10 +606,7 @@ func unmarshalObjects(d []byte) ([]object.Object, error) {
 	}
 	var objs []object.Object
 	for _, m := range arr {
-		obj := object.UnmarshalObject(m)
-		if nsize, ok := m["nsize"]; ok {
-			obj = withSize(obj, int64(nsize.(float64)))
-		}
+		obj := unmarshalObject(m)
 		if cpRaw, ok := m["multipart_checkpoint"]; ok {
 			cpBytes, err := json.Marshal(cpRaw)
 			if err == nil {
