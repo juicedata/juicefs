@@ -20,6 +20,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"net"
 	"os"
 	"sort"
 	"strings"
@@ -170,14 +171,20 @@ var bufPool = sync.Pool{
 }
 
 func shouldRetry(err error) bool {
-	if err == nil || errors.Is(err, utils.ErrSkipped) || errors.Is(err, utils.ErrExtlink) || errors.Is(err, utils.ErrUnsafeKey) {
+	if err == nil || errors.Is(err, context.Canceled) || errors.Is(err, utils.ErrSkipped) || errors.Is(err, utils.ErrExtlink) || errors.Is(err, utils.ErrUnsafeKey) {
 		return false
+	}
+
+	var opErr *net.OpError
+	if errors.As(err, &opErr) {
+		return true
 	}
 
 	var eno syscall.Errno
 	if errors.As(err, &eno) {
 		switch eno {
-		case syscall.EAGAIN, syscall.EINTR, syscall.EBUSY, syscall.ETIMEDOUT, syscall.EIO:
+		case syscall.EAGAIN, syscall.EINTR, syscall.EBUSY, syscall.ETIMEDOUT, syscall.EIO,
+			syscall.ECONNRESET, syscall.ECONNREFUSED, syscall.ECONNABORTED, syscall.EPIPE:
 			return true
 		default:
 			return false
@@ -193,7 +200,9 @@ func try(n int, f func() error) (err error) {
 			return
 		}
 		logger.Debugf("Try %d failed: %s", i+1, err)
-		time.Sleep(time.Second * time.Duration(i*i))
+		if i+1 < n {
+			time.Sleep(time.Second * time.Duration(i*i))
+		}
 	}
 	return
 }
