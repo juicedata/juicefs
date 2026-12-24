@@ -18,10 +18,12 @@ package sync
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"net/http"
+	"net/http/httptest"
 	_ "net/http/pprof"
 	"os"
 	"os/user"
@@ -111,6 +113,99 @@ func TestCluster(t *testing.T) {
 	http.DefaultClient.CloseIdleConnections()
 	if _, err := httpRequest("http://"+addr+"/stats", nil); !errors.Is(err, syscall.ECONNREFUSED) {
 		t.Fatalf("manager should refuse stats after stopped, got %v", err)
+	}
+}
+
+func TestClusterStatsCountCompletedTasks(t *testing.T) {
+	for _, inProgress := range []bool{false, true} {
+		t.Run(fmt.Sprintf("inProgress=%t", inProgress), func(t *testing.T) {
+			reset := func() {
+				p := utils.NewProgress(true)
+				handled = p.AddCountBar("Scanned objects", 3)
+				copied = p.AddCountSpinner("Copied objects")
+				copiedBytes = p.AddByteSpinner("Copied bytes")
+				skipped = p.AddCountSpinner("Skipped objects")
+				skippedBytes = p.AddByteSpinner("Skipped bytes")
+				deleted = p.AddCountSpinner("Deleted objects")
+				failed = p.AddCountSpinner("Failed objects")
+				checked, checkedBytes = nil, nil
+				totalHandled.Store(0)
+			}
+			reset()
+			var want int64
+			if inProgress {
+				// A copy can finish before the task's source deletion completes.
+				copied.Increment()
+			} else {
+				src, err := object.CreateStorage("mem", t.Name()+"-src", "", "", "")
+				if err != nil {
+					t.Fatal(err)
+				}
+				dst, err := object.CreateStorage("mem", t.Name()+"-dst", "", "", "")
+				if err != nil {
+					t.Fatal(err)
+				}
+				tasks := make(chan object.Object, 2)
+				for _, key := range []string{"one", "two"} {
+					if err := src.Put(ctx, key, bytes.NewReader([]byte(key))); err != nil {
+						t.Fatal(err)
+					}
+					o, err := src.Head(ctx, key)
+					if err != nil {
+						t.Fatal(err)
+					}
+					tasks <- o
+				}
+				close(tasks)
+				config := newTestConfig()
+				config.EnableCheckpoint = false
+				config.DeleteSrcAfter = true
+				worker(ctx, tasks, src, dst, config, nil, nil)
+				if copied.Current() != 2 || deleted.Current() != 2 || handled.Current() != 2 {
+					t.Fatalf("unexpected worker counts: copied=%d deleted=%d handled=%d", copied.Current(), deleted.Current(), handled.Current())
+				}
+				want = 2
+			}
+			payloads := make(chan []byte, 3)
+			var reports int32
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				payload, err := io.ReadAll(r.Body)
+				if err != nil {
+					t.Error(err)
+				}
+				payloads <- payload
+				if atomic.AddInt32(&reports, 1) == 1 {
+					_, _ = w.Write([]byte("retry"))
+				} else {
+					_, _ = w.Write([]byte("OK"))
+				}
+			}))
+			t.Cleanup(srv.Close)
+			// Retain rejected work; don't resend it after acknowledgment.
+			for i := 0; i < 3; i++ {
+				sendStats(strings.TrimPrefix(srv.URL, "http://"), nil)
+			}
+			<-payloads // Rejected by the manager.
+			var report Stat
+			if err := json.Unmarshal(<-payloads, &report); err != nil {
+				t.Fatal(err)
+			}
+			reset()
+			updateStats(&report)
+			if got := handled.Current(); got != want {
+				t.Fatalf("manager handled %d tasks, want %d", got, want)
+			}
+			if err := json.Unmarshal(<-payloads, &report); err != nil {
+				t.Fatal(err)
+			}
+			updateStats(&report)
+			if got := handled.Current(); got != want {
+				t.Fatalf("acknowledged tasks counted again: got %d, want %d", got, want)
+			}
+			if handled.Current() >= handled.GetTotal() {
+				t.Fatal("unfinished tasks must not appear complete")
+			}
+		})
 	}
 }
 

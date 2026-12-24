@@ -45,6 +45,7 @@ import (
 
 // Stat has the counters to represent the progress.
 type Stat struct {
+	Handled          *int64                           `json:"handled,omitempty"` // completed tasks, not individual operations
 	Copied           int64                            // the number of copied files
 	CopiedBytes      int64                            // total amount of copied data in bytes
 	Checked          int64                            // the number of checked files
@@ -86,7 +87,12 @@ func updateStats(r *Stat) {
 	if failed != nil {
 		failed.IncrInt64(r.Failed)
 	}
-	handled.IncrInt64(r.Copied + r.Deleted + r.Skipped + r.Failed)
+	if r.Handled != nil {
+		handled.IncrInt64(*r.Handled)
+	} else {
+		// Older workers do not report completed tasks separately.
+		handled.IncrInt64(r.Copied + r.Deleted + r.Skipped + r.Failed)
+	}
 }
 
 func httpRequest(url string, body []byte) (ans []byte, err error) {
@@ -108,6 +114,10 @@ func httpRequest(url string, body []byte) (ans []byte, err error) {
 }
 
 var sendStatMu sync.Mutex
+var sentHandled struct {
+	bar   *utils.Bar
+	count int64
+}
 
 func getMultipartUploads(uploads *workerMultipartUploads) map[string]*multipartUploadState {
 	if uploads == nil {
@@ -180,6 +190,12 @@ func sendStats(addr string, multipartUploads *workerMultipartUploads) {
 	sendStatMu.Lock()
 	defer sendStatMu.Unlock()
 	var r Stat
+	if sentHandled.bar != handled {
+		sentHandled.bar, sentHandled.count = handled, 0
+	}
+	// Keep local progress cumulative while reporting only unacknowledged tasks.
+	nHandled := handled.Current() - sentHandled.count
+	r.Handled = &nHandled
 	r.Skipped = skipped.Current()
 	r.SkippedBytes = skippedBytes.Current()
 	r.Copied = copied.Current()
@@ -221,6 +237,7 @@ func sendStats(addr string, multipartUploads *workerMultipartUploads) {
 		}
 		logger.Errorf("update stats: %s %s", string(ans), err)
 	} else {
+		sentHandled.count += nHandled
 		skipped.IncrInt64(-r.Skipped)
 		skippedBytes.IncrInt64(-r.SkippedBytes)
 		copied.IncrInt64(-r.Copied)
