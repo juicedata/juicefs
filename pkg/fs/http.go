@@ -409,13 +409,29 @@ func newWebdavHandler(fs *FileSystem, config WebdavConfig) http.Handler {
 	return mux
 }
 
+// Validate rejects half-configured auth or TLS, which would otherwise start
+// the server without auth or over plain HTTP.
+func (c WebdavConfig) Validate() error {
+	if (c.Username == "") != (c.Password == "") {
+		return errors.New("WEBDAV_USER and WEBDAV_PASSWORD must be set together")
+	}
+	if (c.CertFile == "") != (c.KeyFile == "") {
+		return errors.New("--cert-file and --key-file must be set together")
+	}
+	return nil
+}
+
 func StartHTTPServer(fs *FileSystem, config WebdavConfig) {
+	if err := config.Validate(); err != nil {
+		logger.Fatalf("Invalid WebDAV config: %s", err)
+	}
 	handler := newWebdavHandler(fs, config)
-	logger.Infof("WebDAV listening on %s", config.Addr)
 	var err error
-	if config.CertFile != "" && config.KeyFile != "" {
+	if config.CertFile != "" {
+		logger.Infof("WebDAV listening on https://%s (auth: %t)", config.Addr, config.Username != "")
 		err = http.ListenAndServeTLS(config.Addr, config.CertFile, config.KeyFile, handler)
 	} else {
+		logger.Infof("WebDAV listening on http://%s (auth: %t)", config.Addr, config.Username != "")
 		err = http.ListenAndServe(config.Addr, handler)
 	}
 	if err != nil {

@@ -556,3 +556,27 @@ func TestWebdavDisallowList(t *testing.T) {
 		t.Fatalf("COPY /dir (Depth=0) copied child: stat=%s", errno)
 	}
 }
+
+func TestWebdavConfigValidate(t *testing.T) {
+	cases := []struct {
+		name    string
+		config  WebdavConfig
+		wantErr bool
+	}{
+		{"empty", WebdavConfig{}, false},
+		{"auth", WebdavConfig{Username: "user", Password: "pass"}, false},
+		{"tls", WebdavConfig{CertFile: "cert.pem", KeyFile: "key.pem"}, false},
+		{"user only", WebdavConfig{Username: "user"}, true},
+		{"password only", WebdavConfig{Password: "pass"}, true},
+		{"cert only", WebdavConfig{CertFile: "cert.pem"}, true},
+		{"key only", WebdavConfig{KeyFile: "key.pem"}, true},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			err := tc.config.Validate()
+			if (err != nil) != tc.wantErr {
+				t.Fatalf("Validate() = %v, wantErr %v", err, tc.wantErr)
+			}
+		})
+	}
+}
