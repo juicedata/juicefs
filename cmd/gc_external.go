@@ -67,7 +67,7 @@ func gcExternalSort(
 
 	eg.Go(func() error {
 		defer stats.scanned.Done()
-		if err := scanGcObjectRecords(sortCtx, blobWithPrefix, objSorter.Input(), threads, chunkConf.HashPrefix, maxMtime, stats.prefixes, stats.scanned, stats.skipped); err != nil {
+		if err := scanGcObjectRecords(sortCtx, blobWithPrefix, objSorter.Input(), threads, chunkConf.HashPrefix, maxMtime, stats.prefixes, stats.scanned, stats.skipped, stats.skipPrefix); err != nil {
 			return errors.Errorf("produce object records: %s", err)
 		}
 		objSorter.CloseInput()
@@ -151,8 +151,8 @@ func scanGcMetaRecords(c meta.Context, m meta.Meta, output chan<- gcMetaRecord, 
 	return nil
 }
 
-func scanGcObjectRecords(ctx context.Context, blob object.ObjectStorage, output chan<- gcObjectRecord, threads int, hashPrefix bool, maxMtime time.Time, prefixSpin, objScanSpin *utils.Bar, skipped *utils.DoubleSpinner) error {
-	return scanGcChunkObjects(ctx, blob, threads, hashPrefix, prefixSpin, func(obj object.Object) error {
+func scanGcObjectRecords(ctx context.Context, blob object.ObjectStorage, output chan<- gcObjectRecord, threads int, hashPrefix bool, maxMtime time.Time, prefixSpin, objScanSpin *utils.Bar, skipped *utils.DoubleSpinner, onSkip func()) error {
+	return scanGcChunkObjects(ctx, blob, threads, hashPrefix, prefixSpin, onSkip, func(obj object.Object) error {
 		select {
 		case <-ctx.Done():
 			return ctx.Err()

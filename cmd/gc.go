@@ -22,6 +22,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/juicedata/juicefs/pkg/chunk"
@@ -285,7 +286,7 @@ func gcInMemory(
 	listErr := make(chan error, 1)
 	go func() {
 		defer close(objs)
-		listErr <- scanGcChunkObjects(c, blob, max(threads, 1), chunkConf.HashPrefix, stats.prefixes, func(obj object.Object) error {
+		listErr <- scanGcChunkObjects(c, blob, max(threads, 1), chunkConf.HashPrefix, stats.prefixes, stats.skipPrefix, func(obj object.Object) error {
 			select {
 			case objs <- obj:
 				return nil
@@ -383,6 +384,8 @@ type gcStats struct {
 	compacted     *utils.DoubleSpinner
 	leaked        *utils.DoubleSpinner
 	skipped       *utils.DoubleSpinner
+
+	skippedPrefixes atomic.Int64
 }
 
 func newGcStats(progress *utils.Progress, external bool, deletedSlices *utils.Bar, cleanedFiles *utils.DoubleSpinner) *gcStats {
@@ -445,6 +448,10 @@ func (s *gcStats) addLeaked(size int64) {
 	s.leaked.IncrInt64(size)
 }
 
+func (s *gcStats) skipPrefix() {
+	s.skippedPrefixes.Add(1)
+}
+
 func startGcObjectDeleters(ctx context.Context, blob object.ObjectStorage, threads int, enabled bool) (chan string, func()) {
 	if !enabled {
 		return nil, func() {}
@@ -478,6 +485,9 @@ func (s *gcStats) finish(delFlag, compact bool) {
 	leakedCount, _ := s.leaked.Current()
 	s.progress.Done()
 	s.logSummary()
+	if n := s.skippedPrefixes.Load(); n > 0 {
+		logger.Warnf("scan is incomplete: skipped %d prefixes because of permission errors, objects under them were not checked", n)
+	}
 	if leakedCount > 0 && !delFlag {
 		logger.Infof("Please add `--delete` to clean leaked objects")
 	}
@@ -485,7 +495,7 @@ func (s *gcStats) finish(delFlag, compact bool) {
 
 const gcObjectListBatch = 10000
 
-func scanGcChunkObjects(ctx context.Context, blob object.ObjectStorage, threads int, hashPrefix bool, prefixSpin *utils.Bar, handle func(object.Object) error) error {
+func scanGcChunkObjects(ctx context.Context, blob object.ObjectStorage, threads int, hashPrefix bool, prefixSpin *utils.Bar, onSkip func(), handle func(object.Object) error) error {
 	defer prefixSpin.Done()
 	// Each object is checked on its own, so keys may come in any order.
 	ctx = object.WithUnorderedList(ctx)
@@ -497,7 +507,7 @@ func scanGcChunkObjects(ctx context.Context, blob object.ObjectStorage, threads 
 		if hashPrefix {
 			depth = 1
 		}
-		return walkGcChunkObjectPrefixes(scanCtx, blob, "", depth, true, func(prefix string) error {
+		return walkGcChunkObjectPrefixes(scanCtx, blob, "", depth, true, onSkip, func(prefix string) error {
 			prefixSpin.IncrTotal(1)
 			select {
 			case prefixes <- prefix:
@@ -516,7 +526,7 @@ func scanGcChunkObjects(ctx context.Context, blob object.ObjectStorage, threads 
 					if !ok {
 						return nil
 					}
-					if err := scanGcChunkObjectsPrefix(scanCtx, blob, prefix, handle); err != nil {
+					if err := scanGcChunkObjectsPrefix(scanCtx, blob, prefix, onSkip, handle); err != nil {
 						return errors.Errorf("list chunks from %s: %s", blob, err)
 					}
 					prefixSpin.Increment()
@@ -529,13 +539,18 @@ func scanGcChunkObjects(ctx context.Context, blob object.ObjectStorage, threads 
 	return eg.Wait()
 }
 
-func walkGcChunkObjectPrefixes(ctx context.Context, blob object.ObjectStorage, prefix string, depth int, allowFallback bool, fn func(string) error) error {
+func walkGcChunkObjectPrefixes(ctx context.Context, blob object.ObjectStorage, prefix string, depth int, allowFallback bool, onSkip func(), fn func(string) error) error {
 	seenPrefixes := make(map[string]struct{})
 	var marker, token string
 	firstPage := true
 	for {
 		objs, hasMore, nextToken, err := blob.List(ctx, prefix, marker, token, "/", gcObjectListBatch, true)
 		if err != nil {
+			if prefix != "" && errors.Is(err, os.ErrPermission) {
+				logger.Warnf("skip %s: %s", prefix, err)
+				onSkip()
+				return nil
+			}
 			if allowFallback && firstPage {
 				logger.Warnf("can't find chunk prefixes: %s, list chunks using single thread", err)
 				return fn("")
@@ -566,7 +581,7 @@ func walkGcChunkObjectPrefixes(ctx context.Context, blob object.ObjectStorage, p
 							return err
 						}
 					} else {
-						if err := walkGcChunkObjectPrefixes(ctx, blob, key, depth-1, false, fn); err != nil {
+						if err := walkGcChunkObjectPrefixes(ctx, blob, key, depth-1, false, onSkip, fn); err != nil {
 							return err
 						}
 					}
@@ -584,9 +599,15 @@ func walkGcChunkObjectPrefixes(ctx context.Context, blob object.ObjectStorage, p
 	return nil
 }
 
-func scanGcChunkObjectsPrefix(ctx context.Context, blob object.ObjectStorage, prefix string, handle func(object.Object) error) error {
-	objs, err := object.ListAll(object.WithUnorderedList(ctx), blob, prefix, "", true)
+func scanGcChunkObjectsPrefix(ctx context.Context, blob object.ObjectStorage, prefix string, onSkip func(), handle func(object.Object) error) error {
+	listCtx := object.WithOnPermissionError(object.WithUnorderedList(ctx), onSkip)
+	objs, err := object.ListAll(listCtx, blob, prefix, "", true)
 	if err != nil {
+		if prefix != "" && errors.Is(err, os.ErrPermission) {
+			logger.Warnf("skip %s: %s", prefix, err)
+			onSkip()
+			return nil
+		}
 		return errors.Errorf("list chunk prefix %s: %s", prefix, err)
 	}
 	for obj := range objs {

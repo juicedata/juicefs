@@ -19,12 +19,14 @@ package cmd
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
 	"sort"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -249,7 +251,7 @@ func TestScanGcChunkObjects(t *testing.T) {
 			prefixSpin := progress.AddCountBar("prefixes", 0)
 			var mu sync.Mutex
 			var got []string
-			err = scanGcChunkObjects(context.Background(), blob, 2, test.hashPrefix, prefixSpin, func(obj object.Object) error {
+			err = scanGcChunkObjects(context.Background(), blob, 2, test.hashPrefix, prefixSpin, func() {}, func(obj object.Object) error {
 				mu.Lock()
 				got = append(got, obj.Key())
 				mu.Unlock()
@@ -263,6 +265,74 @@ func TestScanGcChunkObjects(t *testing.T) {
 			require.Equal(t, want, got)
 			require.Equal(t, test.listedPrefixes, prefixSpin.GetTotal())
 			require.Equal(t, test.listedPrefixes, prefixSpin.Current())
+		})
+	}
+}
+
+type listErrStore struct {
+	object.ObjectStorage
+	errs map[string]error
+}
+
+func (s *listErrStore) List(ctx context.Context, prefix, marker, token, delimiter string, limit int64, followLink bool) ([]object.Object, bool, string, error) {
+	if err := s.errs[prefix]; err != nil && delimiter == "/" {
+		return nil, false, "", err
+	}
+	return s.ObjectStorage.List(ctx, prefix, marker, token, delimiter, limit, followLink)
+}
+
+func TestScanGcChunkObjectsListError(t *testing.T) {
+	denied := fmt.Errorf("%w: forbidden", os.ErrPermission)
+	broken := errors.New("broken disk")
+	normal := []string{"0/0/1_0_4", "0/1/1000_0_4", "1/1000/1000000_0_4"}
+	hashed := []string{"01/0/1_0_4", "01/1/257_0_4", "02/0/2_0_4"}
+	tests := []struct {
+		name       string
+		hashPrefix bool
+		keys       []string
+		errs       map[string]error
+		want       []string
+		skipped    int64
+		wantErr    error
+	}{
+		{name: "leaf prefix denied", keys: normal, errs: map[string]error{"0/1/": denied}, want: []string{"0/0/1_0_4", "1/1000/1000000_0_4"}, skipped: 1},
+		{name: "parent prefix denied", keys: normal, errs: map[string]error{"0/": denied}, want: []string{"1/1000/1000000_0_4"}, skipped: 1},
+		{name: "hash prefix denied", hashPrefix: true, keys: hashed, errs: map[string]error{"01/": denied}, want: []string{"02/0/2_0_4"}, skipped: 1},
+		{name: "nested hash prefix denied", hashPrefix: true, keys: hashed, errs: map[string]error{"01/1/": denied}, want: []string{"01/0/1_0_4", "02/0/2_0_4"}, skipped: 1},
+		{name: "root denied", keys: normal, errs: map[string]error{"": denied}, wantErr: os.ErrPermission},
+		{name: "leaf prefix broken", keys: normal, errs: map[string]error{"0/1/": broken}, wantErr: broken},
+		{name: "parent prefix broken", keys: normal, errs: map[string]error{"0/": broken}, wantErr: broken},
+	}
+
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			base, err := object.CreateStorage("file", t.TempDir()+"/", "", "", "")
+			require.NoError(t, err)
+			for _, key := range test.keys {
+				require.NoError(t, base.Put(context.Background(), key, bytes.NewReader([]byte("data"))))
+			}
+			blob := &listErrStore{ObjectStorage: base, errs: test.errs}
+
+			progress := utils.NewProgress(true)
+			t.Cleanup(progress.Done)
+			var mu sync.Mutex
+			var got []string
+			var skipped atomic.Int64
+			err = scanGcChunkObjects(context.Background(), blob, 2, test.hashPrefix, progress.AddCountBar("prefixes", 0), func() { skipped.Add(1) }, func(obj object.Object) error {
+				mu.Lock()
+				defer mu.Unlock()
+				if !obj.IsDir() {
+					got = append(got, obj.Key())
+				}
+				return nil
+			})
+			if test.wantErr != nil {
+				require.ErrorContains(t, err, test.wantErr.Error())
+				return
+			}
+			require.NoError(t, err)
+			require.ElementsMatch(t, test.want, got)
+			require.Equal(t, test.skipped, skipped.Load())
 		})
 	}
 }
