@@ -89,12 +89,12 @@ func updateStats(r *Stat) {
 	handled.IncrInt64(r.Copied + r.Deleted + r.Skipped + r.Failed)
 }
 
-func httpRequest(url string, body []byte) (ans []byte, err error) {
+func httpRequest(ctx context.Context, url string, body []byte) (ans []byte, err error) {
 	method := "GET"
 	if body != nil {
 		method = "POST"
 	}
-	req, err := http.NewRequest(method, url, bytes.NewReader(body))
+	req, err := http.NewRequestWithContext(ctx, method, url, bytes.NewReader(body))
 	if err != nil {
 		return nil, err
 	}
@@ -206,7 +206,7 @@ func sendStats(addr string, multipartUploads *workerMultipartUploads) {
 	}
 	r.MultipartUploads = getMultipartUploads(multipartUploads)
 	d, _ := json.Marshal(r)
-	ans, err := httpRequest(fmt.Sprintf("http://%s/stats", addr), d)
+	ans, err := httpRequest(ctx, fmt.Sprintf("http://%s/stats", addr), d)
 	if err != nil || string(ans) != "OK" {
 		srcDelayDelMu.Lock()
 		srcDelayDel = append(srcDelayDel, r.DelayDelDir...)
@@ -629,26 +629,41 @@ func unmarshalObjects(d []byte) ([]object.Object, error) {
 	return objs, nil
 }
 
-func fetchJobs(tasks chan<- object.Object, config *Config, uploads multipartUploads) {
+func fetchJobs(ctx context.Context, tasks chan<- object.Object, config *Config, uploads multipartUploads) {
+	defer close(tasks)
 	for {
+		if ctx.Err() != nil {
+			return
+		}
 		url := fmt.Sprintf("http://%s/fetch", config.Manager)
-		ans, err := httpRequest(url, nil)
+		ans, err := httpRequest(ctx, url, nil)
 		if err != nil {
+			if ctx.Err() != nil {
+				return
+			}
 			logger.Errorf("fetch jobs: %s", err)
-			time.Sleep(time.Second)
+			select {
+			case <-time.After(time.Second):
+			case <-ctx.Done():
+				return
+			}
 			continue
 		}
 		var jobs []object.Object
 		jobs, err = unmarshalObjects(ans)
 		if err != nil {
 			logger.Errorf("Unmarshal %s: %s", string(ans), err)
-			time.Sleep(time.Second)
+			select {
+			case <-time.After(time.Second):
+			case <-ctx.Done():
+				return
+			}
 			continue
 		}
 		logger.Debugf("got %d jobs", len(jobs))
 		if len(jobs) == 0 {
 			logger.Infof("no more jobs")
-			break
+			return
 		}
 		for _, obj := range jobs {
 			if cp := multipartCheckpoint(obj); cp != nil {
@@ -657,8 +672,11 @@ func fetchJobs(tasks chan<- object.Object, config *Config, uploads multipartUplo
 				}
 				obj = withoutMultipart(obj)
 			}
-			tasks <- obj
+			select {
+			case tasks <- obj:
+			case <-ctx.Done():
+				return
+			}
 		}
 	}
-	close(tasks)
 }

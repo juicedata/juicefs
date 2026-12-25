@@ -441,6 +441,9 @@ func Sync(ctx context.Context, src, dst object.ObjectStorage, config *Config) er
 			}
 		} else {
 			sendStats(config.Manager, workerUploads)
+			if ctx.Err() != nil {
+				return ctx.Err()
+			}
 			for len(srcDelayDel) > 0 {
 				sendStats(config.Manager, workerUploads)
 			}
@@ -529,7 +532,9 @@ func Sync(ctx context.Context, src, dst object.ObjectStorage, config *Config) er
 		}
 		close(tasks)
 	} else {
-		go fetchJobs(tasks, config, uploads)
+		wg.Go(func() {
+			fetchJobs(ctx, tasks, config, uploads)
+		})
 		go func() {
 			ticker := time.NewTicker(time.Second)
 			defer ticker.Stop()
