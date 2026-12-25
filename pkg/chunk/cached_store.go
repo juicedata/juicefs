@@ -1066,7 +1066,12 @@ func (store *cachedStore) uploadStagingFile(key string, stagingPath string) {
 	blen := parseObjOrigSize(key)
 	f, err := openCacheFile(stagingPath, blen, store.conf.CacheChecksum)
 	if err != nil {
-		if store.isPendingValid(key) {
+		if os.IsNotExist(err) {
+			// gone, e.g. uploaded and removed by another client sharing the cache dir, nothing is left to upload
+			logger.Debugf("Staging file %s is gone, drop it", stagingPath)
+			store.removePending(key)
+			_ = store.bcache.removeStage(key)
+		} else if store.isPendingValid(key) {
 			logger.Errorf("Open staging file %s: %s", stagingPath, err)
 		} else {
 			logger.Debugf("Key %s is not needed, drop it", key)
