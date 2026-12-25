@@ -515,6 +515,9 @@ func (cache *diskCache) flushPage(path string, data []byte, dropCache bool, tier
 	var f *os.File
 	err = cache.checkErr(func() error {
 		f, err = os.OpenFile(tmp, os.O_WRONLY|os.O_CREATE, cache.mode)
+		if err == nil {
+			err = f.Chmod(cache.mode)
+		}
 		return err
 	})
 	if err != nil {

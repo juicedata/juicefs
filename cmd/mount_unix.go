@@ -396,8 +396,22 @@ func makeDaemonForSvc(c *cli.Context, m meta.Meta, metaUrl, listenAddr string) e
 			logger.Errorf("shutdown: %s", err)
 		}
 	}
+	var origUmask int
+	if godaemon.Stage() == godaemon.StageDaemon {
+		origUmask = syscall.Umask(0o022)
+	}
 	_, _, err := godaemon.MakeDaemon(&attrs)
+	if err == nil {
+		restoreDaemonUmask(origUmask)
+	}
 	return err
+}
+
+func restoreDaemonUmask(origUmask int) {
+	if origUmask == 0 {
+		origUmask = 0o022
+	}
+	syscall.Umask(origUmask)
 }
 
 func getDaemonStage() int {
@@ -919,7 +933,14 @@ func makeDaemon(c *cli.Context, conf *vfs.Config) error {
 			logger.Errorf("open log file %q: %s", logfile, err)
 		}
 	}
+	var origUmask int
+	if godaemon.Stage() == godaemon.StageDaemon {
+		origUmask = syscall.Umask(0o022)
+	}
 	_, _, err := godaemon.MakeDaemon(&attrs)
+	if err == nil {
+		restoreDaemonUmask(origUmask)
+	}
 	return err
 }
 
@@ -945,13 +966,22 @@ func installHandler(m meta.Meta, mp string, v *vfs.VFS, blob object.ObjectStorag
 			sig := <-signalChan
 			logger.Infof("Received signal %s, exiting...", sig.String())
 			if sig == syscall.SIGHUP {
-				path := fmt.Sprintf("/tmp/state%d.json", os.Getppid())
+				statePath := v.Conf.StatePath
+				if statePath == "" {
+					logger.Warnf("state path is empty, don't restart")
+					continue
+				}
 				if err := v.FlushAll(""); err == nil {
 					if !fuse.Shutdown() {
 						logger.Warnf("FUSE session is busy, don't restart")
 						continue
 					}
-					err = v.FlushAll(path)
+					if dir := filepath.Dir(statePath); csiCommPath == "" && strings.HasPrefix(filepath.Base(dir), "juicefs-") {
+						if err := ensurePrivateDir(dir); err != nil {
+							logger.Fatalf("prepare state dir %s: %s", dir, err)
+						}
+					}
+					err = v.FlushAll(statePath)
 					if err != nil {
 						logger.Fatalf("flush buffered data failed: %s", err)
 					}
@@ -990,9 +1020,19 @@ func launchMount(c *cli.Context, mp string, conf *vfs.Config) error {
 	if canShutdownGracefully(mp, conf) {
 		shutdownGraceful(mp)
 	}
+	runtimeDir, commPath, err := prepareFuseCommPath()
+	if err != nil {
+		return fmt.Errorf("prepare fuse comm path: %w", err)
+	}
+	serverAddress = commPath
 	os.Setenv("_FUSE_FD_COMM", serverAddress)
 	serveFuseFD(serverAddress)
-	defer os.Remove(serverAddress)
+	defer func() {
+		_ = os.Remove(serverAddress)
+		if runtimeDir != "" {
+			_ = os.Remove(runtimeDir)
+		}
+	}()
 
 	path, err := os.Executable()
 	if err != nil {
@@ -1011,6 +1051,11 @@ func launchMount(c *cli.Context, mp string, conf *vfs.Config) error {
 		}
 		if runtime.GOOS == "linux" {
 			if !utils.Exists(serverAddress) {
+				if runtimeDir != "" {
+					if err := ensurePrivateDir(runtimeDir); err != nil {
+						return fmt.Errorf("ensure runtime dir %s: %w", runtimeDir, err)
+					}
+				}
 				serveFuseFD(serverAddress)
 			}
 		}
