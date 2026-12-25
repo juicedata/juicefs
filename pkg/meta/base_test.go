@@ -123,6 +123,14 @@ func testMeta(t *testing.T, m Meta) {
 	if err := m.Reset(); err != nil {
 		t.Fatalf("reset meta: %s", err)
 	}
+	t.Run("QuotaFeatureEnable", func(t *testing.T) {
+		t.Cleanup(func() {
+			if err := m.Reset(); err != nil {
+				t.Errorf("reset quota feature test: %s", err)
+			}
+		})
+		testQuotaFeatureEnable(t, m)
+	})
 
 	testMetaClient(t, m)
 	testSubdirOperations(t, m)
