@@ -6,6 +6,9 @@ labels: kind/bug
 
 <!--
 Keep the report focused on one problem and link related issues or PRs.
+A source-code hypothesis alone (or a mock/emulator-only reproduction for a
+backend bug) is not sufficient evidence for a bug report; post unverified
+hypotheses in GitHub Discussions instead. Check .github/WONTFIX.md before filing.
 Remove credentials and private data from commands and logs.
 Report what you know; a root-cause analysis is not required.
 Fill in the relevant environment fields; mark unknown or inapplicable details.

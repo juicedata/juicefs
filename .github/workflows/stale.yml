@@ -1,0 +1,136 @@
+name: Close Stale Labeled Issues and PRs
+
+on:
+  schedule:
+    - cron: "30 1 * * *"
+  workflow_dispatch:
+  issue_comment:
+    types: [created]
+
+permissions:
+  contents: read
+
+jobs:
+  clear-needs-more-info:
+    if: >-
+      github.repository == 'juicedata/juicefs' &&
+      github.event_name == 'issue_comment' &&
+      github.event.issue.state == 'open' &&
+      github.event.comment.user.login == github.event.issue.user.login &&
+      contains(github.event.issue.labels.*.name, 'needs-more-info')
+    runs-on: ubuntu-latest
+    permissions:
+      issues: write
+      pull-requests: write
+    steps:
+      - name: Remove needs-more-info and stale labels on author reply
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          ISSUE_NUMBER: ${{ github.event.issue.number }}
+        run: |
+          gh issue edit "$ISSUE_NUMBER" --repo "$GITHUB_REPOSITORY" --remove-label "needs-more-info"
+          gh issue edit "$ISSUE_NUMBER" --repo "$GITHUB_REPOSITORY" --remove-label "stale" || true
+
+  stale-needs-more-info:
+    if: >-
+      github.repository == 'juicedata/juicefs' &&
+      (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch')
+    runs-on: ubuntu-latest
+    permissions:
+      issues: write
+      pull-requests: write
+    steps:
+      - uses: actions/stale@v10
+        with:
+          only-labels: "needs-more-info"
+          days-before-stale: 7
+          days-before-close: 7
+          stale-issue-label: "stale"
+          stale-pr-label: "stale"
+          remove-issue-stale-when-updated: true
+          remove-pr-stale-when-updated: true
+          labels-to-remove-when-unstale: "needs-more-info"
+          exempt-issue-labels: "P0,P1,P2,never-stale"
+          exempt-pr-labels: "P0,P1,P2,never-stale"
+          exempt-all-assignees: true
+          exempt-all-milestones: true
+          stale-issue-message: >-
+            This issue is waiting for additional information (`needs-more-info`)
+            and has had no activity for 7 days. Please share the requested details
+            within 7 days, or it will be closed automatically.
+          stale-pr-message: >-
+            This pull request is waiting for additional information (`needs-more-info`)
+            and has had no activity for 7 days. Please update it within 7 days, or
+            it will be closed automatically.
+          close-issue-message: >-
+            Closing this issue because the requested information was not provided
+            within 14 days. Feel free to reopen with the required details or start a
+            Discussion.
+          close-pr-message: >-
+            Closing this pull request because the requested information was not
+            provided within 14 days. Feel free to reopen when ready.
+          close-issue-reason: "not_planned"
+          operations-per-run: 200
+
+  close-duplicate:
+    if: >-
+      github.repository == 'juicedata/juicefs' &&
+      (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch')
+    runs-on: ubuntu-latest
+    permissions:
+      issues: write
+    steps:
+      - uses: actions/stale@v10
+        with:
+          only-labels: "duplicate"
+          days-before-issue-stale: 7
+          days-before-issue-close: 0
+          days-before-pr-stale: -1
+          days-before-pr-close: -1
+          stale-issue-label: "stale"
+          remove-issue-stale-when-updated: true
+          exempt-issue-labels: "P0,P1,P2,never-stale"
+          exempt-all-assignees: true
+          exempt-all-milestones: true
+          close-issue-message: >-
+            Closing this issue as a duplicate because no distinguishing details
+            were provided within 7 days. If this is a distinct problem, please
+            reply with how it differs and we can reopen it.
+          close-issue-reason: "not_planned"
+          operations-per-run: 200
+
+  close-wontfix:
+    if: >-
+      github.repository == 'juicedata/juicefs' &&
+      (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch')
+    runs-on: ubuntu-latest
+    permissions:
+      issues: write
+      pull-requests: write
+    steps:
+      - uses: actions/stale@v10
+        with:
+          only-labels: "wontfix"
+          days-before-issue-stale: 7
+          days-before-issue-close: 0
+          days-before-pr-stale: 7
+          days-before-pr-close: 0
+          stale-issue-label: "stale"
+          stale-pr-label: "stale"
+          remove-issue-stale-when-updated: true
+          remove-pr-stale-when-updated: true
+          exempt-issue-labels: "P0,P1,P2,never-stale"
+          exempt-pr-labels: "P0,P1,P2,never-stale"
+          exempt-all-assignees: true
+          exempt-all-milestones: true
+          close-issue-message: >-
+            Closing this issue as out of scope / wontfix per `.github/WONTFIX.md`
+            after 7 days with no new supporting evidence. If you have new
+            reproduction evidence or a concrete use case, please comment or open a
+            Discussion.
+          close-pr-message: >-
+            Closing this pull request as out of scope / wontfix after 7 days with
+            no response. If you believe this was flagged in error, please leave a
+            comment explaining the verified problem and scope.
+          close-issue-reason: "not_planned"
+          operations-per-run: 200
