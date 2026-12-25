@@ -383,6 +383,16 @@ func (m *baseMeta) getDirParent(ctx Context, inode Ino) (Ino, syscall.Errno) {
 	logger.Debugf("Get directory parent of inode %d: cache miss", inode)
 	var attr Attr
 	st := m.GetAttr(ctx, inode, &attr)
+	if st == 0 && attr.Typ == TypeDirectory && inode != RootInode && !attr.Parent.IsTrash() {
+		// Populate lazily: readers are quota walks (plus IsUnderRoot/StatFS), so an
+		// entry is only needed after a miss already paid for GetAttr. Lookup and
+		// GetAttr run on every path traversal and used to fill it without bound.
+		m.parentMu.Lock()
+		if _, ok := m.dirParents[inode]; !ok { // don't overwrite a newer value set by rename
+			m.dirParents[inode] = attr.Parent
+		}
+		m.parentMu.Unlock()
+	}
 	return attr.Parent, st
 }
 
