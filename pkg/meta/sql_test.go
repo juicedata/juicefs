@@ -18,9 +18,12 @@
 package meta
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
+	"io"
+	"math/rand"
 	"net"
 	"net/url"
 	"os"
@@ -35,6 +38,7 @@ import (
 
 	"github.com/go-sql-driver/mysql"
 	aclAPI "github.com/juicedata/juicefs/pkg/acl"
+	"github.com/juicedata/juicefs/pkg/utils"
 	"xorm.io/xorm"
 	xormlog "xorm.io/xorm/log"
 )
@@ -741,6 +745,288 @@ func TestMySQLRetryDialError(t *testing.T) { //skip mutate
 	// an established connection may have executed the statement already
 	if m.(*dbMeta).shouldRetry(&net.OpError{Op: "read", Net: "tcp", Err: syscall.ECONNRESET}) {
 		t.Fatalf("read error on an established connection should not be retried")
+	}
+}
+
+func TestSQLBackupStatsUnsupported(t *testing.T) {
+	client, err := newSQLMeta("sqlite3", path.Join(t.TempDir(), "stats.db"), testConfig())
+	if err != nil {
+		t.Fatal(err)
+	}
+	m := client.(*dbMeta)
+	t.Cleanup(func() { _ = m.Shutdown() })
+	if stats, err := m.GetBackupStats(Background()); err != nil || stats != nil {
+		t.Fatalf("SQLite must keep its existing backup policy: stats=%+v, err=%v", stats, err)
+	}
+}
+
+func TestPostgreSQLClientBackupStats(t *testing.T) {
+	if os.Getenv("SKIP_NON_CORE") == "true" {
+		t.Skip("skip non-core test")
+	}
+	// Identical table names in two schemas must resolve to the volume selected
+	// by search_path. Each schema also exercises a custom table prefix.
+	client, err := newSQLMeta("postgres", "localhost:5432/test?sslmode=disable&table_prefix=backup_stats", testConfig())
+	if err != nil {
+		t.Fatal(err)
+	}
+	public := client.(*dbMeta)
+	t.Cleanup(func() { _ = public.Reset(); _ = public.Shutdown() })
+	schema := fmt.Sprintf("backup_stats_%d", time.Now().UnixNano())
+	if _, err := public.db.Exec("CREATE SCHEMA " + public.db.Quote(schema)); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _, _ = public.db.Exec("DROP SCHEMA " + public.db.Quote(schema) + " CASCADE") })
+	parent := t
+	for _, tt := range []struct {
+		name    string
+		pending int
+	}{
+		{"public", 3},
+		{schema, 7},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			client, err := newSQLMeta("postgres", "localhost:5432/test?sslmode=disable&table_prefix=backup_stats&search_path="+tt.name, testConfig())
+			if err != nil {
+				t.Fatal(err)
+			}
+			m := client.(*dbMeta)
+			parent.Cleanup(func() { _ = m.Reset(); _ = m.Shutdown() })
+			if err := m.Reset(); err != nil {
+				t.Fatal(err)
+			}
+			if err := m.Init(testFormat(), true); err != nil {
+				t.Fatal(err)
+			}
+			var live Ino
+			if st := m.Mknod(Background(), RootInode, "live", TypeFile, 0644, 0, 0, "", &live, nil); st != 0 {
+				t.Fatal(st)
+			}
+			if st := m.Write(Background(), live, 0, 0, Slice{Id: 1, Size: 4096, Len: 4096}, time.Now()); st != 0 {
+				t.Fatal(st)
+			}
+			// A valid chunk history large enough to exercise PostgreSQL TOAST.
+			rng := rand.New(rand.NewSource(1))
+			var value []byte
+			for i := 0; i < 2048; i++ {
+				value = append(value, marshalSlice(uint32(rng.Intn(ChunkSize-4096)), 1, 4096, 0, 4096)...)
+			}
+			if err := m.txn(func(s *xorm.Session) error {
+				if _, err := s.Where("inode = ?", live).Cols("slices").Update(&chunk{Slices: value}); err != nil {
+					return err
+				}
+				if _, err := s.ID(1).Cols("refs").Update(&sliceRef{Refs: 2048}); err != nil {
+					return err
+				}
+				for i := 0; i < tt.pending; i++ {
+					inode := Ino(10000 + i)
+					id := uint64(i + 2)
+					if _, err := s.Insert(&delfile{Inode: inode, Length: 4096, Expire: 1},
+						&chunk{Inode: inode, Slices: marshalSlice(0, id, 4096, 0, 4096)},
+						&sliceRef{Id: id, Size: 4096, Refs: 1}); err != nil {
+						return err
+					}
+				}
+				return nil
+			}); err != nil {
+				t.Fatal(err)
+			}
+			for _, name := range []string{"node", "delfile", "chunk", "chunk_ref"} {
+				if _, err := m.db.Exec("ANALYZE " + m.db.Quote(m.tablePrefix+name)); err != nil {
+					t.Fatal(err)
+				}
+			}
+			stats, err := m.GetBackupStats(Background())
+			if err != nil {
+				t.Fatal(err)
+			}
+			if stats.Inodes != 2 || stats.PendingFiles != uint64(tt.pending) || stats.MaxTableRows != uint64(tt.pending+1) {
+				t.Fatalf("unexpected workload estimate: %+v", stats)
+			}
+			var heapBytes, toastBytes uint64
+			for _, name := range []string{"node", "delfile", "chunk", "chunk_ref"} {
+				var size struct{ HeapBytes, ToastBytes uint64 }
+				query := "SELECT pg_relation_size(oid) AS heap_bytes, " +
+					"CASE WHEN reltoastrelid = 0 THEN 0 ELSE pg_relation_size(reltoastrelid) END AS toast_bytes " +
+					"FROM pg_catalog.pg_class WHERE oid = to_regclass(?)"
+				if ok, err := m.db.SQL(query, m.db.Quote(m.tablePrefix+name)).Get(&size); err != nil || !ok {
+					t.Fatalf("read table sizes for %s: found=%v, err=%v", name, ok, err)
+				}
+				heapBytes += size.HeapBytes
+				toastBytes += size.ToastBytes
+			}
+			if toastBytes == 0 || stats.DataBytes < heapBytes+toastBytes {
+				t.Fatalf("missing TOAST data: stats=%+v, heap=%d, toast=%d", stats, heapBytes, toastBytes)
+			}
+			if _, err := m.db.Exec("DROP TABLE " + m.db.Quote(m.tablePrefix+"chunk_ref")); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := m.GetBackupStats(Background()); err == nil {
+				t.Fatal("missing table must not produce a small-volume estimate")
+			}
+		})
+	}
+}
+
+func testSQLMakeSnapRetainsExistingNodes(t *testing.T, m *dbMeta) {
+	t.Helper()
+	if err := m.Init(testFormat(), true); err != nil {
+		t.Fatal(err)
+	}
+	ctx := Background()
+	var live, opened Ino
+	if st := m.Mknod(ctx, RootInode, "live", TypeFile, 0644, 0, 0, "", &live, nil); st != 0 {
+		t.Fatal(st)
+	}
+	liveSlices := marshalSlice(0, 1, 4096, 0, 4096)
+	if st := m.Write(ctx, live, 0, 0, Slice{Id: 1, Size: 4096, Len: 4096}, time.Now()); st != 0 {
+		t.Fatal(st)
+	}
+
+	m.sid = 1 // Exercise sustained files without starting background cleanup.
+	if st := m.Create(ctx, RootInode, "opened", 0644, 0, 0, &opened, nil); st != 0 {
+		t.Fatal(st)
+	}
+	t.Cleanup(func() { m.of.Close(opened) })
+	openedSlices := marshalSlice(0, 2, 4096, 0, 4096)
+	if st := m.Write(ctx, opened, 0, 0, Slice{Id: 2, Size: 4096, Len: 4096}, time.Now()); st != 0 {
+		t.Fatal(st)
+	}
+	if st := m.Unlink(ctx, RootInode, "opened"); st != 0 {
+		t.Fatal(st)
+	}
+
+	const pending = 1000
+	// Insert pending chunks directly so asynchronous cleanup cannot remove them.
+	if err := m.txn(func(s *xorm.Session) error {
+		for start := 0; start < pending; start += 100 {
+			var files []delfile
+			var chunks []chunk
+			var refs []sliceRef
+			for i := start; i < min(start+100, pending); i++ {
+				inode := Ino(10000 + i)
+				id := uint64(i + 3)
+				files = append(files, delfile{Inode: inode, Length: 4096, Expire: 1})
+				chunks = append(chunks, chunk{Inode: inode, Slices: marshalSlice(0, id, 4096, 0, 4096)})
+				refs = append(refs, sliceRef{Id: id, Size: 4096, Refs: 1})
+			}
+			if _, err := s.Insert(&files); err != nil {
+				return err
+			}
+			if _, err := s.Insert(&chunks); err != nil {
+				return err
+			}
+			if _, err := s.Insert(&refs); err != nil {
+				return err
+			}
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	progress := utils.NewProgress(true)
+	defer progress.Done()
+	defer func() { m.snap = nil }()
+	if err := m.roTxn(ctx, func(s *xorm.Session) error {
+		return m.makeSnap(s, progress.AddCountBar("Snapshot keys", 0))
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if len(m.snap.chunk) != 2 {
+		t.Fatalf("snapshot retained %d chunks; want only the live and open-but-unlinked chunks", len(m.snap.chunk))
+	}
+	for inode, want := range map[Ino][]byte{live: liveSlices, opened: openedSlices} {
+		c := m.snap.chunk[fmt.Sprintf("%d-0", inode)]
+		if c == nil || !bytes.Equal(c.Slices, want) {
+			t.Fatalf("snapshot lost or changed chunk data for inode %d", inode)
+		}
+	}
+	if n := m.snap.node[opened]; n == nil || n.Nlink != 0 {
+		t.Fatal("fixture must retain an open-but-unlinked inode with zero links")
+	}
+	for _, tt := range []struct {
+		bean interface{}
+		want int64
+	}{
+		{&node{}, 3}, {&chunk{}, pending + 2}, {&delfile{}, pending}, {&sustained{}, 1},
+	} {
+		if got, err := m.db.Count(tt.bean); err != nil || got != tt.want {
+			t.Fatalf("snapshot changed %T records: got=%d, want=%d, err=%v", tt.bean, got, tt.want, err)
+		}
+	}
+}
+
+func TestSQLMakeSnapRetainsExistingNodes(t *testing.T) {
+	client, err := newSQLMeta("sqlite3", path.Join(t.TempDir(), "snapshot.db"), testConfig())
+	if err != nil {
+		t.Fatal(err)
+	}
+	m := client.(*dbMeta)
+	t.Cleanup(func() { _ = m.Shutdown() })
+	testSQLMakeSnapRetainsExistingNodes(t, m)
+}
+
+func TestPostgreSQLClientMakeSnapRetainsExistingNodes(t *testing.T) {
+	if os.Getenv("SKIP_NON_CORE") == "true" {
+		t.Skip("skip non-core test")
+	}
+	prefix := fmt.Sprintf("snapshot_nodes_%d", time.Now().UnixNano())
+	client, err := newSQLMeta("postgres", "localhost:5432/test?sslmode=disable&table_prefix="+prefix, testConfig())
+	if err != nil {
+		t.Fatal(err)
+	}
+	m := client.(*dbMeta)
+	t.Cleanup(func() { _ = m.Reset(); _ = m.Shutdown() })
+	if err := m.Reset(); err != nil {
+		t.Fatal(err)
+	}
+	testSQLMakeSnapRetainsExistingNodes(t, m)
+}
+
+type transientDumpWriter struct {
+	buf   bytes.Buffer
+	calls int
+}
+
+func (w *transientDumpWriter) Write(p []byte) (int, error) {
+	w.calls++
+	if w.calls == 1 && len(p) > 0 {
+		n, _ := w.buf.Write(p[:1])
+		return n, io.EOF
+	}
+	return w.buf.Write(p)
+}
+
+func TestPostgreSQLClientDumpMetaNoRetryOnOutputError(t *testing.T) {
+	if os.Getenv("SKIP_NON_CORE") == "true" {
+		t.Skip("skip non-core test")
+	}
+
+	prefix := fmt.Sprintf("dump_retry_%d", time.Now().UnixNano())
+	client, err := newSQLMeta("postgres",
+		"localhost:5432/test?sslmode=disable&table_prefix="+prefix, testConfig())
+	if err != nil {
+		t.Fatal(err)
+	}
+	m := client.(*dbMeta)
+	t.Cleanup(func() { _ = m.Reset(); _ = m.Shutdown() })
+	if err := m.Reset(); err != nil {
+		t.Fatal(err)
+	}
+	if err := m.Init(testFormat(), true); err != nil {
+		t.Fatal(err)
+	}
+
+	for _, fast := range []bool{true, false} {
+		t.Run(fmt.Sprintf("fast=%v", fast), func(t *testing.T) {
+			w := &transientDumpWriter{}
+			err := m.DumpMeta(w, RootInode, 1, false, fast, true)
+			if !errors.Is(err, io.EOF) || w.calls != 1 || w.buf.Len() != 1 {
+				t.Fatalf("got error=%v, writer calls=%d, output bytes=%d; want io.EOF, one call and one byte",
+					err, w.calls, w.buf.Len())
+			}
+		})
 	}
 }
 
