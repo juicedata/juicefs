@@ -6390,6 +6390,7 @@ func (m *dbMeta) getDirFetcher() dirFetcher {
 	return func(ctx Context, inode Ino, cursor interface{}, offset, limit int, plus bool) (interface{}, []*Entry, error) {
 		entries := make([]*Entry, 0, limit)
 		err := m.roTxn(Background(), func(s *xorm.Session) error {
+			entries = entries[:0] // the transaction may be retried
 			var name []byte
 			if cursor != nil {
 				name = cursor.([]byte)
@@ -6406,46 +6407,61 @@ func (m *dbMeta) getDirFetcher() dirFetcher {
 				}
 			}
 
-			var ids []int64
-			var err error
-			// sorted by (parent, name) index
-			if name == nil {
-				err = s.Table(&edge{}).Cols("id").Where("parent = ?", inode).OrderBy("name").Limit(limit).Find(&ids)
-			} else {
-				err = s.Table(&edge{}).Cols("id").Where("parent = ? and name > ?", inode, name).OrderBy("name").Limit(limit).Find(&ids)
-			}
-			if err != nil {
-				return err
-			}
-
-			s = s.Table(&edge{}).In(m.sqlConv("edge.id"), ids).OrderBy(m.sqlConv("edge.name")) // need to sorted by name, otherwise the cursor will be invalid
-			if plus {
-				s = s.Join("INNER", &node{}, m.sqlConv("edge.inode=node.inode")).Cols(m.sqlConv("edge.name"), m.sqlConv("node.*"))
-			} else {
-				s = s.Cols(m.sqlConv("edge.id"), m.sqlConv("edge.name"), m.sqlConv("edge.type"))
-			}
-			var nodes []namedNode
-			if err := s.Find(&nodes); err != nil {
-				return err
-			}
-
-			for _, n := range nodes {
-				if len(n.Name) == 0 {
-					logger.Errorf("Corrupt entry with empty name: inode %d parent %d", n.Node.Inode, inode)
-					continue
-				}
-				entry := &Entry{
-					Inode: n.Node.Inode,
-					Name:  n.Name,
-					Attr:  &Attr{},
-				}
-				if plus {
-					m.parseAttr(&n.Node, entry.Attr)
-					m.of.Update(n.Node.Inode, entry.Attr)
+			// A batch with less than limit entries is taken as the last one, so
+			// keep going when edges are dropped (e.g. their nodes are missing).
+			for len(entries) < limit {
+				var edges []edge
+				var err error
+				// sorted by (parent, name) index
+				if name == nil {
+					err = s.Table(&edge{}).Cols("id", "name").Where("parent = ?", inode).OrderBy("name").Limit(limit).Find(&edges)
 				} else {
-					entry.Attr.Typ = n.Node.Type
+					err = s.Table(&edge{}).Cols("id", "name").Where("parent = ? and name > ?", inode, name).OrderBy("name").Limit(limit).Find(&edges)
 				}
-				entries = append(entries, entry)
+				if err != nil {
+					return err
+				}
+				if len(edges) == 0 {
+					return nil
+				}
+				ids := make([]int64, len(edges))
+				for i, e := range edges {
+					ids[i] = e.Id
+				}
+
+				q := s.Table(&edge{}).In(m.sqlConv("edge.id"), ids).OrderBy(m.sqlConv("edge.name")) // need to sorted by name, otherwise the cursor will be invalid
+				if plus {
+					q = q.Join("INNER", &node{}, m.sqlConv("edge.inode=node.inode")).Cols(m.sqlConv("edge.name"), m.sqlConv("node.*"))
+				} else {
+					q = q.Cols(m.sqlConv("edge.id"), m.sqlConv("edge.name"), m.sqlConv("edge.type"))
+				}
+				var nodes []namedNode
+				if err := q.Find(&nodes); err != nil {
+					return err
+				}
+
+				for _, n := range nodes {
+					if len(n.Name) == 0 {
+						logger.Errorf("Corrupt entry with empty name: inode %d parent %d", n.Node.Inode, inode)
+						continue
+					}
+					entry := &Entry{
+						Inode: n.Node.Inode,
+						Name:  n.Name,
+						Attr:  &Attr{},
+					}
+					if plus {
+						m.parseAttr(&n.Node, entry.Attr)
+						m.of.Update(n.Node.Inode, entry.Attr)
+					} else {
+						entry.Attr.Typ = n.Node.Type
+					}
+					entries = append(entries, entry)
+				}
+				if len(edges) < limit {
+					return nil
+				}
+				name = edges[len(edges)-1].Name
 			}
 			return nil
 		})

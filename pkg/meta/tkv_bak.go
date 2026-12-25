@@ -72,7 +72,16 @@ func (m *kvMeta) dump(ctx Context, opt *DumpOption, ch chan<- *dumpedResult) err
 }
 
 func (m *kvMeta) load(ctx Context, typ int, opt *LoadOption, val proto.Message) error {
-	return errors.New("not implemented, use kvMeta.LoadMetaV2 instead")
+	var pairs []*pair
+	switch typ {
+	case segTypeQuota:
+		m.loadQuota(ctx, val, &pairs)
+	case segTypeStat:
+		m.loadDirStats(ctx, val, &pairs)
+	default:
+		return errors.New("use kvMeta.LoadMetaV2 for bulk loading")
+	}
+	return m.insertKVs(ctx, pairs, opt.Threads)
 }
 
 func (m *kvMeta) prepareLoad(ctx Context, opt *LoadOption) error {
@@ -686,19 +695,15 @@ func (m *kvMeta) LoadMetaV2(ctx Context, r io.Reader, opt *LoadOption) error {
 		return err
 	}
 
-	type task struct {
-		typ int
-		msg proto.Message
-	}
-	taskCh := make(chan *task, 100)
+	taskCh := make(chan *loadTask, 100)
 
 	var (
 		wg       sync.WaitGroup
 		maxAclId uint32
 	)
-	workerFunc := func(ctx Context, taskCh <-chan *task) {
+	workerFunc := func(ctx Context, taskCh <-chan *loadTask) {
 		defer wg.Done()
-		var task *task
+		var task *loadTask
 		maxNum := m.maxTxnBatchNum() * opt.Threads
 		pairs := make([]*pair, 0, maxNum)
 		for {
@@ -751,10 +756,6 @@ func (m *kvMeta) LoadMetaV2(ctx Context, r io.Reader, opt *LoadOption) error {
 				m.loadSliceRefs(ctx, task.msg, &pairs)
 			case segTypeAcl:
 				m.loadAcl(ctx, task.msg, &pairs, &maxAclId)
-			case segTypeQuota:
-				m.loadQuota(ctx, task.msg, &pairs)
-			case segTypeStat:
-				m.loadDirStats(ctx, task.msg, &pairs)
 			}
 			if len(pairs) >= maxNum {
 				if err := m.insertKVs(ctx, pairs, opt.Threads); err != nil {
@@ -770,55 +771,5 @@ func (m *kvMeta) LoadMetaV2(ctx Context, r io.Reader, opt *LoadOption) error {
 	wg.Add(1)
 	go workerFunc(ctx, taskCh)
 
-	loaded := DumpedCounters{NextInode: 2, NextChunk: 1}
-	var counters []*pb.Counter
-	bak := &BakFormat{}
-
-	sendTask := func(t *task, name string, num int) bool {
-		select {
-		case <-ctx.Done():
-			return false
-		case taskCh <- t:
-			if opt.Progress != nil {
-				opt.Progress(name, num)
-			}
-			return true
-		}
-	}
-
-	for {
-		seg, err := bak.ReadSegment(r)
-		if err != nil {
-			if errors.Is(err, errBakEOF) {
-				source, err := readBackupSource(r)
-				if err != nil {
-					ctx.Cancel()
-					wg.Wait()
-					return err
-				}
-				batch := &pb.Batch{Counters: counters}
-				if source != pb.Footer_REDIS {
-					batch = loaded.toBatch(counters)
-				}
-				if len(batch.Counters) > 0 {
-					sendTask(&task{segTypeCounter, batch}, SegType2Name[segTypeCounter], len(batch.Counters))
-				}
-				close(taskCh)
-				break
-			}
-			ctx.Cancel()
-			wg.Wait()
-			return err
-		}
-		if loaded.updateFromSegment(seg, &counters) {
-			continue
-		}
-
-		if !sendTask(&task{int(seg.typ), seg.val}, seg.Name(), int(seg.num())) {
-			wg.Wait()
-			return ctx.Err()
-		}
-	}
-	wg.Wait()
-	return ctx.Err()
+	return m.loadSegments(ctx, r, opt, taskCh, &wg)
 }
