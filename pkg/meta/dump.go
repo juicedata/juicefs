@@ -172,25 +172,23 @@ var CHARS = []byte("0123456789ABCDEF")
 func escape(original string) string {
 	// similar to url.Escape but backward compatible if no '%' in it
 	var escValue []byte
-	for i, r := range original {
-		if r == utf8.RuneError || r <= 32 || r == '%' || r == '"' || r == '\\' {
+	for i := 0; i < len(original); {
+		r, size := utf8.DecodeRuneInString(original[i:])
+		if (r == utf8.RuneError && size == 1) || r <= 32 || r == '%' || r == '"' || r == '\\' {
 			if escValue == nil {
 				escValue = make([]byte, i, len(original)*2)
 				for j := 0; j < i; j++ {
 					escValue[j] = original[j]
 				}
 			}
-			c := byte(r)
-			if r == utf8.RuneError {
-				c = original[i]
-			}
+			c := original[i]
 			escValue = append(escValue, '%')
 			escValue = append(escValue, CHARS[(c>>4)&0xF])
 			escValue = append(escValue, CHARS[c&0xF])
 		} else if escValue != nil {
-			n := utf8.RuneLen(r)
-			escValue = append(escValue, original[i:i+n]...)
+			escValue = append(escValue, original[i:i+size]...)
 		}
+		i += size
 	}
 	if escValue == nil {
 		return original

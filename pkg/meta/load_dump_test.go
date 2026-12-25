@@ -58,6 +58,8 @@ func TestEscape(t *testing.T) {
 		{value: []rune("\"果汁数据科\"技有限公司%"), gbkStart: 1, gbkEnd: 4},
 		{value: []rune("\\果汁数\\据科技有限公司"), gbkStart: 1, gbkEnd: 4},
 		{value: []rune("file name with spaces"), expectedEscapedValue: "file%20name%20with%20spaces"},
+		{value: []rune("\uFFFD"), expectedEscapedValue: "\uFFFD"},
+		{value: []rune("report \uFFFD.txt"), expectedEscapedValue: "report%20\uFFFD.txt"},
 	}
 	for _, c := range cases {
 		var v []byte
