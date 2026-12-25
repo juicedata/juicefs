@@ -290,8 +290,8 @@ func checkChange(src, dst object.ObjectStorage, obj object.Object, key string, c
 }
 
 func sameMtime(cur, old time.Time) bool {
-	// Head of an object may not return the millisecond part of mtime as List
-	return cur.Equal(old) || cur.Unix() == old.Unix() && cur.UnixMilli()%1000 == 0
+	// Head of an object may not return the fractional part of mtime as List
+	return cur.Equal(old) || cur.Unix() == old.Unix() && cur.Nanosecond() == 0
 }
 
 func checkRetrySource(ctx context.Context, src object.ObjectStorage, obj object.Object, config *Config) error {
