@@ -530,6 +530,48 @@ func TestRestorePrefixDedup(t *testing.T) {
 	}
 }
 
+// TestRestorePrefixClaimedByOverlappingListing verifies that a key restored under d/s/
+// that the d/ listing already claimed is dispatched once and doesn't stay pending under d/s/.
+func TestRestorePrefixClaimedByOverlappingListing(t *testing.T) {
+	src, _ := object.CreateStorage("mem", "overlap-restore-src", "", "", "")
+	dst, _ := object.CreateStorage("mem", "overlap-restore-dst", "", "", "")
+
+	putObjects(t, src, "d/s/k")
+	obj, _ := src.Head(ctx, "d/s/k")
+
+	mgr := NewCheckpointManager(src, dst, nil)
+	mgr.checkpoint = &Checkpoint{
+		PrefixState: map[string]*PrefixState{
+			"d/s/": {
+				ListDone:    true,
+				ListDepth:   1,
+				PendingKeys: map[string]object.Object{"d/s/k": obj},
+				FailedKeys:  make(map[string]object.Object),
+			},
+		},
+	}
+
+	// the resumed d/ listing claims the key first
+	if !mgr.AddPendingKey("d/", obj) {
+		t.Fatal("expect d/ to claim d/s/k")
+	}
+	objs, _, _, found := mgr.RestorePrefix("d/s/")
+	if !found {
+		t.Fatal("expect d/s/ to be restored")
+	}
+	if len(objs) != 0 {
+		t.Fatalf("expect d/s/k to be dispatched by d/ only, got %v", objs)
+	}
+
+	mgr.MarkCompleted("d/s/k")
+	for _, prefix := range []string{"d/", "d/s/"} {
+		state := mgr.GetOrCreatePrefixState(prefix)
+		if len(state.PendingKeys) != 0 || len(state.FailedKeys) != 0 {
+			t.Fatalf("expect no keys left under %s, got pending %v, failed %v", prefix, state.PendingKeys, state.FailedKeys)
+		}
+	}
+}
+
 // TestRestoreListDonePrefix verifies that a prefix with ListDone=true restores
 // pending/failed keys but does NOT restart listing.
 func TestRestoreListDonePrefix(t *testing.T) {

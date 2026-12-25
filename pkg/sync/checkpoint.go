@@ -642,15 +642,24 @@ func (m *CheckpointManager) MarkFailed(key string) {
 	})
 }
 
-func (m *CheckpointManager) AddPendingKey(prefix string, obj object.Object) {
+// AddPendingKey tracks obj as pending under prefix. It returns false if the key is
+// already pending or failed, e.g. listed again under an overlapping --files-from prefix.
+func (m *CheckpointManager) AddPendingKey(prefix string, obj object.Object) bool {
 	if m == nil {
-		return
+		return true
 	}
+	// The claim is made under the prefix lock, so that a checkpoint can't see a key that was
+	// claimed but isn't in PendingKeys yet
+	added := false
 	m.updatePrefixState(prefix, func(state *PrefixState) {
+		if _, loaded := m.keyPrefix.LoadOrStore(obj.Key(), prefix); loaded {
+			return
+		}
 		state.PendingKeys[obj.Key()] = obj
 		state.LastListedKey = obj.Key()
+		added = true
 	})
-	m.TrackKey(obj.Key(), prefix)
+	return added
 }
 
 func (m *CheckpointManager) UpdateLastListedKey(prefix string, obj object.Object) {
@@ -707,7 +716,13 @@ func (m *CheckpointManager) RestorePrefix(prefix string) (objs []object.Object, 
 	state.FailedKeys = make(map[string]object.Object)
 	objs = make([]object.Object, 0, len(state.PendingKeys))
 	for key, obj := range state.PendingKeys {
-		m.keyPrefix.Store(key, prefix)
+		// A key that an overlapping prefix is listing was claimed already and is dispatched there.
+		// Drop it here too, or a later checkpoint keeps it pending under this prefix and the
+		// next resume dispatches it again after the owner completed it.
+		if owner, loaded := m.keyPrefix.LoadOrStore(key, prefix); loaded && owner.(string) != prefix {
+			delete(state.PendingKeys, key)
+			continue
+		}
 		objs = append(objs, obj)
 	}
 	listDone = state.ListDone
