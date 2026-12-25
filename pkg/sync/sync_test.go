@@ -192,8 +192,7 @@ func TestSync(t *testing.T) {
 }
 
 // Regression test for https://github.com/juicedata/juicefs/issues/7216.
-// --force-update may skip listing the destination only when --delete-dst does
-// not need that listing to find extraneous objects.
+// --delete-dst needs the destination listing even with --force-update.
 func TestSyncForceUpdateDeleteDst(t *testing.T) {
 	testCases := []struct {
 		name        string
@@ -253,6 +252,63 @@ func TestSyncForceUpdateDeleteDst(t *testing.T) {
 				t.Fatalf("head dst dst-only/file: %v, want not exist", err)
 			}
 		})
+	}
+}
+
+func TestSyncForceUpdateExisting(t *testing.T) {
+	for _, tc := range []struct {
+		name                     string
+		existing, ignoreExisting bool
+		wantShared               string
+	}{
+		{name: "existing", existing: true, wantShared: "new"},
+		{name: "ignore-existing", ignoreExisting: true, wantShared: "old"},
+	} {
+		for _, listThreads := range []int{1, 2} {
+			t.Run(fmt.Sprintf("%s/list-threads=%d", tc.name, listThreads), func(t *testing.T) {
+				dstDir := t.TempDir() + "/"
+				src, _ := object.CreateStorage("file", t.TempDir()+"/", "", "", "")
+				dst, _ := object.CreateStorage("file", dstDir, "", "", "")
+				for _, key := range []string{"shared", "dir/shared", "src-only", "dir/src-only"} {
+					if err := src.Put(ctx, key, strings.NewReader("new")); err != nil {
+						t.Fatal(err)
+					}
+				}
+				for _, key := range []string{"shared", "dir/shared"} {
+					if err := dst.Put(ctx, key, strings.NewReader("old")); err != nil {
+						t.Fatal(err)
+					}
+				}
+
+				if err := Sync(ctx, src, dst, &Config{
+					Threads:        4,
+					ListThreads:    listThreads,
+					ListDepth:      2,
+					ForceUpdate:    true,
+					Existing:       tc.existing,
+					IgnoreExisting: tc.ignoreExisting,
+					Quiet:          true,
+					Limit:          -1,
+					MaxSize:        math.MaxInt64,
+				}); err != nil {
+					t.Fatal(err)
+				}
+
+				for _, prefix := range []string{"", "dir/"} {
+					if data, err := os.ReadFile(dstDir + prefix + "shared"); err != nil || string(data) != tc.wantShared {
+						t.Errorf("%sshared = %q, %v, want %q", prefix, data, err, tc.wantShared)
+					}
+					data, err := os.ReadFile(dstDir + prefix + "src-only")
+					if tc.existing {
+						if !os.IsNotExist(err) {
+							t.Errorf("%ssrc-only = %q, %v, want not exist", prefix, data, err)
+						}
+					} else if err != nil || string(data) != "new" {
+						t.Errorf("%ssrc-only = %q, %v, want new", prefix, data, err)
+					}
+				}
+			})
+		}
 	}
 }
 
