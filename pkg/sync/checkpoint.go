@@ -66,10 +66,10 @@ func (s *PrefixState) MarshalJSON() ([]byte, error) {
 		FailedKeys:    make(map[string]map[string]interface{}, len(s.FailedKeys)),
 	}
 	for k, obj := range s.PendingKeys {
-		j.PendingKeys[k] = object.MarshalObject(obj)
+		j.PendingKeys[k] = marshalTask(obj)
 	}
 	for k, obj := range s.FailedKeys {
-		j.FailedKeys[k] = object.MarshalObject(obj)
+		j.FailedKeys[k] = marshalTask(obj)
 	}
 	return json.Marshal(j)
 }
@@ -84,15 +84,11 @@ func (s *PrefixState) UnmarshalJSON(data []byte) error {
 	s.ListDepth = j.ListDepth
 	s.PendingKeys = make(map[string]object.Object, len(j.PendingKeys))
 	for k, m := range j.PendingKeys {
-		if obj := object.UnmarshalObject(m); obj != nil {
-			s.PendingKeys[k] = obj
-		}
+		s.PendingKeys[k] = unmarshalTask(m)
 	}
 	s.FailedKeys = make(map[string]object.Object, len(j.FailedKeys))
 	for k, m := range j.FailedKeys {
-		if obj := object.UnmarshalObject(m); obj != nil {
-			s.FailedKeys[k] = obj
-		}
+		s.FailedKeys[k] = unmarshalTask(m)
 	}
 	return nil
 }
@@ -152,6 +148,7 @@ type CheckpointManager struct {
 	keyPrefix        sync.Map               // key -> prefix mapping for fast lookup
 	statsUpdater     func(*CheckpointStats) // callback to update stats before save
 	restoredPrefixes sync.Map               // for dedup: prefixes already restored
+	restoring        chan struct{}          // limits the source checks of all restored prefixes
 }
 
 func newCheckpoint(config *Config) *Checkpoint {
@@ -166,12 +163,17 @@ func newCheckpoint(config *Config) *Checkpoint {
 // NewCheckpointManager creates a new checkpoint manager
 func NewCheckpointManager(src, dst object.ObjectStorage, config *Config) *CheckpointManager {
 	checkpoint := newCheckpoint(config)
+	threads := 1
+	if config != nil {
+		threads = max(config.Threads, 1)
+	}
 	return &CheckpointManager{
 		multipartUploadStore: newMultipartUploadStore(checkpoint.MultipartUploads),
 		dst:                  object.DirStorage(dst),
 		checkpoint:           checkpoint,
 		checkpointKey:        generateCheckpointKey(src.String(), dst.String(), config),
 		stopChan:             make(chan struct{}),
+		restoring:            make(chan struct{}, threads),
 	}
 }
 

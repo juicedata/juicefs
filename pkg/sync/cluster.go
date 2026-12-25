@@ -602,17 +602,29 @@ func launchWorker(address string, config *Config, wg *sync.WaitGroup) {
 	}
 }
 
+func marshalTask(o object.Object) map[string]interface{} {
+	nsize := o.Size()
+	o = withoutSize(o)
+	m := object.MarshalObject(o)
+	if nsize != o.Size() {
+		m["nsize"] = nsize
+	}
+	return m
+}
+
+func unmarshalTask(m map[string]interface{}) object.Object {
+	obj := object.UnmarshalObject(m)
+	if nsize, ok := m["nsize"]; ok {
+		obj = withSize(obj, int64(nsize.(float64)))
+	}
+	return obj
+}
+
 func marshalObjects(objs []object.Object) ([]byte, error) {
 	var arr []map[string]interface{}
 	for _, o := range objs {
 		cp := multipartCheckpoint(o)
-		o = withoutMultipart(o)
-		nsize := o.Size()
-		o = withoutSize(o)
-		obj := object.MarshalObject(o)
-		if nsize != o.Size() {
-			obj["nsize"] = nsize
-		}
+		obj := marshalTask(withoutMultipart(o))
 		if cp != nil {
 			obj["multipart_checkpoint"] = cp
 		}
@@ -629,10 +641,7 @@ func unmarshalObjects(d []byte) ([]object.Object, error) {
 	}
 	var objs []object.Object
 	for _, m := range arr {
-		obj := object.UnmarshalObject(m)
-		if nsize, ok := m["nsize"]; ok {
-			obj = withSize(obj, int64(nsize.(float64)))
-		}
+		obj := unmarshalTask(m)
 		if cpRaw, ok := m["multipart_checkpoint"]; ok {
 			cpBytes, err := json.Marshal(cpRaw)
 			if err == nil {

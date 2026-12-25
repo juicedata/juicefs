@@ -31,7 +31,6 @@ import (
 
 	"github.com/juicedata/juicefs/pkg/object"
 	"github.com/juicedata/juicefs/pkg/utils"
-	"golang.org/x/sync/errgroup"
 )
 
 var dstDelayDelMu sync.Mutex
@@ -316,30 +315,33 @@ func restorePrefixFromCheckpoint(ctx context.Context, tasks chan<- object.Object
 	}
 
 	logger.Debugf("Restore prefix %q from checkpoint, restoreObjs: %d, listDone: %v", prefix, len(objs), listDone)
-	var g errgroup.Group
-	g.SetLimit(max(config.Threads, 1))
+	var wg sync.WaitGroup
 	for _, obj := range objs {
 		incrTotal(1)
-		g.Go(func() error {
+		select {
+		case checkpointMgr.restoring <- struct{}{}:
+		case <-ctx.Done():
+		}
+		if ctx.Err() != nil {
+			break
+		}
+		wg.Go(func() {
+			defer func() { <-checkpointMgr.restoring }()
 			if !config.Dry {
 				if err := checkRetrySource(ctx, src, obj, config); err != nil {
 					if ctx.Err() == nil {
 						skipChangedTask(obj.Key(), err, checkpointMgr)
 					}
-					return nil
+					return
 				}
 			}
 			select {
 			case tasks <- obj:
 			case <-ctx.Done():
 			}
-			return nil
 		})
-		if ctx.Err() != nil {
-			break
-		}
 	}
-	_ = g.Wait()
+	wg.Wait()
 	if ctx.Err() != nil {
 		return true
 	}

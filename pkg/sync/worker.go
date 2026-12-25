@@ -296,35 +296,53 @@ func sameMtime(cur, old time.Time) bool {
 
 func checkRetrySource(ctx context.Context, src object.ObjectStorage, obj object.Object, config *Config) error {
 	size := obj.Size()
-	if size == markDeleteDst || size == markCopyPerms || obj.IsDir() {
+	if size == markDeleteDst {
 		return nil
 	}
 	changed := errors.New("source changed since the task was created, use --checkpoint-force-reset to compare it again")
+	obj = withoutSize(obj)
+	if obj.Size() < 0 {
+		return errors.New("the checkpoint has no size to compare the source with, use --checkpoint-force-reset to compare it again")
+	}
+	var target string
 	var isLink bool
 	if sl, ok := object.As[object.SupportSymlink](src); ok {
-		_, err := sl.Readlink(obj.Key())
+		var err error
+		target, err = sl.Readlink(obj.Key())
 		isLink = err == nil
 	}
-	obj = withoutSize(obj)
-	if config.Links && (isLink || obj.IsSymlink()) {
-		if isLink && obj.IsSymlink() {
-			return nil
-		}
-		if isLink {
+	if config.Links && isLink {
+		if !obj.IsSymlink() || obj.Size() > 0 && int64(len(target)) != obj.Size() {
 			return changed
 		}
+		return nil
 	}
 	cur, err := src.Head(ctx, obj.Key())
 	if errors.Is(err, os.ErrNotExist) || errors.Is(err, utils.ErrExtlink) {
-		if isLink && size == markDeleteSrc {
+		if isLink && !obj.IsSymlink() {
 			return changed
 		}
 		return nil
 	} else if err != nil {
 		return fmt.Errorf("head %s in %s: %w", obj.Key(), src, err)
+	} else if cur == nil {
+		return fmt.Errorf("head %s in %s: no metadata returned", obj.Key(), src)
 	}
-	if config.Links && obj.IsSymlink() || obj.Size() >= 0 && cur.Size() != obj.Size() || !sameMtime(cur.Mtime(), obj.Mtime()) {
+	if cur.IsDir() != obj.IsDir() || config.Links && obj.IsSymlink() {
 		return changed
+	}
+	if obj.IsDir() {
+		return nil
+	}
+	if cur.Size() != obj.Size() {
+		return changed
+	}
+	if !sameMtime(cur.Mtime(), obj.Mtime()) {
+		// Some storages return the current time instead of a stored mtime
+		again, err := src.Head(ctx, obj.Key())
+		if err != nil || again == nil || again.Size() != obj.Size() || again.Mtime().Equal(cur.Mtime()) {
+			return changed
+		}
 	}
 	return nil
 }
