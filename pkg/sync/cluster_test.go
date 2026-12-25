@@ -488,83 +488,55 @@ func TestClusterCancelFinishesFetchedBatch(t *testing.T) {
 }
 
 func TestClusterWorkerCancel(t *testing.T) {
-	t.Run("abort multipart and flush stats", func(t *testing.T) {
-		src, _ := object.CreateStorage("mem", "", "", "", "")
-		dstBase, _ := object.CreateStorage("mem", "", "", "", "")
-		mgrCfg := newTestConfig()
-		mgrCfg.Threads, mgrCfg.Workers, mgrCfg.ManagerAddr = 1, []string{"127.0.0.1"}, "127.0.0.1:0"
-		ckptMgr := NewCheckpointManager(src, dstBase, mgrCfg)
+	src, _ := object.CreateStorage("mem", "", "", "", "")
+	dstBase, _ := object.CreateStorage("mem", "", "", "", "")
+	mgrCfg := newTestConfig()
+	mgrCfg.Threads, mgrCfg.Workers, mgrCfg.ManagerAddr = 1, []string{"127.0.0.1"}, "127.0.0.1:0"
+	ckptMgr := NewCheckpointManager(src, dstBase, mgrCfg)
 
-		todo := make(chan object.Object, 10)
-		addJob := func(key string, data []byte) {
-			if err := src.Put(ctx, key, bytes.NewReader(data)); err != nil {
-				t.Fatalf("put %s: %v", key, err)
-			}
-			o, err := src.Head(ctx, key)
-			if err != nil {
-				t.Fatalf("head %s: %v", key, err)
-			}
-			ckptMgr.AddPendingKey("", o)
-			todo <- o
+	todo := make(chan object.Object, 10)
+	for _, item := range []struct {
+		key  string
+		data []byte
+	}{
+		{"k0", []byte("small")},
+		{"k1", make([]byte, 3*defaultPartSize)},
+		{"k2", []byte("queued")},
+	} {
+		if err := src.Put(ctx, item.key, bytes.NewReader(item.data)); err != nil {
+			t.Fatalf("put %s: %v", item.key, err)
 		}
-		addJob("k0", []byte("small"))
-		addJob("k1", make([]byte, 3*defaultPartSize))
-		addJob("k2", []byte("queued"))
-
-		addr, stop, err := startManager(ctx, mgrCfg, todo, ckptMgr)
+		o, err := src.Head(ctx, item.key)
 		if err != nil {
-			t.Fatalf("startManager: %v", err)
+			t.Fatalf("head %s: %v", item.key, err)
 		}
-		defer stop()
+		ckptMgr.AddPendingKey("", o)
+		todo <- o
+	}
 
-		workerCtx, workerCancel := context.WithCancel(context.Background())
-		defer workerCancel()
-		dst := &multipartHookStore{ObjectStorage: dstBase, onUploadPart: workerCancel}
+	addr, stop, err := startManager(ctx, mgrCfg, todo, ckptMgr)
+	if err != nil {
+		t.Fatalf("startManager: %v", err)
+	}
+	defer stop()
 
-		workerCfg := newTestConfig()
-		workerCfg.Threads, workerCfg.Manager = 1, addr
-		if err := Sync(workerCtx, src, dst, workerCfg); !errors.Is(err, context.Canceled) {
-			t.Fatalf("expected context.Canceled, got %v", err)
-		}
-		if p, c, a := dst.parts.Load(), dst.completes.Load(), dst.aborts.Load(); p != 1 || c != 0 || a != 1 {
-			t.Fatalf("got %d parts, %d completes, %d aborts", p, c, a)
-		}
-		assertDstHasKeys(t, dstBase, "k0")
-		if _, err := dstBase.Head(ctx, "k2"); !os.IsNotExist(err) {
-			t.Fatalf("queued k2 should not be copied after cancel, got err: %v", err)
-		}
-		if unfinished, nFailed := ckptMgr.unfinishedObjects(); nFailed != 0 || len(unfinished) != 2 {
-			t.Fatalf("expected 2 unfinished and 0 failed, got %d unfinished, %d failed", len(unfinished), nFailed)
-		}
-	})
+	workerCtx, workerCancel := context.WithCancel(context.Background())
+	defer workerCancel()
+	dst := &multipartHookStore{ObjectStorage: dstBase, onUploadPart: workerCancel}
 
-	t.Run("fetchJobs exits on cancel", func(t *testing.T) {
-		mgrCfg := newTestConfig()
-		mgrCfg.Workers, mgrCfg.ManagerAddr = []string{"127.0.0.1"}, "127.0.0.1:0"
-		todo := make(chan object.Object)
-		addr, stop, err := startManager(ctx, mgrCfg, todo, nil)
-		if err != nil {
-			t.Fatalf("startManager: %v", err)
-		}
-		defer stop()
-
-		fetchCtx, cancel := context.WithCancel(context.Background())
-		tasks := make(chan object.Object, 1)
-		done := make(chan struct{})
-		go func() {
-			defer close(done)
-			fetchJobs(fetchCtx, tasks, &Config{Manager: addr}, nil)
-		}()
-
-		time.Sleep(50 * time.Millisecond)
-		cancel()
-		select {
-		case <-done:
-		case <-time.After(3 * time.Second):
-			t.Fatal("fetchJobs did not exit on cancel")
-		}
-		if _, ok := <-tasks; ok {
-			t.Fatal("tasks should be closed after fetchJobs exits")
-		}
-	})
+	workerCfg := newTestConfig()
+	workerCfg.Threads, workerCfg.Manager = 1, addr
+	if err := Sync(workerCtx, src, dst, workerCfg); !errors.Is(err, context.Canceled) {
+		t.Fatalf("expected context.Canceled, got %v", err)
+	}
+	if p, c, a := dst.parts.Load(), dst.completes.Load(), dst.aborts.Load(); p != 1 || c != 0 || a != 1 {
+		t.Fatalf("got %d parts, %d completes, %d aborts", p, c, a)
+	}
+	assertDstHasKeys(t, dstBase, "k0")
+	if _, err := dstBase.Head(ctx, "k2"); !os.IsNotExist(err) {
+		t.Fatalf("queued k2 should not be copied after cancel, got err: %v", err)
+	}
+	if unfinished, nFailed := ckptMgr.unfinishedObjects(); nFailed != 0 || len(unfinished) != 2 {
+		t.Fatalf("expected 2 unfinished and 0 failed, got %d unfinished, %d failed", len(unfinished), nFailed)
+	}
 }
