@@ -511,6 +511,7 @@ func TestRetryUnfinished(t *testing.T) {
 		{"same link", true, "nowhere", "nowhere", 0, "", 0, 1},
 		{"changed link", true, "nowhere", "elsewhere", 0, "elsewhere", 1, 0},
 		{"changed deleted link", true, "nowhere", "elsewhere", markDeleteSrc, "elsewhere", 1, 0},
+		{"changed dangling link without --links", false, "nowhere", "elsewhere", markDeleteSrc, "elsewhere", 1, 0},
 		{"file replaced by link", true, "", "nowhere", 0, "nowhere", 1, 0},
 		{"file replaced by link without --links", false, "", "nowhere", 0, "nowhere", 1, 0},
 		{"deleted file replaced by link", true, "", "nowhere", markDeleteSrc, "nowhere", 1, 0},
@@ -563,6 +564,40 @@ func TestRetryUnfinished(t *testing.T) {
 			}
 		})
 	}
+
+	t.Run("single link recorded with its target", func(t *testing.T) {
+		_, _, _, config := setup("retry-single-link", 5, 0)
+		config.Links = true
+		srcDir := t.TempDir() + "/"
+		src, err := object.CreateStorage("file", srcDir, "", "", "")
+		if err != nil {
+			t.Fatal(err)
+		}
+		for name, data := range map[string]string{"target": "olddata", "replacement": "recreated source"} {
+			if err := os.WriteFile(srcDir+name, []byte(data), 0644); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if err := os.Symlink("target", srcDir+"lost"); err != nil {
+			t.Fatal(err)
+		}
+		task, err := src.Head(ctx, "lost")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := checkRetrySource(ctx, src, task, config); err != nil {
+			t.Fatalf("unchanged link: %s", err)
+		}
+		if err := os.Remove(srcDir + "lost"); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink("replacement", srcDir+"lost"); err != nil {
+			t.Fatal(err)
+		}
+		if err := checkRetrySource(ctx, src, task, config); err == nil {
+			t.Fatal("expect an error for a changed link")
+		}
+	})
 
 	t.Run("directory replaced by file", func(t *testing.T) {
 		_, _, _, config := setup("retry-dir", 5, 0)
@@ -648,8 +683,10 @@ func TestRetryUnfinished(t *testing.T) {
 		if err := checkRetrySource(ctx, src, task, config); err != nil {
 			t.Fatalf("unchanged source: %s", err)
 		}
-		data = bytes.Replace(data, []byte(`"nsize":-1,`), nil, 1)
-		data = bytes.Replace(data, []byte(`"size":7`), []byte(`"size":-1`), 1)
+		if !bytes.Contains(data, []byte(`"size":-1`)) {
+			t.Fatalf("expect the marker as size: %s", data)
+		}
+		data = bytes.Replace(data, []byte(`"osize":7,`), nil, 1)
 		if err := json.Unmarshal(data, &state); err != nil {
 			t.Fatal(err)
 		}

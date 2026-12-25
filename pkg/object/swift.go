@@ -101,7 +101,9 @@ func (s *swiftOSS) List(ctx context.Context, prefix, marker, token, delimiter st
 		if delimiter != "" && o.PseudoDirectory {
 			objs[i] = &obj{o.SubDir, 0, time.Unix(0, 0), true, "", ""}
 		} else {
-			objs[i] = &obj{o.Name, o.Bytes, o.LastModified, strings.HasSuffix(o.Name, "/"), "", ""}
+			// Head returns the time rounded up to a second
+			mtime := o.LastModified.Add(time.Second - 1).Truncate(time.Second)
+			objs[i] = &obj{o.Name, o.Bytes, mtime, strings.HasSuffix(o.Name, "/"), "", ""}
 		}
 	}
 	return generateListResult(objs, limit)

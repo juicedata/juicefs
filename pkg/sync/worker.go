@@ -311,15 +311,19 @@ func checkRetrySource(ctx context.Context, src object.ObjectStorage, obj object.
 		target, err = sl.Readlink(obj.Key())
 		isLink = err == nil
 	}
+	sameLink := isLink && obj.IsSymlink() && (obj.Size() == 0 || obj.Size() == int64(len(target)))
 	if config.Links && isLink {
-		if !obj.IsSymlink() || obj.Size() > 0 && int64(len(target)) != obj.Size() {
+		if sameLink {
+			return nil
+		} else if !obj.IsSymlink() {
 			return changed
 		}
-		return nil
+		// a single object is recorded with the size and mtime of the link's target
 	}
+	start := time.Now()
 	cur, err := src.Head(ctx, obj.Key())
 	if errors.Is(err, os.ErrNotExist) || errors.Is(err, utils.ErrExtlink) {
-		if isLink && !obj.IsSymlink() {
+		if isLink && !sameLink {
 			return changed
 		}
 		return nil
@@ -328,7 +332,7 @@ func checkRetrySource(ctx context.Context, src object.ObjectStorage, obj object.
 	} else if cur == nil {
 		return fmt.Errorf("head %s in %s: no metadata returned", obj.Key(), src)
 	}
-	if cur.IsDir() != obj.IsDir() || config.Links && obj.IsSymlink() {
+	if cur.IsDir() != obj.IsDir() || config.Links && obj.IsSymlink() && !isLink {
 		return changed
 	}
 	if obj.IsDir() {
@@ -340,7 +344,7 @@ func checkRetrySource(ctx context.Context, src object.ObjectStorage, obj object.
 	if !sameMtime(cur.Mtime(), obj.Mtime()) {
 		// Some storages return the current time instead of a stored mtime
 		again, err := src.Head(ctx, obj.Key())
-		if err != nil || again == nil || again.Size() != obj.Size() || again.Mtime().Equal(cur.Mtime()) {
+		if cur.Mtime().Before(start) || err != nil || again == nil || again.Size() != obj.Size() || again.Mtime().Equal(cur.Mtime()) {
 			return changed
 		}
 	}

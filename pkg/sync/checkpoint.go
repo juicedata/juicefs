@@ -57,6 +57,25 @@ type prefixStateJSON struct {
 	FailedKeys    map[string]map[string]interface{} `json:"failed_keys"`
 }
 
+// marshalSavedTask keeps the marker in size, where older versions look for it.
+func marshalSavedTask(o object.Object) map[string]interface{} {
+	m := object.MarshalObject(o)
+	if size := withoutSize(o).Size(); size != o.Size() {
+		m["osize"] = size
+	}
+	return m
+}
+
+func unmarshalSavedTask(m map[string]interface{}) object.Object {
+	osize, ok := m["osize"]
+	if !ok {
+		return object.UnmarshalObject(m)
+	}
+	marker := int64(m["size"].(float64))
+	m["size"] = osize
+	return withSize(object.UnmarshalObject(m), marker)
+}
+
 func (s *PrefixState) MarshalJSON() ([]byte, error) {
 	j := prefixStateJSON{
 		ListDone:      s.ListDone,
@@ -66,10 +85,10 @@ func (s *PrefixState) MarshalJSON() ([]byte, error) {
 		FailedKeys:    make(map[string]map[string]interface{}, len(s.FailedKeys)),
 	}
 	for k, obj := range s.PendingKeys {
-		j.PendingKeys[k] = marshalTask(obj)
+		j.PendingKeys[k] = marshalSavedTask(obj)
 	}
 	for k, obj := range s.FailedKeys {
-		j.FailedKeys[k] = marshalTask(obj)
+		j.FailedKeys[k] = marshalSavedTask(obj)
 	}
 	return json.Marshal(j)
 }
@@ -84,11 +103,11 @@ func (s *PrefixState) UnmarshalJSON(data []byte) error {
 	s.ListDepth = j.ListDepth
 	s.PendingKeys = make(map[string]object.Object, len(j.PendingKeys))
 	for k, m := range j.PendingKeys {
-		s.PendingKeys[k] = unmarshalTask(m)
+		s.PendingKeys[k] = unmarshalSavedTask(m)
 	}
 	s.FailedKeys = make(map[string]object.Object, len(j.FailedKeys))
 	for k, m := range j.FailedKeys {
-		s.FailedKeys[k] = unmarshalTask(m)
+		s.FailedKeys[k] = unmarshalSavedTask(m)
 	}
 	return nil
 }
