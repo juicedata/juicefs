@@ -18,7 +18,6 @@ package vfs
 
 import (
 	"fmt"
-	"path"
 	"regexp"
 	"sort"
 	"strconv"
@@ -267,6 +266,9 @@ func (c *CacheFiller) resolve(ctx meta.Context, p string, inode *Ino, attr *Attr
 	}
 	p = strings.Trim(p, "/")
 	err := c.meta.Resolve(ctx, 1, p, inode, attr, false)
+	if err == 0 && attr.Typ == meta.TypeSymlink {
+		err = syscall.ENOTSUP // Resolve can't follow symlink
+	}
 	if err != syscall.ENOTSUP {
 		return err
 	}
@@ -274,8 +276,10 @@ func (c *CacheFiller) resolve(ctx meta.Context, p string, inode *Ino, attr *Attr
 	// Fallback to the default implementation that calls `meta.Lookup` for each directory along the path.
 	// It might be slower for deep directories, but it works for every meta that implements `Lookup`.
 	parent := Ino(1)
+	symlinks := 0
 	ss := strings.Split(p, "/")
-	for i, name := range ss {
+	for i := 0; i < len(ss); i++ {
+		name := ss[i]
 		if len(name) == 0 {
 			continue
 		}
@@ -285,7 +289,7 @@ func (c *CacheFiller) resolve(ctx meta.Context, p string, inode *Ino, attr *Attr
 			break
 		}
 		if i > 0 {
-			if err = c.meta.Access(ctx, parent, MODE_MASK_R|MODE_MASK_X, attr); err != 0 {
+			if err = c.meta.Access(ctx, parent, MODE_MASK_X, attr); err != 0 {
 				return err
 			}
 		}
@@ -293,6 +297,9 @@ func (c *CacheFiller) resolve(ctx meta.Context, p string, inode *Ino, attr *Attr
 			return err
 		}
 		if attr.Typ == meta.TypeSymlink {
+			if symlinks++; symlinks > 40 {
+				return syscall.ELOOP
+			}
 			var buf []byte
 			if err = c.meta.ReadLink(ctx, *inode, &buf); err != 0 {
 				return err
@@ -301,10 +308,10 @@ func (c *CacheFiller) resolve(ctx meta.Context, p string, inode *Ino, attr *Attr
 			if strings.HasPrefix(target, "/") || strings.Contains(target, "://") {
 				return syscall.ENOTSUP
 			}
-			target = path.Join(strings.Join(ss[:i], "/"), target)
-			if err = c.resolve(ctx, target, inode, attr); err != 0 {
-				return err
-			}
+			// walk the target from the current directory
+			ss = append(strings.Split(target, "/"), ss[i+1:]...)
+			i = -1
+			continue
 		}
 		parent = *inode
 	}
