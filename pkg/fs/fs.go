@@ -1208,10 +1208,9 @@ func (fs *FileSystem) doResolve(ctx meta.Context, p string, followLastSymlink, r
 	var inode Ino
 	var attr = &Attr{}
 
-	// Internal nodes under the root (.trash, .stats, ...) are not entries in meta, so leave them to the fallback.
 	first, _, _ := strings.Cut(strings.TrimPrefix(p, "/"), "/")
-	if fs.conf.FastResolve && len(fs.subdirPrefixes) == 0 && strings.HasPrefix(p, "/") && path.Clean(p) == p &&
-		(first == "" || !vfs.IsSpecialName(first)) {
+	internal := first != "" && vfs.IsSpecialName(first)
+	if fs.conf.FastResolve && !internal && len(fs.subdirPrefixes) == 0 && strings.HasPrefix(p, "/") && path.Clean(p) == p {
 		err = fs.m.Resolve(ctx, 1, p, &inode, attr, false)
 		if err == 0 {
 			fi = AttrToFileInfo(inode, attr)
