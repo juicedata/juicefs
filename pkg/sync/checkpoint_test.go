@@ -18,6 +18,7 @@ package sync
 
 import (
 	"bytes"
+	"io"
 	"math"
 	"os"
 	"reflect"
@@ -681,5 +682,68 @@ func TestCheckpointPlacedAtParentForFileDst(t *testing.T) {
 	wrongBaseKey := "subdir/target" + mgr.checkpointKey
 	if _, err := base.Head(ctx, wrongBaseKey); err == nil {
 		t.Errorf("checkpoint should NOT exist at wrong path %q", wrongBaseKey)
+	}
+}
+
+func TestCheckpointResumeCheckAll(t *testing.T) {
+	src, _ := object.CreateStorage("mem", "ckpt-checkall-src", "", "", "")
+	dst, _ := object.CreateStorage("mem", "ckpt-checkall-dst", "", "", "")
+	srcData := bytes.Repeat([]byte("A"), 1024)
+	dstData := bytes.Repeat([]byte("B"), 1024)
+	for _, key := range []string{"new.bin", "legacy.bin"} {
+		if err := src.Put(ctx, key, bytes.NewReader(srcData)); err != nil {
+			t.Fatalf("put src %s: %v", key, err)
+		}
+		if err := dst.Put(ctx, key, bytes.NewReader(dstData)); err != nil {
+			t.Fatalf("put dst %s: %v", key, err)
+		}
+	}
+	newObj, err := src.Head(ctx, "new.bin")
+	if err != nil {
+		t.Fatalf("head src: %v", err)
+	}
+
+	config := newTestConfig()
+	config.CheckAll = true
+	config.DeleteSrc = true
+	mgr := NewCheckpointManager(src, dst, config)
+	ckpt := &Checkpoint{
+		PrefixState: map[string]*PrefixState{
+			"": {
+				ListDone:      true,
+				LastListedKey: "new.bin",
+				PendingKeys:   map[string]object.Object{"new.bin": withSize(newObj, markChecksum)},
+				FailedKeys:    map[string]object.Object{"legacy.bin": &obj{key: "legacy.bin", size: markChecksum}},
+			},
+		},
+		Config: config,
+	}
+	if err := mgr.Save(ckpt); err != nil {
+		t.Fatalf("save checkpoint: %v", err)
+	}
+	loaded, err := NewCheckpointManager(src, dst, config).Load()
+	if err != nil {
+		t.Fatalf("load checkpoint: %v", err)
+	}
+	if got := loaded.PrefixState[""].PendingKeys["new.bin"]; got.Size() != markChecksum || withoutSize(got).Size() != int64(len(srcData)) {
+		t.Fatalf("got size=%d real=%d, want %d and %d", got.Size(), withoutSize(got).Size(), markChecksum, len(srcData))
+	}
+
+	if err := Sync(ctx, src, dst, config); err != nil {
+		t.Fatalf("Sync resume: %v", err)
+	}
+	for _, key := range []string{"new.bin", "legacy.bin"} {
+		rc, err := dst.Get(ctx, key, 0, -1)
+		if err != nil {
+			t.Fatalf("get dst %s: %v", key, err)
+		}
+		got, _ := io.ReadAll(rc)
+		_ = rc.Close()
+		if !bytes.Equal(got, srcData) {
+			t.Fatalf("dst %s not overwritten after checkpoint resume", key)
+		}
+		if _, err := src.Head(ctx, key); err != nil {
+			t.Fatalf("src %s should not be deleted when content differed: %v", key, err)
+		}
 	}
 }
