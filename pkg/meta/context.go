@@ -143,3 +143,17 @@ func containsGid(ctx Context, gid uint32) bool {
 	}
 	return false
 }
+
+type writebackSetAttrKey struct{}
+
+// WithWritebackSetAttr marks a SetAttr context as coming from a FUSE mount
+// with writeback_cache enabled, where the kernel sends FATTR_MTIME|FATTR_CTIME
+// for dirty writeback flushes and omits FATTR_MTIME_NOW on utimensat(NULL).
+func WithWritebackSetAttr(ctx Context) Context {
+	return ctx.WithValue(writebackSetAttrKey{}, true)
+}
+
+func isWritebackSetAttr(ctx Context) bool {
+	ok, _ := ctx.Value(writebackSetAttrKey{}).(bool)
+	return ok
+}
