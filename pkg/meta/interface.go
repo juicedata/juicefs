@@ -41,7 +41,8 @@ const (
 	ChunkSize = 1 << ChunkBits // 64M
 	// DeleteSlice is a message to delete a slice from object store.
 	DeleteSlice = 1000
-	// CompactChunk is a message to compact a chunk in object store.
+	// CompactChunk asks the object store to compact slices into a new slice.
+	// Arguments are the input slices, output ID, tier ID and CompactionOptions.
 	CompactChunk = 1001
 	// Rmr is a message to remove a directory recursively.
 	Rmr = 1002
@@ -151,6 +152,12 @@ type internalNode struct {
 // Type of control messages
 const CPROGRESS = 0xFE // 16 bytes: progress increment
 const CDATA = 0xFF     // 4 bytes: data length
+
+// CompactionOptions ties compaction I/O and asynchronous cleanup to a session.
+type CompactionOptions struct {
+	Context context.Context
+	Cleanup func(func()) // nil for synchronous calls
+}
 
 // MsgCallback is a callback for messages from meta service.
 type MsgCallback func(...interface{}) error

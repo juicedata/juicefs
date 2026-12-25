@@ -18,6 +18,7 @@ package vfs
 
 import (
 	"context"
+	"syscall"
 	"time"
 
 	"github.com/juicedata/juicefs/pkg/chunk"
@@ -34,13 +35,13 @@ var (
 	})
 )
 
-func readSlice(store chunk.ChunkStore, s *meta.Slice, page *chunk.Page, off int) error {
+func readSlice(ctx context.Context, store chunk.ChunkStore, s *meta.Slice, page *chunk.Page, off int) error {
 	buf := page.Data
 	read := 0
 	reader := store.NewReader(s.Id, int(s.Size))
 	for read < len(buf) {
 		p := page.Slice(read, len(buf)-read)
-		n, err := reader.ReadAt(context.Background(), p, off+int(s.Off))
+		n, err := reader.ReadAt(ctx, p, off+int(s.Off))
 		p.Release()
 		if n == 0 && err != nil {
 			return err
@@ -51,9 +52,29 @@ func readSlice(store chunk.ChunkStore, s *meta.Slice, page *chunk.Page, off int)
 	return nil
 }
 
+// RegisterCompactChunk lets background compaction hand cleanup to the
+// session without changing synchronous compaction or GC.
+func RegisterCompactChunk(m meta.Meta, store chunk.ChunkStore, conf *chunk.Config) {
+	m.OnMsg(meta.CompactChunk, func(args ...interface{}) error {
+		return compact(args[3].(meta.CompactionOptions), *conf, store, args[0].([]meta.Slice), args[1].(uint64), args[2].(uint8))
+	})
+}
+
 func Compact(conf chunk.Config, store chunk.ChunkStore, slices []meta.Slice, id uint64, tierID uint8) error {
+	return compact(meta.CompactionOptions{}, conf, store, slices, id, tierID)
+}
+
+func compact(opts meta.CompactionOptions, conf chunk.Config, store chunk.ChunkStore, slices []meta.Slice, id uint64, tierID uint8) error {
+	ctx := opts.Context
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	for utils.AllocMemory()-store.UsedMemory() > int64(conf.BufferSize)*3/2 {
-		time.Sleep(time.Millisecond * 100)
+		select {
+		case <-ctx.Done():
+			return syscall.EINTR
+		case <-time.After(100 * time.Millisecond):
+		}
 	}
 	var size uint32
 	for _, s := range slices {
@@ -62,11 +83,18 @@ func Compact(conf chunk.Config, store chunk.ChunkStore, slices []meta.Slice, id 
 	compactSizeHistogram.Observe(float64(size))
 	logger.Debugf("compact %d slices (%d bytes) to new slice %d", len(slices), size, id)
 
-	writer := store.NewWriter(id, tierID)
-	writer.SetWriteback(false)
+	// Synchronous compactions only observe cancellation at the memory gate.
+	if opts.Cleanup == nil {
+		ctx = context.Background()
+	}
+	ctx, writer := chunk.NewCompaction(ctx, store, id, tierID, opts.Cleanup)
 
 	var pos int
 	for i, s := range slices {
+		if err := ctx.Err(); err != nil {
+			writer.Abort()
+			return err
+		}
 		if s.Id == 0 {
 			_, err := writer.WriteAt(make([]byte, int(s.Len)), int64(pos))
 			if err != nil {
@@ -80,7 +108,7 @@ func Compact(conf chunk.Config, store chunk.ChunkStore, slices []meta.Slice, id 
 		for read < int(s.Len) {
 			l := min(conf.BlockSize, int(s.Len)-read)
 			p := chunk.NewOffPage(l)
-			if err := readSlice(store, &slices[i], p, read); err != nil {
+			if err := readSlice(ctx, store, &slices[i], p, read); err != nil {
 				logger.Debugf("can't compact to slice %d, retry later, read %d: %s", id, i, err)
 				p.Release()
 				writer.Abort()

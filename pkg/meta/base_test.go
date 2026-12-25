@@ -2314,6 +2314,348 @@ func testCopyFileRange(t *testing.T, m Meta) {
 	}
 }
 
+func newSessionTestMeta(t *testing.T, engine string) Meta {
+	t.Helper()
+	conf := testConfig()
+	conf.NoBGJob = true
+	conf.MaxDeletes = 1
+	var m Meta
+	var err error
+	switch engine {
+	case "badger":
+		m, err = newKVMeta(engine, t.TempDir(), conf)
+	case "sqlite3":
+		m, err = newSQLMeta(engine, t.TempDir()+"/test.db", conf)
+	case "redis":
+		m, err = newRedisMeta(engine, "127.0.0.1:6379/10", conf)
+	}
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, m.Shutdown()) })
+	if r, ok := m.(*redisMeta); ok {
+		// Only remove keys owned by this subtest, even on a standalone Redis.
+		r.prefix = fmt.Sprintf("{compaction-%d}", time.Now().UnixNano())
+		t.Cleanup(func() { require.NoError(t, r.Reset()) })
+	}
+	return m
+}
+
+type failedSessionEngine struct{ engine }
+
+func (failedSessionEngine) cacheACLs(Context) error {
+	return errors.New("failed to load ACLs")
+}
+
+func TestNewSessionRetryAfterFailure(t *testing.T) {
+	for _, engine := range []string{"badger", "sqlite3", "redis"} {
+		t.Run(engine, func(t *testing.T) {
+			m := newSessionTestMeta(t, engine)
+			require.NoError(t, m.Init(testFormat(), false))
+			base := m.getBase()
+			original := base.en
+			base.en = failedSessionEngine{original}
+			require.ErrorContains(t, m.NewSession(false), "failed to load ACLs")
+
+			// A retry replaces sessCtx, so it cannot cancel a previous refresh.
+			done := make(chan struct{})
+			go func() {
+				base.sessWG.Wait()
+				close(done)
+			}()
+			select {
+			case <-done:
+			case <-time.After(time.Second):
+				base.sessCtx.Cancel()
+				<-done
+				t.Fatal("failed session left a worker running")
+			}
+
+			base.en = original
+			require.NoError(t, m.NewSession(false))
+			require.NoError(t, m.CloseSession())
+		})
+	}
+}
+
+type blockedSessionEngine struct {
+	engine
+	started, release chan struct{}
+}
+
+func (e *blockedSessionEngine) cacheACLs(ctx Context) error {
+	err := e.engine.cacheACLs(ctx)
+	close(e.started)
+	<-e.release
+	return err
+}
+
+func TestCloseSessionWaitsForStartup(t *testing.T) {
+	for _, engine := range []string{"badger", "sqlite3", "redis"} {
+		t.Run(engine, func(t *testing.T) {
+			m := newSessionTestMeta(t, engine)
+			require.NoError(t, m.Init(testFormat(), false))
+			base := m.getBase()
+			gate := &blockedSessionEngine{base.en, make(chan struct{}), make(chan struct{})}
+			base.en = gate
+			release := sync.OnceFunc(func() { close(gate.release) })
+			defer release()
+
+			// Pause before the flush and deletion workers have been registered.
+			opened, closed := make(chan error, 1), make(chan error, 1)
+			go func() { opened <- m.NewSession(false) }()
+			select {
+			case <-gate.started:
+			case <-time.After(5 * time.Second):
+				t.Fatal("session startup did not reach cacheACLs")
+			}
+			go func() { closed <- m.CloseSession() }()
+			select {
+			case err := <-closed:
+				t.Errorf("session closed during initialization: %v", err)
+				release()
+				require.NoError(t, <-opened)
+				require.NoError(t, m.CloseSession())
+				return
+			case <-time.After(50 * time.Millisecond):
+			}
+			release()
+			select {
+			case err := <-closed:
+				require.NoError(t, err)
+			case <-time.After(5 * time.Second):
+				t.Fatal("close did not finish after startup")
+			}
+			require.NoError(t, <-opened)
+			require.True(t, base.sessCtx.Canceled())
+			require.Nil(t, base.dslices)
+		})
+	}
+}
+
+func TestCloseSessionWaitsForCompaction(t *testing.T) {
+	for _, engine := range []string{"badger", "sqlite3", "redis"} {
+		t.Run(engine, func(t *testing.T) {
+			testCloseSessionWaitsForCompaction(t, engine)
+		})
+	}
+}
+
+func testCloseSessionWaitsForCompaction(t *testing.T, engine string) {
+	for _, tc := range []struct {
+		name  string
+		count uint32
+		fail  bool
+	}{
+		{"read", 5, false}, {"write", 99, false}, {"failed", 5, true}, {"reopen", 5, false}, {"no-trash", 5, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			m := newSessionTestMeta(t, engine)
+			base := m.getBase()
+			f := testFormat()
+			f.TrashDays, f.BlockSize = 1, 4096
+			if tc.name == "no-trash" {
+				f.TrashDays = 0
+			}
+			var deleted []uint64
+			m.OnMsg(DeleteSlice, func(args ...interface{}) error {
+				deleted = append(deleted, args[0].(uint64))
+				return nil
+			})
+			require.NoError(t, m.Init(f, false))
+			require.Nil(t, base.compactionContext())
+			require.NoError(t, m.NewSession(true))
+			if tc.name == "reopen" {
+				first := base.compactionContext()
+				StopCompactions(m)
+				select {
+				case <-first.Done():
+				default:
+					t.Fatal("compaction still waiting before final flush")
+				}
+				require.False(t, base.sessCtx.Canceled())
+				require.NoError(t, m.CloseSession())
+				require.NoError(t, m.NewSession(true))
+				require.NotEqual(t, first, base.compactionContext())
+			}
+			compactCtx := base.compactionContext()
+			require.NotNil(t, compactCtx)
+			started, gate := make(chan struct{}), make(chan struct{})
+			release := sync.OnceFunc(func() { close(gate) })
+			defer release()
+			m.OnMsg(CompactChunk, func(args ...interface{}) error {
+				opts := args[3].(CompactionOptions)
+				if opts.Context != compactCtx || opts.Cleanup == nil {
+					t.Error("missing session compaction options")
+				}
+				if tc.fail && opts.Cleanup != nil {
+					// A failed callback can return while its last PUT is pending.
+					opts.Cleanup(func() { close(started); <-gate })
+					return errors.New("simulated upload failure")
+				}
+				close(started)
+				<-gate
+				return nil
+			})
+			ctx := Background()
+			var ino Ino
+			require.Zero(t, m.Create(ctx, RootInode, "f", 0644, 0, 0, &ino, &Attr{}))
+			// Reads trigger compaction at five slices and writes at 99.
+			var ids []uint64
+			for i := uint32(0); i < tc.count; i++ {
+				var id uint64
+				require.Zero(t, m.NewSlice(ctx, &id))
+				ids = append(ids, id)
+				require.Zero(t, m.Write(ctx, ino, 0, i*4096, Slice{Id: id, Size: 4096, Len: 4096}, time.Now()))
+			}
+			if tc.name != "write" {
+				var ss []Slice
+				require.Zero(t, m.Read(ctx, ino, 0, &ss))
+			}
+			require.Zero(t, m.Close(ctx, ino))
+			select {
+			case <-started:
+			case <-time.After(5 * time.Second):
+				t.Fatal("no compaction")
+			}
+			closed := make(chan error, 1)
+			go func() { closed <- m.CloseSession() }()
+			select {
+			case <-compactCtx.Done():
+			case <-time.After(5 * time.Second):
+				t.Fatal("session not closing")
+			}
+			select {
+			case err := <-closed:
+				release()
+				require.Eventually(t, func() bool {
+					base.Lock()
+					defer base.Unlock()
+					return len(base.compacting) == 0
+				}, 5*time.Second, time.Millisecond)
+				t.Fatalf("CloseSession returned during upload: %v", err)
+			case <-time.After(50 * time.Millisecond):
+			}
+			release()
+			select {
+			case err := <-closed:
+				require.NoError(t, err)
+			case <-time.After(5 * time.Second):
+				t.Fatal("session did not drain")
+			}
+			out := make(map[Ino][]Slice)
+			require.Zero(t, m.ScanSlices(ctx, &ScanSlicesOption{}, func(ino Ino, s Slice) error {
+				out[ino] = append(out[ino], s)
+				return nil
+			}))
+			if tc.fail {
+				require.Len(t, out[ino], int(tc.count))
+				require.Empty(t, out[RootInode])
+			} else {
+				require.Len(t, out[ino], 1)
+				if f.TrashDays == 0 {
+					require.ElementsMatch(t, ids, deleted)
+					require.Empty(t, out[RootInode])
+				} else {
+					require.Len(t, out[RootInode], int(tc.count))
+					require.Empty(t, deleted)
+				}
+			}
+		})
+	}
+}
+
+type heartbeatEngine struct {
+	engine
+	renewed chan struct{}
+}
+
+func (e *heartbeatEngine) doRefreshSession() error {
+	if err := e.engine.doRefreshSession(); err != nil {
+		return err
+	}
+	select {
+	case e.renewed <- struct{}{}:
+	default:
+	}
+	return nil
+}
+
+func TestStopCompactionsKeepsHeartbeat(t *testing.T) {
+	for _, name := range []string{"badger", "sqlite3", "redis"} {
+		t.Run(name, func(t *testing.T) {
+			m := newSessionTestMeta(t, name)
+			require.NoError(t, m.Init(testFormat(), false))
+			base := m.getBase()
+			base.conf.Heartbeat = 10 * time.Millisecond
+			e := &heartbeatEngine{base.en, make(chan struct{}, 1)}
+			base.en = e
+			require.NoError(t, m.NewSession(true))
+			defer func() { require.NoError(t, m.CloseSession()) }()
+
+			StopCompactions(m)
+			// A slow final FlushAll still needs a live session. Discard any
+			// renewal that may have started before StopCompactions returned.
+			select {
+			case <-e.renewed:
+			default:
+			}
+			select {
+			case <-e.renewed:
+			case <-time.After(2 * time.Second):
+				t.Fatal("session stopped renewing during final flush")
+			}
+		})
+	}
+}
+
+func TestCloseSessionWaitsForReload(t *testing.T) {
+	conf := testConfig()
+	conf.Heartbeat = 10 * time.Millisecond
+	m, err := newKVMeta("badger", t.TempDir(), conf)
+	require.NoError(t, err)
+	defer m.Shutdown()
+	require.NoError(t, m.Init(testFormat(), false))
+	base := m.getBase()
+	started, gate := make(chan struct{}), make(chan struct{})
+	release := sync.OnceFunc(func() { close(gate) })
+	defer release()
+	conf.ReadOnly = true
+	// Make the first refresh observe a change in the stored format.
+	stale := m.GetFormat()
+	stale.TrashDays++
+	base.setFormat(&stale)
+	m.OnReload(func(*Format) error {
+		close(started)
+		<-gate
+		return nil
+	})
+	require.NoError(t, m.NewSession(true))
+	require.Zero(t, base.sid)
+	select {
+	case <-started:
+	case <-time.After(5 * time.Second):
+		t.Fatal("reload did not start")
+	}
+	closed := make(chan error, 1)
+	go func() { closed <- m.CloseSession() }()
+	select {
+	case <-base.sessCtx.Done():
+	case <-time.After(5 * time.Second):
+		t.Fatal("session not closing")
+	}
+	select {
+	case <-closed:
+		t.Fatal("session closed during reload")
+	case <-time.After(50 * time.Millisecond):
+	}
+	release()
+	select {
+	case err := <-closed:
+		require.NoError(t, err)
+	case <-time.After(5 * time.Second):
+		t.Fatal("session did not drain")
+	}
+}
+
 func testCloseSession(t *testing.T, m Meta) {
 	// reset session
 	m.getBase().sid = 0

@@ -327,12 +327,13 @@ func (m *redisMeta) Shutdown() error {
 
 // Override NewSession to initialize client-side cache after session is created
 func (m *redisMeta) NewSession(record bool) error {
-	// First, create the session normally
-	err := m.baseMeta.NewSession(record)
-	if err != nil {
+	m.sessionLifecycle.Lock()
+	defer m.sessionLifecycle.Unlock()
+	if err := m.startSession(record); err != nil {
 		return err
 	}
-	go m.preloadCache()
+	ctx := m.sessCtx
+	m.sessWG.Go(func() { m.preloadCache(ctx) })
 	return nil
 }
 

@@ -571,9 +571,7 @@ func NewJFS(endpoint, mountpoint string) (object.ObjectStorage, error) {
 	metaCli.OnMsg(meta.DeleteSlice, func(args ...interface{}) error {
 		return store.Remove(args[0].(uint64), int(args[1].(uint32)))
 	})
-	metaCli.OnMsg(meta.CompactChunk, func(args ...interface{}) error {
-		return vfs.Compact(*chunkConf, store, args[0].([]meta.Slice), args[1].(uint64), args[2].(uint8))
-	})
+	vfs.RegisterCompactChunk(metaCli, store, chunkConf)
 	err = metaCli.NewSession(false)
 	if err != nil {
 		return nil, fmt.Errorf("new session: %s", err)

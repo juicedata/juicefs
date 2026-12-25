@@ -169,12 +169,7 @@ func (s *rSlice) ReadAt(ctx context.Context, page *Page, off int) (n int, err er
 	return len(p), nil
 }
 
-func (s *rSlice) delete(indx int) error {
-	key := s.key(indx)
-	return s.store.delete(key)
-}
-
-func (s *rSlice) Remove() error {
+func (s *rSlice) remove(cleanup bool) error {
 	if s.length == 0 {
 		// no block
 		return nil
@@ -191,7 +186,7 @@ func (s *rSlice) Remove() error {
 
 	var err error
 	for i := 0; i <= lastIndx; i++ {
-		if e := s.delete(i); e != nil {
+		if e := s.store.delete(s.key(i), cleanup); e != nil {
 			err = e
 		}
 	}
@@ -227,13 +222,14 @@ func freePage(p *Page) {
 // slice for write only
 type wSlice struct {
 	rSlice
-	pages       [][]*Page
-	uploaded    int
-	errors      chan error
-	uploadError error
-	pendings    int
-	writeback   bool
-	tierID      uint8
+	pages        [][]*Page
+	uploaded     int
+	errors       chan error
+	uploadFailed atomic.Bool
+	uploads      *compactionIO
+	pendings     int
+	writeback    bool
+	tierID       uint8
 }
 
 func sliceForWrite(id uint64, store *cachedStore, tierID uint8) *wSlice {
@@ -244,6 +240,28 @@ func sliceForWrite(id uint64, store *cachedStore, tierID uint8) *wSlice {
 		writeback: store.conf.Writeback,
 		tierID:    tierID,
 	}
+}
+
+// Background compaction must drain workers and actual requests, including
+// calls still using the store after WithTimeout returns.
+type compactionIO struct {
+	sync.WaitGroup
+	ctx     context.Context
+	active  atomic.Int32 // PUTs only
+	cleanup func(func())
+}
+
+type compactionKey struct{}
+
+// NewCompaction returns the read context and writer for the same compaction.
+func NewCompaction(ctx context.Context, store ChunkStore, id uint64, tierID uint8, cleanup func(func())) (context.Context, Writer) {
+	w := store.NewWriter(id, tierID)
+	w.SetWriteback(false)
+	if s, ok := w.(*wSlice); ok && cleanup != nil {
+		s.uploads = &compactionIO{ctx: ctx, cleanup: cleanup}
+		ctx = context.WithValue(ctx, compactionKey{}, s.uploads)
+	}
+	return ctx, w
 }
 
 func (s *wSlice) SetID(id uint64) {
@@ -299,17 +317,46 @@ func (s *wSlice) WriteAt(p []byte, off int64) (n int, err error) {
 	return n, nil
 }
 
-func (store *cachedStore) put(ctx context.Context, key string, p *Page) error {
+func waitForIO(ctx context.Context, delay time.Duration) error {
+	if delay <= 0 {
+		return ctx.Err()
+	}
+	if ctx.Done() == nil {
+		time.Sleep(delay)
+		return nil
+	}
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-time.After(delay):
+		return nil
+	}
+}
+
+func (store *cachedStore) put(ctx context.Context, key string, p *Page, uploads *compactionIO) error {
 	if store.upLimit != nil {
-		store.upLimit.Wait(int64(len(p.Data)))
+		if err := waitForIO(ctx, store.upLimit.Take(int64(len(p.Data)))); err != nil {
+			return err
+		}
 	}
 	p.Acquire()
 	var (
 		reqID string
 		sc    = object.DefaultStorageClass
 	)
+	if uploads != nil {
+		uploads.Add(1)
+		uploads.active.Add(1)
+	}
 	return utils.WithTimeout(ctx, func(ctx context.Context) error {
+		if uploads != nil {
+			defer uploads.Done()
+			defer uploads.active.Add(-1)
+		}
 		defer p.Release()
+		if err := ctx.Err(); err != nil {
+			return err
+		}
 		st := time.Now()
 		err := store.storage.Put(ctx, key, bytes.NewReader(p.Data), object.WithRequestID(&reqID), object.WithStorageClass(&sc))
 		used := time.Since(st)
@@ -323,19 +370,33 @@ func (store *cachedStore) put(ctx context.Context, key string, p *Page) error {
 	}, store.conf.PutTimeout)
 }
 
-func (store *cachedStore) delete(key string) error {
+func (store *cachedStore) delete(key string, cleanup bool) error {
 	st := time.Now()
 	var reqID string
-	err := utils.WithTimeout(context.TODO(), func(ctx context.Context) error {
+	remove := func(ctx context.Context) error {
 		return store.storage.Delete(ctx, key, object.WithRequestID(&reqID))
-	}, store.conf.PutTimeout)
+	}
+	var err error
+	if cleanup {
+		// Session cleanup must join the actual DELETE, even on timeout.
+		ctx, cancel := context.WithTimeout(context.Background(), store.conf.PutTimeout)
+		defer cancel()
+		err = remove(ctx)
+	} else {
+		err = utils.WithTimeout(context.Background(), remove, store.conf.PutTimeout)
+	}
+	// A timed-out backend may still be writing its request ID.
+	var loggedID string
+	if !errors.Is(err, utils.ErrFuncTimeout) {
+		loggedID = reqID
+	}
 	used := time.Since(st)
 	if err != nil && (strings.Contains(err.Error(), "NoSuchKey") ||
 		strings.Contains(err.Error(), "not found") ||
 		strings.Contains(err.Error(), "No such file")) {
 		err = nil
 	}
-	logRequest("DELETE", key, "", reqID, err, used)
+	logRequest("DELETE", key, "", loggedID, err, used)
 	store.objectReqsHistogram.WithLabelValues("DELETE", "").Observe(used.Seconds())
 	if err != nil {
 		store.objectReqErrors.Add(1)
@@ -344,39 +405,44 @@ func (store *cachedStore) delete(key string) error {
 }
 
 func (store *cachedStore) upload(ctx context.Context, key string, block *Page, s *wSlice) error {
+	var uploads *compactionIO
+	if s != nil {
+		uploads = s.uploads
+	}
 	sync := s != nil
 	blen := len(block.Data)
-	bufSize := store.compressor.CompressBound(blen)
-	var buf *Page
-	if bufSize > blen {
-		buf = NewOffPage(bufSize)
-	} else {
-		buf = block
-		buf.Acquire()
-	}
-	defer buf.Release()
 	if sync && (blen < store.conf.BlockSize || store.conf.CacheLargeWrite) {
-		// block will be freed after written into disk
 		store.bcache.cache(key, block, false, false)
 	}
-	n, err := store.compressor.Compress(buf.Data, block.Data)
-	block.Release()
-	if err != nil {
-		return fmt.Errorf("Compress block key %s: %s", key, err)
+	// Staging or a cache write may still be reading block. Pass uncompressed
+	// data directly to PUT without copying onto it or reslicing it.
+	buf := block
+	if bound := store.compressor.CompressBound(blen); bound > blen {
+		buf = NewOffPage(bound)
+		n, err := store.compressor.Compress(buf.Data, block.Data)
+		block.Release()
+		if err != nil {
+			buf.Release()
+			return fmt.Errorf("Compress block key %s: %s", key, err)
+		}
+		buf.Data = buf.Data[:n]
 	}
-	buf.Data = buf.Data[:n]
+	defer buf.Release()
 
+	var err error
 	try, max := 0, 3
 	if sync {
 		max = store.conf.MaxRetries + 1
 	}
 	for ; try < max; try++ {
-		time.Sleep(time.Second * time.Duration(try*try))
-		if s != nil && s.uploadError != nil {
+		if err := waitForIO(ctx, time.Second*time.Duration(try*try)); err != nil {
+			return err
+		}
+		if s != nil && s.uploadFailed.Load() {
 			err = fmt.Errorf("(cancelled) upload block %s: %s (after %d tries)", key, err, try)
 			break
 		}
-		if err = store.put(ctx, key, buf); err == nil {
+		if err = store.put(ctx, key, buf, uploads); err == nil {
 			break
 		}
 		logger.Debugf("Upload %s: %s (try %d)", key, err, try+1)
@@ -393,8 +459,14 @@ func (s *wSlice) upload(indx int) {
 	pages := s.pages[indx]
 	s.pages[indx] = nil
 	s.pendings++
+	if s.uploads != nil {
+		s.uploads.Add(1)
+	}
 
 	go func() {
+		if s.uploads != nil {
+			defer s.uploads.Done()
+		}
 		var block *Page
 		var off int
 		if len(pages) == 1 {
@@ -410,7 +482,11 @@ func (s *wSlice) upload(indx int) {
 		if off != blen {
 			panic(fmt.Sprintf("block length does not match: %v != %v", off, blen))
 		}
-		ctx := context.WithValue(context.Background(), object.TierKey{}, s.tierID)
+		ctx := context.Background()
+		if s.uploads != nil {
+			ctx = s.uploads.ctx
+		}
+		ctx = context.WithValue(ctx, object.TierKey{}, s.tierID)
 		if s.writeback && blen < s.store.conf.WritebackThresholdSize {
 			block.Acquire()
 			const (
@@ -461,8 +537,14 @@ func (s *wSlice) upload(indx int) {
 				return
 			}
 		}
-		s.store.currentUpload <- struct{}{}
-		defer func() { <-s.store.currentUpload }()
+		select {
+		case s.store.currentUpload <- struct{}{}:
+			defer func() { <-s.store.currentUpload }()
+		case <-ctx.Done():
+			block.Release()
+			s.errors <- ctx.Err()
+			return
+		}
 		s.errors <- s.store.upload(ctx, key, block, s)
 	}()
 }
@@ -504,23 +586,41 @@ func (s *wSlice) Finish(length int) error {
 	}
 	for i := 0; i < s.pendings; i++ {
 		if err := <-s.errors; err != nil {
-			s.uploadError = err
+			s.uploadFailed.Store(true)
 			return err
 		}
+	}
+	if s.uploads != nil && s.uploads.active.Load() != 0 {
+		// A retry succeeded, but publishing its key while an old PUT can still
+		// overwrite it would race later deletion, even from another client.
+		return fmt.Errorf("compaction PUT still running after retry: %w", utils.ErrFuncTimeout)
 	}
 	return nil
 }
 
 func (s *wSlice) Abort() {
+	// upload detaches submitted pages before starting the worker. Free the
+	// rest now so a stalled PUT cannot keep a sparse output in memory.
 	for i := range s.pages {
 		for _, b := range s.pages[i] {
 			freePage(b)
 		}
 		s.pages[i] = nil
 	}
-	// delete uploaded blocks
-	s.length = s.uploaded
-	_ = s.Remove()
+	if s.uploads == nil {
+		s.length = s.uploaded
+		_ = s.remove(false)
+		return
+	}
+	s.uploadFailed.Store(true)
+	s.uploads.cleanup(func() {
+		s.uploads.Wait()
+		// FlushTo rounds up, but a partial block's key uses the real length.
+		s.length = min(s.uploaded, s.length)
+		if err := s.remove(true); err != nil {
+			logger.Warnf("remove aborted slice %d: %s", s.id, err)
+		}
+	})
 }
 
 // Config contains options for cachedStore
@@ -708,9 +808,32 @@ type getResult struct {
 	sc    string
 }
 
+// Register the owner of a shared GET before launching it. A canceled waiter
+// can leave immediately, but cleanup must wait through body.Read and Close.
+func (store *cachedStore) withGetTimeout(ctx context.Context, get func(context.Context) error) error {
+	group, _ := ctx.Value(compactionKey{}).(*compactionIO)
+	if group == nil {
+		return utils.WithTimeout(ctx, get, store.conf.GetTimeout)
+	}
+	group.Add(1)
+	return utils.WithTimeout(ctx, func(c context.Context) error {
+		defer group.Done()
+		return get(c)
+	}, store.conf.GetTimeout)
+}
+
+// Only session-owned compactions cancel queue and bandwidth waits on shutdown.
+func compactionWaitContext(ctx context.Context) context.Context {
+	if ctx.Value(compactionKey{}) != nil {
+		return ctx
+	}
+	return context.Background()
+}
+
 func (store *cachedStore) loadRange(ctx context.Context, key string, page *Page, off int) (int, error) {
 	p := page.Data
-	fullPage, err := store.group.TryPiggyback(key)
+	waitCtx := compactionWaitContext(ctx)
+	fullPage, err := store.group.tryPiggyback(waitCtx, key)
 	if fullPage != nil {
 		defer fullPage.Release()
 		if err == nil { // piggybacked a full read
@@ -719,24 +842,33 @@ func (store *cachedStore) loadRange(ctx context.Context, key string, page *Page,
 		}
 	}
 
-	store.currentDownload <- struct{}{}
-	defer func() { <-store.currentDownload }()
+	select {
+	case store.currentDownload <- struct{}{}:
+		defer func() { <-store.currentDownload }()
+	case <-waitCtx.Done():
+		return 0, ctx.Err()
+	}
 	if store.downLimit != nil {
-		store.downLimit.Wait(int64(len(p)))
+		if err := waitForIO(waitCtx, store.downLimit.Take(int64(len(p)))); err != nil {
+			return 0, err
+		}
 	}
 
 	tmp := getResult{sc: object.DefaultStorageClass}
 	start := time.Now()
 	page.Acquire()
-	err = utils.WithTimeout(ctx, func(cCtx context.Context) error {
+	err = store.withGetTimeout(ctx, func(cCtx context.Context) error {
 		defer page.Release()
+		if err := cCtx.Err(); err != nil {
+			return err
+		}
 		in, getErr := store.storage.Get(cCtx, key, int64(off), int64(len(p)), object.WithRequestID(&tmp.reqID), object.WithStorageClass(&tmp.sc))
 		if getErr == nil {
 			tmp.n, getErr = io.ReadFull(in, p)
 			_ = in.Close()
 		}
 		return getErr
-	}, store.conf.GetTimeout)
+	})
 
 	used := time.Since(start)
 	res := getResult{sc: object.DefaultStorageClass}
@@ -750,7 +882,9 @@ func (store *cachedStore) loadRange(ctx context.Context, key string, page *Page,
 	store.objectDataBytes.WithLabelValues("GET", res.sc).Add(float64(res.n))
 	store.objectReqsHistogram.WithLabelValues("GET", res.sc).Observe(used.Seconds())
 	if err == nil {
-		store.fetcher.fetch(key)
+		if ctx.Value(compactionKey{}) == nil {
+			store.fetcher.fetch(key)
+		}
 		return res.n, nil
 	}
 	store.objectReqErrors.Add(1)
@@ -768,13 +902,20 @@ func (store *cachedStore) load(ctx context.Context, key string, page *Page, cach
 			err = fmt.Errorf("recovered from %s", e)
 		}
 	}()
-	store.currentDownload <- struct{}{}
-	defer func() { <-store.currentDownload }()
+	waitCtx := compactionWaitContext(ctx)
+	select {
+	case store.currentDownload <- struct{}{}:
+		defer func() { <-store.currentDownload }()
+	case <-waitCtx.Done():
+		return ctx.Err()
+	}
 	needed := store.compressor.CompressBound(len(page.Data))
 	compressed := needed > len(page.Data)
 	// we don't know the actual size for compressed block
 	if store.downLimit != nil && !compressed {
-		store.downLimit.Wait(int64(len(page.Data)))
+		if err := waitForIO(waitCtx, store.downLimit.Take(int64(len(page.Data)))); err != nil {
+			return err
+		}
 	}
 	var (
 		p     *Page
@@ -789,9 +930,12 @@ func (store *cachedStore) load(ctx context.Context, key string, page *Page, cach
 	}
 	tmp := getResult{sc: object.DefaultStorageClass}
 	p.Acquire()
-	err = utils.WithTimeout(ctx, func(cCtx context.Context) error {
+	err = store.withGetTimeout(ctx, func(cCtx context.Context) error {
 		defer p.Release()
 		// it will be retried in the upper layer.
+		if err := cCtx.Err(); err != nil {
+			return err
+		}
 		in, getErr := store.storage.Get(cCtx, key, 0, -1, object.WithRequestID(&tmp.reqID), object.WithStorageClass(&tmp.sc))
 		if getErr == nil {
 			tmp.n, getErr = io.ReadFull(in, p.Data)
@@ -801,7 +945,7 @@ func (store *cachedStore) load(ctx context.Context, key string, page *Page, cach
 			getErr = nil
 		}
 		return getErr
-	}, store.conf.GetTimeout)
+	})
 	if errors.Is(err, context.Canceled) {
 		return err
 	}
@@ -812,7 +956,9 @@ func (store *cachedStore) load(ctx context.Context, key string, page *Page, cach
 	}
 	logRequest("GET", key, "", res.reqID, err, used)
 	if store.downLimit != nil && compressed {
-		store.downLimit.Wait(int64(res.n))
+		if err := waitForIO(waitCtx, store.downLimit.Take(int64(res.n))); err != nil {
+			return err
+		}
 	}
 	store.objectDataBytes.WithLabelValues("GET", res.sc).Add(float64(res.n))
 	store.objectReqsHistogram.WithLabelValues("GET", res.sc).Observe(used.Seconds())
@@ -1099,7 +1245,7 @@ func (store *cachedStore) uploadStagingFile(key string, stagingPath string) {
 	store.stageBlockDelay.Add(time.Since(item.ts).Seconds())
 	if err = store.upload(ctx, key, block, nil); err == nil {
 		if !store.isPendingValid(key) { // Delete leaked objects if it's already deleted by other goroutines
-			err := store.delete(key)
+			err := store.delete(key, false)
 			logger.Infof("Key %s is not needed, abandoned, err: %v", key, err)
 		} else {
 			store.bcache.uploaded(key, blen)
@@ -1188,7 +1334,7 @@ func (store *cachedStore) NewWriter(id uint64, tierID uint8) Writer {
 
 func (store *cachedStore) Remove(id uint64, length int) error {
 	r := sliceForRead(id, length, store)
-	return r.Remove()
+	return r.remove(false)
 }
 
 // blockIndexes returns the indexes of the blocks overlapping parts, in

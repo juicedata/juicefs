@@ -47,6 +47,29 @@ func TestNewCacheStore(t *testing.T) {
 	require.Equal(t, conf.CacheExpire/2, s.stagedBlockCooldown)
 }
 
+func TestConcurrentCacheSpaceChecks(t *testing.T) {
+	conf := defaultConf
+	conf.CacheEviction = EvictionNone
+	conf.FreeSpace = 0.1
+	cache := newTestCacheStore(t.TempDir(), &conf, nil)
+	cache.m = new(cacheManagerMetrics)
+	cache.m.initMetrics()
+	page := NewPage([]byte("test"))
+	defer page.Release()
+
+	// A refresh can race with both admission checks even if space is unchanged.
+	full := DiskFreeRatio{br: 0.01}
+	cache.updateFullFlags(full)
+	var wg sync.WaitGroup
+	wg.Go(func() { cache.updateFullFlags(full) })
+	_, err := cache.stage("0_0_4", page.Data, 0)
+	cache.cache("0_0_4", page, false, false)
+	wg.Wait()
+
+	require.ErrorIs(t, err, errStageFull)
+	require.Empty(t, cache.pending)
+}
+
 func TestScanCached(t *testing.T) {
 	var err error
 	cfg := defaultConf

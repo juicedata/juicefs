@@ -101,9 +101,7 @@ func newBackend(name, metaURL string, conf *Config) (backend, error) {
 	m.OnMsg(meta.DeleteSlice, func(args ...interface{}) error {
 		return store.Remove(args[0].(uint64), int(args[1].(uint32)))
 	})
-	m.OnMsg(meta.CompactChunk, func(args ...interface{}) error {
-		return vfs.Compact(*chunkConf, store, args[0].([]meta.Slice), args[1].(uint64), args[2].(uint8))
-	})
+	vfs.RegisterCompactChunk(m, store, chunkConf)
 	if err = m.NewSession(!conf.NoSession); err != nil {
 		_ = m.CloseSession()
 		return fail(fmt.Errorf("new session: %w", err))
