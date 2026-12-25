@@ -374,6 +374,8 @@ func testMetaClient(t *testing.T, m Meta) {
 	if err := m.Init(testFormat(), true); err != nil {
 		t.Fatalf("initialize failed: %s", err)
 	}
+	// Check the fresh root before any directory updates can populate its stats.
+	require.NoError(t, m.Check(ctx, "/", &CheckOpt{Recursive: true}))
 	if err := m.Init(&Format{Name: "test2"}, false); err == nil { // not allowed
 		t.Fatalf("change name without --force is not allowed")
 	}
