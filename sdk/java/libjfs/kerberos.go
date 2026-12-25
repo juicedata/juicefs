@@ -455,7 +455,7 @@ func (k *kerberos) getVol(volname string) *volParams {
 	return k.vols[volname]
 }
 
-func (k *kerberos) auth(volname, user, realUser, group, ips, hostname string, reqBytes []byte) syscall.Errno {
+func (k *kerberos) auth(vol *volParams, volname, user, realUser, group, ips, hostname string, reqBytes []byte) syscall.Errno {
 	krb5Token := spnego.KRB5Token{}
 	err := krb5Token.Unmarshal(reqBytes)
 	req := krb5Token.APReq
@@ -463,7 +463,6 @@ func (k *kerberos) auth(volname, user, realUser, group, ips, hostname string, re
 		logger.Errorf("invalid AP_REQ: %s", err)
 		return syscall.EINVAL
 	}
-	vol := k.getVol(volname)
 	if vol == nil || vol.keytab == nil {
 		logger.Errorf("server keytab for %s not setted", volname)
 		return syscall.ENODATA
@@ -644,9 +643,9 @@ func (k *kerberos) cleanupTokens() {
 	}
 }
 
-func (k *kerberos) loadConf(name, content string, jfs *fs.FileSystem) {
+func parseKerbConf(name, content string, m meta.Meta) *volParams {
 	vol := &volParams{
-		m:       jfs.Meta(),
+		m:       m,
 		life:    defaultLife,
 		renew:   defaultRenew,
 		proxies: make(map[string]*proxyParam),
@@ -681,11 +680,19 @@ func (k *kerberos) loadConf(name, content string, jfs *fs.FileSystem) {
 		}
 		vol.parse(keySuffix, key, value)
 	}
+	return vol
+}
+
+func (k *kerberos) setVol(name string, vol *volParams, jfs *fs.FileSystem) {
 	jfs.Superuser = vol.superuser
 	jfs.Supergroup = vol.supergroup
 	k.mu.Lock()
 	k.vols[name] = vol
 	k.mu.Unlock()
+}
+
+func (k *kerberos) loadConf(name, content string, jfs *fs.FileSystem) {
+	k.setVol(name, parseKerbConf(name, content, jfs.Meta()), jfs)
 }
 
 func (k *kerberos) init() int {

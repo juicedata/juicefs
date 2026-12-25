@@ -332,7 +332,10 @@ func (m *redisMeta) NewSession(record bool) error {
 	if err != nil {
 		return err
 	}
-	go m.preloadCache()
+	if m.cache != nil && m.cache.preload > 0 {
+		m.sessWG.Add(1)
+		go m.preloadCache(m.sessCtx)
+	}
 	return nil
 }
 
