@@ -617,7 +617,7 @@ func (m *redisMeta) dumpSymlinks(ctx context.Context, ch chan<- *dumpedResult, k
 		if err != nil {
 			continue // key "setting"
 		}
-		ps.Target = unescape(v.(string))
+		ps.Target = []byte(v.(string))
 		syms = append(syms, ps)
 	}
 

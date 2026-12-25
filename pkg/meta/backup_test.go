@@ -20,6 +20,7 @@ import (
 	"bytes"
 	"encoding/binary"
 	"errors"
+	"fmt"
 	"io"
 	"os"
 	"path/filepath"
@@ -71,6 +72,49 @@ func TestDumpMetaV2RecordsSource(t *testing.T) {
 			}
 			if footer.Msg.Source != source {
 				t.Fatalf("source: got %s, want %s", footer.Msg.Source, source)
+			}
+		})
+	}
+}
+
+func TestDumpMetaV2SymlinkTargets(t *testing.T) {
+	for _, engine := range []string{"redis", "sqlite3", "badger"} {
+		t.Run(engine, func(t *testing.T) {
+			ctx := Background()
+			src := newBackupTestMeta(t, engine)
+			if err := src.Init(&Format{Name: "test"}, true); err != nil {
+				t.Fatal(err)
+			}
+			targets := []string{"item%41", "dir/a%20b%25", "%00", "100%", "plain", "\xff%2F"}
+			inodes := make([]Ino, len(targets))
+			for i, target := range targets {
+				if st := src.Symlink(ctx, RootInode, fmt.Sprintf("link%d", i), target, &inodes[i], &Attr{}); st != 0 {
+					t.Fatal(st)
+				}
+			}
+			var data bytes.Buffer
+			if err := src.DumpMetaV2(ctx, &data, &DumpOption{Threads: 1}); err != nil {
+				t.Fatal(err)
+			}
+			dst := newBackupTestMeta(t, engine)
+			if err := dst.LoadMetaV2(ctx, bytes.NewReader(data.Bytes()), &LoadOption{Threads: 1}); err != nil {
+				t.Fatal(err)
+			}
+			for i, want := range targets {
+				var got []byte
+				if st := dst.ReadLink(ctx, inodes[i], &got); st != 0 {
+					t.Fatal(st)
+				}
+				if string(got) != want {
+					t.Errorf("readlink %d: got %q, want %q", inodes[i], got, want)
+				}
+				var attr Attr
+				if st := dst.GetAttr(ctx, inodes[i], &attr); st != 0 {
+					t.Fatal(st)
+				}
+				if attr.Length != uint64(len(got)) {
+					t.Errorf("symlink %d: length %d, readlink returned %d bytes", inodes[i], attr.Length, len(got))
+				}
 			}
 		})
 	}
