@@ -2422,6 +2422,9 @@ func testTrash(t *testing.T, m Meta) {
 	if st := m.Rename(ctx, 1, "f1", 1, "d", 0, &inode, attr); st != syscall.EISDIR {
 		t.Fatalf("rename f1 -> d: %s", st)
 	}
+	var id uint64
+	require.Zero(t, m.NewSlice(ctx, &id))
+	require.Zero(t, m.Write(ctx, inode, 0, 0, Slice{Id: id, Size: 4096, Len: 4096}, time.Now()))
 	trashBeforeUnlink := int64(0)
 	if st := m.GetAttr(ctx, TrashInode+1, attr); st == 0 {
 		trashBeforeUnlink = getDirStat(TrashInode + 1).inodes
@@ -2434,6 +2437,12 @@ func testTrash(t *testing.T, m Meta) {
 	}
 	trashDir = attr.Parent
 	assertInodes(t, m, "trash dir inodes after unlink d/f", trashDir, trashBeforeUnlink+1)
+
+	// Checking the special trash root must still collect slices from deleted files.
+	slices := make(map[Ino][]Slice)
+	require.NoError(t, m.Check(ctx, "/.trash", &CheckOpt{Recursive: true, Slices: slices}))
+	require.Equal(t, []Slice{{Id: id, Size: 4096}}, slices[inode])
+
 	if st := m.Truncate(ctx, inode, 0, 1<<30, attr, false); st != syscall.EPERM {
 		t.Fatalf("should not truncate a file in trash")
 	}

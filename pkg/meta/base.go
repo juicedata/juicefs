@@ -2737,6 +2737,13 @@ func (m *baseMeta) Check(ctx Context, fpath string, opt *CheckOpt) error {
 					continue
 				}
 
+				// The trash root does not maintain normal directory link counts or
+				// usage stats. Its children are checked independently by the walk.
+				if inode == TrashInode {
+					nodeBar.Increment()
+					continue
+				}
+
 				var attrBroken, statBroken bool
 				if attr.Full {
 					nlink, st := m.countDirNlink(ctx, inode)
