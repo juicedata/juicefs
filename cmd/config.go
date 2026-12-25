@@ -434,6 +434,12 @@ func config(ctx *cli.Context) error {
 		}
 	}
 
+	if storage {
+		if _, prefix := object.SplitBucketPrefix(format.Storage, format.Bucket); prefix != "" {
+			requireMinClientVersion("1.5.0-A")
+		}
+	}
+
 	if compareVersion(format.MinClientVersion, requiredMinClientVersion) < 0 {
 		msg.WriteString("min-client-version: ")
 		msg.WriteString(format.MinClientVersion)

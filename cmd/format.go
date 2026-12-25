@@ -511,6 +511,10 @@ func format(c *cli.Context) error {
 		}
 	}
 
+	if _, prefix := object.SplitBucketPrefix(format.Storage, format.Bucket); prefix != "" {
+		format.MinClientVersion = maxVersion(format.MinClientVersion, "1.5.0-A")
+	}
+
 	blob, err := createStorage(*format)
 	if err != nil {
 		logger.Fatalf("object storage: %s", err)
