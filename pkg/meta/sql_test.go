@@ -36,6 +36,7 @@ import (
 	"github.com/go-sql-driver/mysql"
 	aclAPI "github.com/juicedata/juicefs/pkg/acl"
 	"xorm.io/xorm"
+	"xorm.io/xorm/contexts"
 	xormlog "xorm.io/xorm/log"
 )
 
@@ -855,4 +856,36 @@ func TestGetCustomConfig(t *testing.T) {
 		t.Fatalf("getCustomConfig error: expect found but not")
 	}
 
+}
+
+// sqlChunkReadHook calls fn after each read of the chunk table.
+type sqlChunkReadHook struct {
+	fn func()
+}
+
+func (h *sqlChunkReadHook) BeforeProcess(c *contexts.ContextHook) (context.Context, error) {
+	return c.Ctx, nil
+}
+
+func (h *sqlChunkReadHook) AfterProcess(c *contexts.ContextHook) error {
+	if strings.HasPrefix(c.SQL, "SELECT") && strings.Contains(c.SQL, "`jfs_chunk`") {
+		h.fn()
+	}
+	return c.Err
+}
+
+func TestSQLiteCloneCompactionRace(t *testing.T) {
+	addr := path.Join(t.TempDir(), "jfs-clone-compaction.db") + "?cache=private"
+	var metas [2]*dbMeta
+	for i := range metas {
+		m, err := newSQLMeta("sqlite3", addr, testConfig())
+		if err != nil {
+			t.Fatalf("create meta: %s", err)
+		}
+		t.Cleanup(func() { _ = m.Shutdown() })
+		metas[i] = m.(*dbMeta)
+	}
+	testCloneCompactionRace(t, metas[0], metas[1], func(src Ino, fn func()) {
+		metas[0].db.AddHook(&sqlChunkReadHook{fn: fn})
+	})
 }

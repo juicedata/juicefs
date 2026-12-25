@@ -221,6 +221,7 @@ func (ds ugQuotaDeltas) add(delta *ugQuotaDelta) {
 	}
 }
 
+// batchCloneResult is the usage of the entries that are cloned, also if the batch clone fails later.
 type batchCloneResult struct {
 	length int64
 	space  int64
@@ -1955,7 +1956,10 @@ func (m *baseMeta) BatchClone(ctx Context, srcParent Ino, dstParent Ino, entries
 	}
 	var r batchCloneResult
 	st := m.en.doBatchClone(ctx, srcParent, dstParent, entries, cmode, cumask, &r)
-	if st == 0 {
+	// Count the cloned entries even if a later one failed or ctx is canceled, so that cleaning up a
+	// failed clone balances the usage.
+	if r.inodes > 0 {
+		ctx = Background()
 		m.en.updateStats(r.space, r.inodes)
 		m.updateDirStat(ctx, dstParent, r.length, r.space, r.inodes)
 		m.updateDirQuota(ctx, dstParent, r.space, r.inodes)
