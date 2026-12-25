@@ -347,6 +347,81 @@ func TestReaddirSortDir(t *testing.T) {
 	}
 }
 
+func TestSharedInode(t *testing.T) {
+	for _, ttl := range []time.Duration{0, time.Hour} {
+		t.Run(ttl.String(), func(t *testing.T) {
+			fs := createTestFS(t)
+			fs.conf.EntryTimeout, fs.conf.AttrTimeout = ttl, ttl
+			ctx := meta.Background()
+			a, err := fs.Create(ctx, "/a", 0644, 0)
+			if err != 0 {
+				t.Fatal(err)
+			}
+			defer a.Close(ctx)
+			if err := fs.Link(ctx, "/a", "/b"); err != 0 {
+				t.Fatal(err)
+			}
+			b, err := fs.Open(ctx, "/b", meta.MODE_MASK_R|meta.MODE_MASK_W)
+			if err != 0 {
+				t.Fatal(err)
+			}
+			defer b.Close(ctx)
+			before, _ := a.Stat()
+			if _, err := a.Write(ctx, []byte("hello")); err != 0 {
+				t.Fatal(err)
+			}
+			if off, err := b.Seek(ctx, 0, io.SeekEnd); err != nil || off != 5 {
+				t.Fatalf("seek end: %d, %v", off, err)
+			}
+			fs.InvalidateAttr(a.Inode())
+			if st, err := fs.Stat(ctx, "/b"); err != 0 || st.Size() != 5 {
+				t.Fatalf("stat before flush: %+v, %v", st, err)
+			}
+			buf := make([]byte, 5)
+			if n, err := b.Pread(ctx, buf, 0); err != nil || string(buf[:n]) != "hello" {
+				t.Fatalf("read before writer close: %q, %v", buf[:n], err)
+			}
+			if err := a.Chmod(ctx, 0600); err != 0 {
+				t.Fatal(err)
+			}
+			if _, err := a.Write(ctx, []byte("!")); err != 0 {
+				t.Fatal(err)
+			}
+			if err := a.Close(ctx); err != 0 {
+				t.Fatal(err)
+			}
+			if err := a.Close(ctx); err != 0 {
+				t.Fatal(err)
+			}
+			if off, err := b.Seek(ctx, 0, io.SeekEnd); err != nil || off != 6 {
+				t.Fatalf("seek after writer close: %d, %v", off, err)
+			}
+			st, _ := b.Stat()
+			if st.Name() != "b" || st.Size() != 6 || st.Mode().Perm() != 0600 || before.Size() != 0 {
+				t.Fatalf("stat: %s %d %v, original size %d", st.Name(), st.Size(), st.Mode(), before.Size())
+			}
+			if err := fs.Truncate(ctx, "/a", 2); err != 0 {
+				t.Fatal(err)
+			}
+			if off, _ := b.Seek(ctx, 0, io.SeekCurrent); off != 6 {
+				t.Fatalf("truncate changed offset to %d", off)
+			}
+			if off, _ := b.Seek(ctx, 0, io.SeekEnd); off != 2 {
+				t.Fatalf("size after truncate: %d", off)
+			}
+			if err := b.Close(ctx); err != 0 {
+				t.Fatal(err)
+			}
+			fs.cacheM.Lock()
+			_, pinned := fs.inodes[b.Inode()]
+			fs.cacheM.Unlock()
+			if pinned {
+				t.Fatal("expired inode retained after last close")
+			}
+		})
+	}
+}
+
 func TestCopyFileRangeFlushesBufferedWrites(t *testing.T) {
 	fs := createTestFS(t)
 	ctx := meta.NewContext(1, 1, []uint32{2})
@@ -376,6 +451,12 @@ func TestCopyFileRangeFlushesBufferedWrites(t *testing.T) {
 	buf := make([]byte, len(want))
 	if n, err := dst.Read(ctx, buf); n != len(buf) || err != nil || string(buf) != want {
 		t.Fatalf("read /dst: got %q (%d bytes), %v, want %q", buf, n, err, want)
+	}
+	if n, err := fs.CopyFileRange(ctx, "/src", 0, "/dst", 5, 3); n != 3 || err != 0 {
+		t.Fatalf("extend dst: %d, %s", n, err)
+	}
+	if off, err := dst.Seek(ctx, 0, io.SeekEnd); err != nil || off != 8 {
+		t.Fatalf("size after copy: %d, %v", off, err)
 	}
 }
 
@@ -1020,7 +1101,8 @@ func TestLastComponent(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer rootDir.Close(root)
-	rootMode := rootDir.info.attr.Mode
+	rootInfo, _ := rootDir.Stat()
+	rootMode := rootInfo.Sys().(*Attr).Mode
 	if err = rootDir.Chmod(root, 0700); err != 0 {
 		t.Fatal(err)
 	}
@@ -1188,7 +1270,7 @@ func TestChownStaleAttr(t *testing.T) {
 	_ = f.Close(ctx)
 	check := func(name string, uid, gid uint32) {
 		var attr meta.Attr
-		if st := fs.m.GetAttr(ctx, f.inode, &attr); st != 0 || attr.Uid != uid || attr.Gid != gid {
+		if st := fs.m.GetAttr(ctx, f.Inode(), &attr); st != 0 || attr.Uid != uid || attr.Gid != gid {
 			t.Fatalf("%s: uid=%d gid=%d, want %d %d (%s)", name, attr.Uid, attr.Gid, uid, gid, st)
 		}
 	}
@@ -1204,7 +1286,7 @@ func TestChownStaleAttr(t *testing.T) {
 	check("same handle", 0, 0)
 
 	_, _ = fs.Stat(ctx, "/chown")
-	if st := fs.m.SetAttr(ctx, f.inode, meta.SetAttrUID|meta.SetAttrGID, 0, &meta.Attr{Uid: 2000, Gid: 2000}); st != 0 {
+	if st := fs.m.SetAttr(ctx, f.Inode(), meta.SetAttrUID|meta.SetAttrGID, 0, &meta.Attr{Uid: 2000, Gid: 2000}); st != 0 {
 		t.Fatalf("setattr: %s", st)
 	}
 	g, _ := fs.Open(ctx, "/chown", 0)
