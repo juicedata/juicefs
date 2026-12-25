@@ -1112,9 +1112,6 @@ func TestDeletionFileRoot(t *testing.T) {
 	}
 }
 
-// A zero-length CMO entry used to be accepted (empty proto unmarshal) and
-// produced a tail-only warmup range: a silent partial warmup. It must fall
-// back to the full file like every other corrupt-metadata case.
 func TestColumnWarmupPath_EmptyColumnMetadataFallback(t *testing.T) {
 	dir := t.TempDir()
 	dsPath := filepath.Join(dir, "ds.lance")
@@ -1124,15 +1121,14 @@ func TestColumnWarmupPath_EmptyColumnMetadataFallback(t *testing.T) {
 	}
 
 	buf := make([]byte, 128)
-	// CMO table at 16: one entry {cm_pos=32, cm_len=0}.
 	binary.LittleEndian.PutUint64(buf[16:24], 32)
 	binary.LittleEndian.PutUint64(buf[24:32], 0)
 
-	addGBOTable(buf, 64, 48, 16)                   // valid global buffer table at 64
-	binary.LittleEndian.PutUint64(buf[96:104], 16) // column metadata offsets start
-	binary.LittleEndian.PutUint32(buf[116:120], 1) // num_columns
-	binary.LittleEndian.PutUint16(buf[120:122], 2) // major
-	binary.LittleEndian.PutUint16(buf[122:124], 1) // minor
+	addGBOTable(buf, 64, 48, 16)
+	binary.LittleEndian.PutUint64(buf[96:104], 16)
+	binary.LittleEndian.PutUint32(buf[116:120], 1)
+	binary.LittleEndian.PutUint16(buf[120:122], 2)
+	binary.LittleEndian.PutUint16(buf[122:124], 1)
 	copy(buf[124:128], lanceMagic)
 
 	if err := os.WriteFile(filepath.Join(dataDir, "data_0.lance"), buf, 0644); err != nil {
@@ -1157,8 +1153,6 @@ func TestColumnWarmupPath_EmptyColumnMetadataFallback(t *testing.T) {
 	}
 }
 
-// An unresolvable deletion-file base must not abort the whole plan: warmup is
-// best-effort, so it degrades to the dataset root and keeps the other files.
 func TestResolveLanceDataset_DeletionFileUnresolvable(t *testing.T) {
 	dir := t.TempDir()
 	dsPath := filepath.Join(dir, "test.lance")
@@ -1171,7 +1165,6 @@ func TestResolveLanceDataset_DeletionFileUnresolvable(t *testing.T) {
 	manifest := &lancepb.Manifest{
 		Version: 1,
 		BasePaths: []*lancepb.BasePath{
-			// Not a dataset root, so a deletion file cannot live there.
 			{Id: baseID, Path: "/mnt/imported", IsDatasetRoot: false},
 		},
 		Fragments: []*lancepb.DataFragment{
