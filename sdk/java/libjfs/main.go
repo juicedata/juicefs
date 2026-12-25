@@ -1916,17 +1916,14 @@ func jfs_concat(pid int64, h int64, _dst *C.char, buf uintptr, bufsize int32) in
 	}
 	defer df.Close(ctx)
 	srcs := strings.Split(string(toBuf(buf, bufsize-1)), "\000")
-	inodes := map[meta.Ino]struct{}{df.Inode(): {}}
 	for _, src := range srcs {
 		fi, err := w.Stat(ctx, src)
 		if err != 0 {
 			return errno(err)
 		}
-		inode := fi.Inode()
-		if _, seen := inodes[inode]; seen {
-			return EINVAL
+		if fi.Inode() == df.Inode() {
+			return ENOTSUP
 		}
-		inodes[inode] = struct{}{}
 	}
 	var tmp string
 	if len(srcs) > 1 {
@@ -1961,7 +1958,12 @@ func jfs_concat(pid int64, h int64, _dst *C.char, buf uintptr, bufsize int32) in
 	if r == 0 {
 		var wg sync.WaitGroup
 		var limit = make(chan bool, 100)
+		seen := make(map[string]struct{}, len(srcs))
 		for _, src := range srcs {
+			if _, ok := seen[src]; ok {
+				continue
+			}
+			seen[src] = struct{}{}
 			limit <- true
 			wg.Add(1)
 			go func(p string) {

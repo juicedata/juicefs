@@ -21,7 +21,6 @@ import io.juicefs.utils.AclTransformation;
 import junit.framework.TestCase;
 import org.apache.commons.io.IOUtils;
 import org.apache.flink.runtime.fs.hdfs.HadoopRecoverableWriter;
-import org.apache.hadoop.HadoopIllegalArgumentException;
 import org.apache.hadoop.conf.Configuration;
 import org.apache.hadoop.fs.*;
 import org.apache.hadoop.fs.permission.*;
@@ -601,30 +600,38 @@ public class JuiceFileSystemTest extends TestCase {
     ou.write("hello".getBytes());
     ou.close();
     FSDataOutputStream sou1 = fs.create(src1);
-    sou1.write("hello".getBytes());
+    sou1.write("first".getBytes());
     sou1.close();
     FSDataOutputStream sou2 = fs.create(src2);
-    sou2.write("hello".getBytes());
+    sou2.write("second".getBytes());
     sou2.close();
 
     Path[][] invalidSources = {
             {trg},
-            {src1, fs.makeQualified(trg)},
-            {src1, fs.makeQualified(src1)}
+            {src1, fs.makeQualified(trg)}
     };
     for (Path[] sources : invalidSources) {
       try {
         fs.concat(trg, sources);
         fail("concat should reject " + Arrays.toString(sources));
-      } catch (HadoopIllegalArgumentException expected) {
+      } catch (PathOperationException expected) {
         assertEquals(5, fs.getFileStatus(trg).getLen());
         assertEquals(5, fs.getFileStatus(src1).getLen());
       }
     }
 
-    fs.concat(trg, new Path[]{src1, src2});
+    Path directorySource = new Path("/tmp/concat_directory");
+    fs.mkdirs(directorySource);
+    try {
+      fs.concat(trg, new Path[]{directorySource});
+      fail("concat should reject a directory source");
+    } catch (InvalidRequestException expected) {
+      assertEquals("Invalid parameter", expected.getMessage());
+    }
+
+    fs.concat(trg, new Path[]{src1, src2, fs.makeQualified(src1)});
     FSDataInputStream in = fs.open(trg);
-    assertEquals("hellohellohello", IOUtils.toString(in));
+    assertEquals("hellofirstsecondfirst", IOUtils.toString(in));
     in.close();
     // src should be deleted after concat
     assertFalse(fs.exists(src1));
