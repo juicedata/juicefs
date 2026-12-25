@@ -69,10 +69,9 @@ func newTree(t *testing.T, c *Client, dir string) {
 }
 
 type pathCase struct {
-	op    string
-	args  []string
-	want  syscall.Errno
-	known string
+	op   string
+	args []string
+	want syscall.Errno
 }
 
 func TestPathForms(t *testing.T) {
@@ -114,11 +113,11 @@ func TestPathForms(t *testing.T) {
 		ebusy   = syscall.EBUSY
 		enotemp = syscall.ENOTEMPTY
 	)
-	one := func(op, name string, want syscall.Errno, known ...string) pathCase {
-		return pathCase{op, []string{name}, want, strings.Join(known, "")}
+	one := func(op, name string, want syscall.Errno) pathCase {
+		return pathCase{op, []string{name}, want}
 	}
-	two := func(op, oldname, newname string, want syscall.Errno, known ...string) pathCase {
-		return pathCase{op, []string{oldname, newname}, want, strings.Join(known, "")}
+	two := func(op, oldname, newname string, want syscall.Errno) pathCase {
+		return pathCase{op, []string{oldname, newname}, want}
 	}
 	var cases []pathCase
 	for _, x := range []struct {
@@ -145,12 +144,12 @@ func TestPathForms(t *testing.T) {
 			one(op, "lnd/", ok), one(op, "f/x", enotdir))
 	}
 	cases = append(cases,
-		one("ReadDir", "f/", enotdir), one("ReadDir", "d/", ok), one("ReadDir", "f", enotdir, "P38"),
+		one("ReadDir", "f/", enotdir), one("ReadDir", "d/", ok), one("ReadDir", "f", enotdir),
 		one("ReadDir", "lnd/", ok), one("ReadDir", "lnd", ok), one("ReadDir", "f/x", enotdir),
 
 		one("Mkdir", "new/", ok), one("Mkdir", "f/", eexist), one("Mkdir", "d/", eexist),
 		one("Mkdir", "new/.", enoent), one("Mkdir", "d/.", eexist), one("Mkdir", "d/..", eexist),
-		one("Mkdir", "f/.", enotdir, "P37"), one("Mkdir", "f/..", enotdir, "P37"), one("Mkdir", "g/..", enoent),
+		one("Mkdir", "f/.", enotdir), one("Mkdir", "f/..", enotdir), one("Mkdir", "g/..", enoent),
 		one("Mkdir", "lnd/", eexist), one("Mkdir", "dang/", eexist), one("Mkdir", "f/x", enotdir),
 		one("Mkdir", "f/x/y", enotdir), one("Mkdir", "lnx/../new", ok),
 
@@ -162,52 +161,47 @@ func TestPathForms(t *testing.T) {
 
 		// "." is rejected by the Client, as os.RemoveAll does.
 		one("RemoveAll", "f/", ok), one("RemoveAll", "e/", ok), one("RemoveAll", "lnd/", ok),
-		one("RemoveAll", "d/.", einval), one("RemoveAll", "nonexist/", ok), one("RemoveAll", "f/x", enotdir, "P36"),
-		one("RemoveAll", "f/x/y", enotdir), one("RemoveAll", "f/.", einval), one("RemoveAll", "f/..", enotdir, "P36"),
+		one("RemoveAll", "d/.", einval), one("RemoveAll", "nonexist/", ok), one("RemoveAll", "f/x", enotdir),
+		one("RemoveAll", "f/x/y", enotdir), one("RemoveAll", "f/.", einval), one("RemoveAll", "f/..", enotdir),
 		one("RemoveAll", "g/..", ok),
-		one("RemoveAll", "d/sub/..", enotemp, "P35"),
+		one("RemoveAll", "d/sub/..", enotemp),
 
 		one("Rmdir", "f/", enotdir), one("Rmdir", "e/", ok), one("Rmdir", "e/.", einval),
 		one("Rmdir", "d/sub/..", enotemp), one("Rmdir", "f", enotdir), one("Rmdir", "d", enotemp),
 		one("Rmdir", "lnd", enotdir), one("Rmdir", "f/x", enotdir),
 
 		// EEXIST for an existing directory comes from the check of os.Rename.
-		two("Rename", "f/", "g", enotdir, "P32"), two("Rename", "f", "g/", enotdir, "P32"),
+		two("Rename", "f/", "g", enotdir), two("Rename", "f", "g/", enotdir),
 		two("Rename", "e/", "g/", ok), two("Rename", "e/", "g", ok), two("Rename", "e", "g/", ok),
-		two("Rename", "e/.", "g", ebusy, "P37"), two("Rename", "e", "g/.", enoent),
-		two("Rename", "d/sub/..", "g", ebusy, "P37"), two("Rename", "lnd/", "g", enotdir, "P32"),
-		two("Rename", "f/.", "g", enotdir), two("Rename", "f/..", "g", enotdir, "P37"),
-		two("Rename", "e/..", "g", ebusy, "P37"), two("Rename", "g/.", "x", enoent), two("Rename", "e", "f/.", enotdir),
-		two("Rename", "e", "e2/.", eexist), two("Rename", "e", "lnd/", eexist), two("Rename", "lnd", "g/", enotdir, "P32"),
+		two("Rename", "e/.", "g", ebusy), two("Rename", "e", "g/.", enoent),
+		two("Rename", "d/sub/..", "g", ebusy), two("Rename", "lnd/", "g", enotdir),
+		two("Rename", "f/.", "g", enotdir), two("Rename", "f/..", "g", enotdir),
+		two("Rename", "e/..", "g", ebusy), two("Rename", "g/.", "x", enoent), two("Rename", "e", "f/.", enotdir),
+		two("Rename", "e", "e2/.", eexist), two("Rename", "e", "lnd/", eexist), two("Rename", "lnd", "g/", enotdir),
 		two("Rename", "e/", "f", enotdir), two("Rename", "f", "e2/", eexist), two("Rename", "e", "e2", eexist),
 		two("Rename", "f", "e", eexist), two("Rename", "e", "e", eexist), two("Rename", "f", "f", ok),
-		two("Rename", "f", "g", ok), two("Rename", "f", "lnf", ok), two("Rename", "f", "f/x", enotdir, "P36"),
+		two("Rename", "f", "g", ok), two("Rename", "f", "lnf", ok), two("Rename", "f", "f/x", enotdir),
 		two("Rename", "e", "e/x", einval), two("Rename", "f/x", "g", enotdir), two("Rename", "e", "f/x", enotdir),
 		two("Rename", "lnx/../g", "h", ok),
 
-		two("Link", "f/", "g", enotdir), two("Link", "f", "g/", enoent, "P32"), two("Link", "lnf/", "g", enotdir),
+		two("Link", "f/", "g", enotdir), two("Link", "f", "g/", enoent), two("Link", "lnf/", "g", enotdir),
 		two("Link", "d/", "g", eperm), two("Link", "lnd/", "g", eperm), two("Link", "d", "g", eperm),
-		two("Link", "f", "e/", eexist), two("Link", "f", "e", eexist), two("Link", "f", "f/.", enotdir, "P37"),
+		two("Link", "f", "e/", eexist), two("Link", "f", "e", eexist), two("Link", "f", "f/.", enotdir),
 		two("Link", "f", "e/.", eexist), two("Link", "f", "g/..", enoent), two("Link", "f", "g", ok),
 		two("Link", "f", "f/x", enotdir), two("Link", "f/x", "g", enotdir),
 	)
 	for _, x := range []struct {
-		name  string
-		want  syscall.Errno
-		known string
+		name string
+		want syscall.Errno
 	}{
-		{"g/", enoent, "P32"}, {"e/", eexist, "P32"}, {"f/", eexist, "P32"}, {"g/.", enoent, ""},
-		{"f/.", enotdir, "P37"}, {"e/..", eexist, ""}, {"dang/", eexist, "P32"}, {"g", ok, ""}, {"f/x", enotdir, ""},
+		{"g/", enoent}, {"e/", eexist}, {"f/", eexist}, {"g/.", enoent},
+		{"f/.", enotdir}, {"e/..", eexist}, {"dang/", eexist}, {"g", ok}, {"f/x", enotdir},
 	} {
-		cases = append(cases, pathCase{"Symlink", []string{"x", x.name}, x.want, x.known})
+		cases = append(cases, pathCase{"Symlink", []string{"x", x.name}, x.want})
 	}
 
 	for i, x := range cases {
 		desc := fmt.Sprintf("%s(%s)", x.op, strings.Join(x.args, ","))
-		if x.known != "" {
-			t.Logf("skip %s: known issue %s of pkg/fs", desc, x.known)
-			continue
-		}
 		dir := fmt.Sprintf("/t%d", i)
 		newTree(t, c, dir)
 		args := make([]string, len(x.args))
@@ -266,34 +260,29 @@ func TestNotDir(t *testing.T) {
 		}
 		for _, name := range []string{f + "/x", f + "/x/y"} {
 			for _, x := range []struct {
-				desc  string
-				call  func() error
-				known string
+				desc string
+				call func() error
 			}{
-				{"Stat", func() error { return second(c.Stat(name)) }, ""},
-				{"Lstat", func() error { return second(c.Lstat(name)) }, ""},
-				{"Mkdir", func() error { return c.Mkdir(name, 0755) }, ""},
-				{"MkdirAll", func() error { return c.MkdirAll(name, 0755) }, ""},
-				{"Remove", func() error { return c.Remove(name) }, ""},
-				{"Rmdir", func() error { return c.Rmdir(name) }, ""},
-				{"RemoveAll", func() error { return c.RemoveAll(name) }, "P36"},
-				{"Rename to", func() error { return c.Rename(f, name) }, "P36"},
-				{"Rename from", func() error { return c.Rename(name, "z") }, ""},
-				{"Link", func() error { return c.Link(f, name) }, ""},
-				{"Symlink", func() error { return c.Symlink("z", name) }, ""},
-				{"Readlink", func() error { return second(c.Readlink(name)) }, ""},
-				{"Truncate", func() error { return c.Truncate(name, 0) }, ""},
-				{"Chmod", func() error { return c.Chmod(name, 0755) }, ""},
-				{"Chown", func() error { return c.Chown(name, -1, -1) }, ""},
-				{"Chtimes", func() error { return c.Chtimes(name, time.Now(), time.Now()) }, ""},
-				{"ReadDir", func() error { return second(c.ReadDir(name)) }, ""},
-				{"Mkdir dot", func() error { return c.Mkdir(name+"/.", 0755) }, ""},
-				{"Remove dotdot", func() error { return c.Remove(name + "/..") }, ""},
+				{"Stat", func() error { return second(c.Stat(name)) }},
+				{"Lstat", func() error { return second(c.Lstat(name)) }},
+				{"Mkdir", func() error { return c.Mkdir(name, 0755) }},
+				{"MkdirAll", func() error { return c.MkdirAll(name, 0755) }},
+				{"Remove", func() error { return c.Remove(name) }},
+				{"Rmdir", func() error { return c.Rmdir(name) }},
+				{"RemoveAll", func() error { return c.RemoveAll(name) }},
+				{"Rename to", func() error { return c.Rename(f, name) }},
+				{"Rename from", func() error { return c.Rename(name, "z") }},
+				{"Link", func() error { return c.Link(f, name) }},
+				{"Symlink", func() error { return c.Symlink("z", name) }},
+				{"Readlink", func() error { return second(c.Readlink(name)) }},
+				{"Truncate", func() error { return c.Truncate(name, 0) }},
+				{"Chmod", func() error { return c.Chmod(name, 0755) }},
+				{"Chown", func() error { return c.Chown(name, -1, -1) }},
+				{"Chtimes", func() error { return c.Chtimes(name, time.Now(), time.Now()) }},
+				{"ReadDir", func() error { return second(c.ReadDir(name)) }},
+				{"Mkdir dot", func() error { return c.Mkdir(name+"/.", 0755) }},
+				{"Remove dotdot", func() error { return c.Remove(name + "/..") }},
 			} {
-				if x.known != "" {
-					t.Logf("skip %s(%s): known issue %s of pkg/fs", x.desc, name, x.known)
-					continue
-				}
 				if err := x.call(); errnoOf(err) != syscall.ENOTDIR {
 					t.Errorf("%s(%s): %v", x.desc, name, err)
 				}
@@ -324,27 +313,22 @@ func TestPathRoot(t *testing.T) {
 		t.Fatal(err)
 	}
 	for _, x := range []struct {
-		desc  string
-		call  func() error
-		want  syscall.Errno
-		known string
+		desc string
+		call func() error
+		want syscall.Errno
 	}{
-		{"Remove(/)", func() error { return c.Remove("/") }, syscall.EBUSY, "P26"},
-		{"Remove(.)", func() error { return c.Remove(".") }, syscall.EINVAL, ""},
-		{"Rmdir(/)", func() error { return c.Rmdir("/") }, syscall.EBUSY, "P26"},
-		{"RemoveAll(/)", func() error { return c.RemoveAll("/") }, syscall.EBUSY, "P26"},
-		{"RemoveAll(.)", func() error { return c.RemoveAll(".") }, syscall.EINVAL, ""},
-		{"RemoveAll(e/..)", func() error { return c.RemoveAll("e/..") }, syscall.ENOTEMPTY, "P35"},
-		{"Mkdir(/)", func() error { return c.Mkdir("/", 0755) }, syscall.EEXIST, ""},
-		{"Rename(/,x)", func() error { return c.Rename("/", "x") }, syscall.EBUSY, "P26"},
-		{"Rename(e,/)", func() error { return c.Rename("e", "/") }, syscall.EEXIST, ""},
-		{"Link(/,x)", func() error { return c.Link("/", "x") }, syscall.EPERM, ""},
-		{"Symlink(x,/)", func() error { return c.Symlink("x", "/") }, syscall.EEXIST, "P32"},
+		{"Remove(/)", func() error { return c.Remove("/") }, syscall.EBUSY},
+		{"Remove(.)", func() error { return c.Remove(".") }, syscall.EINVAL},
+		{"Rmdir(/)", func() error { return c.Rmdir("/") }, syscall.EBUSY},
+		{"RemoveAll(/)", func() error { return c.RemoveAll("/") }, syscall.EBUSY},
+		{"RemoveAll(.)", func() error { return c.RemoveAll(".") }, syscall.EINVAL},
+		{"RemoveAll(e/..)", func() error { return c.RemoveAll("e/..") }, syscall.ENOTEMPTY},
+		{"Mkdir(/)", func() error { return c.Mkdir("/", 0755) }, syscall.EEXIST},
+		{"Rename(/,x)", func() error { return c.Rename("/", "x") }, syscall.EBUSY},
+		{"Rename(e,/)", func() error { return c.Rename("e", "/") }, syscall.EEXIST},
+		{"Link(/,x)", func() error { return c.Link("/", "x") }, syscall.EPERM},
+		{"Symlink(x,/)", func() error { return c.Symlink("x", "/") }, syscall.EEXIST},
 	} {
-		if x.known != "" {
-			t.Logf("skip %s: known issue %s of pkg/fs", x.desc, x.known)
-			continue
-		}
 		if err := x.call(); errnoOf(err) != x.want {
 			t.Errorf("%s: got %v, want %v", x.desc, err, x.want)
 		}
@@ -398,17 +382,6 @@ func TestEmptyName(t *testing.T) {
 		{"Chtimes", func() error { return c.Chtimes("", time.Now(), time.Now()) }},
 		{"ReadDir", func() error { return second(c.ReadDir("")) }},
 	} {
-		known := "P27"
-		switch x.desc {
-		case "Rename old":
-			known = ""
-		case "Symlink target":
-			known = "P39"
-		}
-		if known != "" {
-			t.Logf("skip %s(\"\"): known issue %s of pkg/fs", x.desc, known)
-			continue
-		}
 		if err := x.call(); errnoOf(err) != syscall.ENOENT {
 			t.Errorf("%s(\"\"): %v", x.desc, err)
 		}

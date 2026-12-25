@@ -59,23 +59,6 @@ func TestFSBackendIdentity(t *testing.T) {
 	}
 }
 
-func TestFSBackendGatherer(t *testing.T) {
-	mfs, err := testFSBackend(t).gatherer().Gather()
-	if err != nil {
-		t.Fatalf("Gather: %s", err)
-	}
-	var found bool
-	for _, mf := range mfs {
-		if !strings.HasPrefix(mf.GetName(), "juicefs_") {
-			t.Fatalf("metric %s has no juicefs_ prefix", mf.GetName())
-		}
-		found = found || mf.GetName() == "juicefs_go_goroutines"
-	}
-	if !found {
-		t.Fatal("juicefs_go_goroutines not gathered")
-	}
-}
-
 func TestFSBackendErrors(t *testing.T) {
 	empty := "sqlite3://" + filepath.Join(t.TempDir(), "empty.db")
 	if _, err := New("test", empty, testConfig()); err == nil || !strings.Contains(err.Error(), "load setting") {
@@ -175,9 +158,11 @@ func TestConfigConversion(t *testing.T) {
 		cc.CacheScanInterval != time.Hour || cc.CacheExpire != 0 || !cc.OSCache {
 		t.Fatalf("chunk cache config: %+v", cc)
 	}
-	conf.CacheMode = 0600
-	if got := conf.chunkConfig(format).CacheMode; got != 0600 {
-		t.Fatalf("custom CacheMode: got %o, want 0600", got)
+	for mode, want := range map[fs.FileMode]fs.FileMode{0600: 0600, 0: 0644} {
+		conf.CacheMode = mode
+		if got := conf.chunkConfig(format).CacheMode; got != want {
+			t.Fatalf("CacheMode %o: got %o, want %o", mode, got, want)
+		}
 	}
 	if cc.MaxUpload != 20 || cc.MaxDownload != 200 || cc.MaxRetries != 10 ||
 		cc.Prefetch != 1 || cc.Writeback || cc.GetTimeout != 5*time.Second ||

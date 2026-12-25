@@ -8,9 +8,14 @@ The Go SDK lets Go programs access a JuiceFS volume directly through the metadat
 
 The API follows the Go standard library: a `Client` is a handle to one volume modeled on [`os.Root`](https://pkg.go.dev/os#Root), a `File` mirrors [`os.File`](https://pkg.go.dev/os#File), and `Client.FS()` returns an [`io/fs`](https://pkg.go.dev/io/fs) file system. The supported operations and differences from the standard library are described below.
 
+The Go SDK supports two modes with the same API and semantics:
+
+- **Direct `pkg/fs` (default)**: Compiles and calls JuiceFS's `pkg/fs` package directly.
+- **[libjfs backend](#libjfs-backend)**: Enabled with the `libjfs` build tag, calling the libjfs shared library through cgo without compiling the JuiceFS source code (for example, in the Enterprise Edition).
+
 ## Quick start
 
-Use Go 1.25.10 or later, with cgo enabled and a C compiler installed. The SDK's import path is `github.com/juicedata/juicefs/sdk/go`, and its package name is `juicefs`.
+Use Go 1.25.10 or later, with cgo enabled and a C compiler installed. The SDK's import path is `github.com/juicedata/juicefs/sdk/go`, and its package name is `juicefs`. The steps below use the default `pkg/fs` mode.
 
 If you are starting a new project, run `go mod init example.com/myapp`. Set `JUICEFS_VERSION` to a tag or commit that contains the SDK. The following command prints the path to that version's `go.mod`.
 
@@ -208,6 +213,28 @@ http.Handle("/metrics", promhttp.HandlerFor(
 ```
 
 Metrics can also be pushed to a Pushgateway with `Config.PushGateway`.
+
+## libjfs backend {#libjfs-backend}
+
+With the `libjfs` build tag, the SDK does not compile the JuiceFS source code. Instead, it uses cgo to call the libjfs shared library, which is also used by the Python and Hadoop SDKs. The API and its semantics are the same as in the default build. Use it when only the libjfs library is available without the source code, as in the Enterprise Edition.
+
+The libjfs library must export the functions required by the Go SDK and be built from the same or a later version of the SDK. For the Community Edition, you can build it from source.
+
+```shell
+# Run from the root of the JuiceFS repository; on macOS, name the output libjfs.dylib
+go build -tags nogspt -buildmode=c-shared -o /opt/juicefs/lib/libjfs.so ./sdk/java/libjfs
+```
+
+Pass the directory of the library with `CGO_LDFLAGS` to build the program. The `nogspt` tag is not needed in this case:
+
+```shell
+CGO_LDFLAGS="-L/opt/juicefs/lib" go build -tags libjfs ./...
+```
+
+At runtime, the dynamic linker must be able to find the library:
+
+- Linux: Set `LD_LIBRARY_PATH`, or record the path at build time with `CGO_LDFLAGS="-L/opt/juicefs/lib -Wl,-rpath,/opt/juicefs/lib"`.
+- macOS: The system removes the `DYLD_*` environment variables from the `go` command and its child processes, so programs started by `go run` and `go test` cannot find the library. Build the program with `go build` and run it with `DYLD_LIBRARY_PATH=/opt/juicefs/lib`. Alternatively, build libjfs with `-ldflags=-extldflags=-Wl,-install_name,@rpath/libjfs.dylib` and record the path with `-Wl,-rpath` as on Linux; then `go run` and `go test` work as well.
 
 ## Benchmarks
 
