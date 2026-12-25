@@ -2228,7 +2228,7 @@ func (m *baseMeta) Read(ctx Context, inode Ino, indx uint32, slices *[]Slice) (s
 
 	*slices = buildSlice(ss)
 	m.of.CacheChunk(inode, indx, *slices)
-	if !m.conf.ReadOnly && (len(ss) >= 5 || len(*slices) >= 5) {
+	if n := m.conf.CompactByRead; !m.conf.ReadOnly && n > 0 && (len(ss) >= n || len(*slices) >= n) {
 		tierID := -1
 		if f != nil {
 			tierID = int(f.attr.Tier)
