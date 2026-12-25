@@ -31,6 +31,7 @@ import jnr.ffi.Pointer;
 import jnr.ffi.Runtime;
 import jnr.ffi.annotations.Delegate;
 import jnr.ffi.annotations.In;
+import jnr.ffi.annotations.LongLong;
 import jnr.ffi.annotations.Out;
 import org.apache.hadoop.HadoopIllegalArgumentException;
 import org.apache.hadoop.classification.InterfaceAudience;
@@ -153,84 +154,87 @@ public class JuiceFileSystemImpl extends FileSystem {
   */
   private static Libjfs.LogCallBack callBack;
 
+  // jnr-ffi maps an unannotated Java long to the platform C long, which is
+  // 32-bit on Windows. Mark every value that is int64/uint64 in libjfs so
+  // offsets, lengths, handles and times remain 64-bit there.
   public static interface Libjfs {
-    long jfs_init(Pointer credential, int size, String name, String jsonConf, String user, String group, String superuser, String supergroup);
+    @LongLong long jfs_init(Pointer credential, int size, String name, String jsonConf, String user, String group, String superuser, String supergroup);
 
     void jfs_update_uid_grouping(String name, String uidstr, String grouping);
 
-    int jfs_term(long pid, long h, int terminate);
+    int jfs_term(@LongLong long pid, @LongLong long h, int terminate);
 
-    int jfs_open(long pid, long h, String path, @Out ByteBuffer fileLen, int flags);
+    int jfs_open(@LongLong long pid, @LongLong long h, String path, @Out ByteBuffer fileLen, int flags);
 
-    int jfs_access(long pid, long h, String path, int flags);
+    int jfs_access(@LongLong long pid, @LongLong long h, String path, @LongLong long flags);
 
-    long jfs_lseek(long pid, int fd, long pos, int whence);
+    @LongLong long jfs_lseek(@LongLong long pid, int fd, @LongLong long pos, @LongLong long whence);
 
-    int jfs_pread(long pid, int fd, @Out ByteBuffer b, int len, long offset);
+    int jfs_pread(@LongLong long pid, int fd, @Out ByteBuffer b, int len, @LongLong long offset);
 
-    int jfs_write(long pid, int fd, @In ByteBuffer b, int len);
+    int jfs_write(@LongLong long pid, int fd, @In ByteBuffer b, int len);
 
-    int jfs_flush(long pid, int fd);
+    int jfs_flush(@LongLong long pid, int fd);
 
-    int jfs_fsync(long pid, int fd);
+    int jfs_fsync(@LongLong long pid, int fd);
 
-    int jfs_close(long pid, int fd);
+    int jfs_close(@LongLong long pid, int fd);
 
-    int jfs_create(long pid, long h, String path, short mode, short umask);
+    int jfs_create(@LongLong long pid, @LongLong long h, String path, short mode, short umask);
 
-    int jfs_truncate(long pid, long h, String path, long length);
+    int jfs_truncate(@LongLong long pid, @LongLong long h, String path, @LongLong long length);
 
-    int jfs_delete(long pid, long h, String path);
+    int jfs_delete(@LongLong long pid, @LongLong long h, String path);
 
-    int jfs_rmr(long pid, long h, String path);
+    int jfs_rmr(@LongLong long pid, @LongLong long h, String path);
 
-    int jfs_mkdir(long pid, long h, String path, short mode, short umask);
+    int jfs_mkdir(@LongLong long pid, @LongLong long h, String path, short mode, short umask);
 
-    int jfs_rename(long pid, long h, String src, String dst);
+    int jfs_rename(@LongLong long pid, @LongLong long h, String src, String dst);
 
-    int jfs_stat1(long pid, long h, String path, Pointer buf);
+    int jfs_stat1(@LongLong long pid, @LongLong long h, String path, Pointer buf);
 
-    int jfs_lstat1(long pid, long h, String path, Pointer buf);
+    int jfs_lstat1(@LongLong long pid, @LongLong long h, String path, Pointer buf);
 
-    int jfs_summary(long pid, long h, String path, Pointer buf);
+    int jfs_summary(@LongLong long pid, @LongLong long h, String path, Pointer buf);
 
-    int jfs_statvfs(long pid, long h, Pointer buf);
+    int jfs_statvfs(@LongLong long pid, @LongLong long h, Pointer buf);
 
-    int jfs_chmod(long pid, long h, String path, int mode);
+    int jfs_chmod(@LongLong long pid, @LongLong long h, String path, int mode);
 
-    int jfs_setOwner(long pid, long h, String path, String user, String group);
+    int jfs_setOwner(@LongLong long pid, @LongLong long h, String path, String user, String group);
 
-    int jfs_utime(long pid, long h, String path, long mtime, long atime);
+    int jfs_utime(@LongLong long pid, @LongLong long h, String path, @LongLong long mtime, @LongLong long atime);
 
-    int jfs_listdir(long pid, long h, String path, int offset, Pointer buf, int size);
+    int jfs_listdir(@LongLong long pid, @LongLong long h, String path, @LongLong long offset, Pointer buf, int size);
 
-    int jfs_concat(long pid, long h, String path, Pointer buf, int bufsize);
+    int jfs_concat(@LongLong long pid, @LongLong long h, String path, Pointer buf, int bufsize);
 
-    int jfs_setXattr(long pid, long h, String path, String name, Pointer value, int vlen, int mode);
+    int jfs_setXattr(@LongLong long pid, @LongLong long h, String path, String name, Pointer value, int vlen, int mode);
 
-    int jfs_getXattr(long pid, long h, String path, String name, Pointer buf, int size);
+    int jfs_getXattr(@LongLong long pid, @LongLong long h, String path, String name, Pointer buf, int size);
 
-    int jfs_listXattr(long pid, long h, String path, Pointer buf, int size);
+    int jfs_listXattr(@LongLong long pid, @LongLong long h, String path, Pointer buf, int size);
 
-    int jfs_removeXattr(long pid, long h, String path, String name);
+    int jfs_removeXattr(@LongLong long pid, @LongLong long h, String path, String name);
 
-    int jfs_getfacl(long pid, long h, String path, int acltype, Pointer b, int len);
+    int jfs_getfacl(@LongLong long pid, @LongLong long h, String path, int acltype, Pointer b, int len);
 
-    int jfs_setfacl(long pid, long h, String path, int acltype, Pointer b, int len);
+    int jfs_setfacl(@LongLong long pid, @LongLong long h, String path, int acltype, Pointer b, int len);
 
     int jfs_getGroups(String volName, String user, Pointer buf, int len);
 
     int jfs_ranger_cfg(String volName, Pointer buf, int size);
 
-    int jfs_is_superuser(long h, String user, String group);
+    int jfs_is_superuser(@LongLong long h, String user, String group);
 
     void jfs_set_callback(LogCallBack callBack);
 
-    int jfs_get_token(long h, String name, Pointer buf, int bufSize, String renewer);
+    int jfs_get_token(@LongLong long h, String name, Pointer buf, int bufSize, String renewer);
 
-    long jfs_renew_token(long h, int id, String password);
+    @LongLong long jfs_renew_token(@LongLong long h, int id, String password);
 
-    int jfs_cancel_token(long h, int id, String password);
+    int jfs_cancel_token(@LongLong long h, int id, String password);
 
     interface LogCallBack {
       @Delegate
