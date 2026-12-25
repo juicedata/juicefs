@@ -299,8 +299,9 @@ func TestSyncDirsWithStartAndListThreads(t *testing.T) {
 	}
 }
 
-// nolint:errcheck
 func TestSyncIncludeAndExclude(t *testing.T) {
+	oldArgs := os.Args
+	t.Cleanup(func() { os.Args = oldArgs })
 	tmpA := t.TempDir() + "/"
 	tmpB := t.TempDir() + "/"
 	config := &Config{
@@ -324,7 +325,8 @@ func TestSyncIncludeAndExclude(t *testing.T) {
 
 	simple := []string{"a1/z1/z2", "a2", "ab1", "ab2", "b1", "b2", "c1", "c2"}
 	testCases := []struct {
-		srcKey, args, want []string
+		srcKey, dstKey, args, want []string
+		deleteDst                  bool
 	}{
 		{
 			srcKey: simple,
@@ -361,14 +363,29 @@ func TestSyncIncludeAndExclude(t *testing.T) {
 			args:   []string{"--exclude", "a*/b[1-2]/c1", "--exclude", "a4"},
 			want:   []string{"a1/", "a1/b1/", "a1/b1/c2", "a1/b2/", "a1/b2/c2", "a2/", "a2/b1/", "a2/b1/c2", "a3/", "a3/b2/", "a3/b2/c2"},
 		},
+		{
+			srcKey:    []string{"dt=2026/part=1", "dt=2026/part=2", "keep"},
+			dstKey:    []string{"dt=2026/save", "extra"},
+			args:      []string{"--include=dt=2026/part=1", "--exclude=dt=2026/*"},
+			deleteDst: true,
+			want:      []string{"dt=2026/", "dt=2026/part=1", "dt=2026/save", "keep"},
+		},
 	}
 
 	for _, testCase := range testCases {
 		_ = os.RemoveAll(tmpA)
 		_ = os.RemoveAll(tmpB)
 		os.Args = testCase.args
+		config.DeleteDst = testCase.deleteDst
 		for _, k := range testCase.srcKey {
-			a.Put(ctx, k, bytes.NewReader([]byte(k)))
+			if err := a.Put(ctx, k, strings.NewReader(k)); err != nil {
+				t.Fatal(err)
+			}
+		}
+		for _, k := range testCase.dstKey {
+			if err := b.Put(ctx, k, strings.NewReader(k)); err != nil {
+				t.Fatal(err)
+			}
 		}
 		if err := Sync(ctx, a, b, config); err != nil {
 			t.Fatalf("sync: %s", err)
@@ -421,6 +438,14 @@ func TestParseRules(t *testing.T) {
 		{
 			args:      []string{"-include=a", "--test", "t", "--include=b", "--exclude=c", "-exclude="},
 			wantRules: []rule{{pattern: "a", include: true}, {pattern: "b", include: true}, {pattern: "c"}},
+		},
+		{
+			args:      []string{"--include=dt=2026/part=1", "-exclude=dt=2026/*", "--exclude", "x=y"},
+			wantRules: []rule{{pattern: "dt=2026/part=1", include: true}, {pattern: "dt=2026/*"}, {pattern: "x=y"}},
+		},
+		{
+			args:      []string{"--exclude=dt=[", "--include==", "--exclude=*"},
+			wantRules: []rule{{pattern: "=", include: true}, {pattern: "*"}},
 		},
 	}
 	for _, tt := range tests {

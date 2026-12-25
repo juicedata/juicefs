@@ -51,12 +51,12 @@ func parseIncludeRules(args []string) (rules []rule) {
 			}
 			rules = append(rules, parseRule(a, args[i+1]))
 		} else if strings.HasPrefix(a, "-include=") || strings.HasPrefix(a, "-exclude=") {
-			if s := strings.Split(a, "="); len(s) == 2 && s[1] != "" {
-				if _, err := path.Match(s[1], "xxxx"); err != nil {
+			if name, pattern, _ := strings.Cut(a, "="); pattern != "" {
+				if _, err := path.Match(pattern, "xxxx"); err != nil {
 					logger.Warnf("ignore invalid pattern: %q", a)
 					continue
 				}
-				rules = append(rules, parseRule(s[0], s[1]))
+				rules = append(rules, parseRule(name, pattern))
 			}
 		}
 	}
