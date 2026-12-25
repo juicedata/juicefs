@@ -194,7 +194,8 @@ func resolveLanceDataset(datasetPath, version string, manifestOnly bool, include
 			if delPath != "" {
 				root, err := deletionFileRoot(datasetPath, manifest, frag.DeletionFile.BaseId)
 				if err != nil {
-					return nil, fmt.Errorf("resolve deletion file for fragment %d: %w", frag.GetId(), err)
+					fmt.Fprintf(os.Stderr, "warning: resolve deletion file for fragment %d: %v; assuming dataset root\n", frag.GetId(), err)
+					root = datasetPath
 				}
 				paths = append(paths, path.Join(root, delPath))
 			}
@@ -792,6 +793,10 @@ func columnWarmupPath(datasetPath string, manifest *lancepb.Manifest, dataFile *
 		cmPos := binary.LittleEndian.Uint64(entry[0:8])
 		cmLen := binary.LittleEndian.Uint64(entry[8:16])
 		fileLimit := uint64(fileSize - lanceFileFooterLen)
+		if cmLen == 0 {
+			fmt.Fprintf(os.Stderr, "warning: empty column metadata in %s; warming full file instead\n", dataFile.Path)
+			return "", false, nil
+		}
 		// Avoid uint64 overflow in cmPos+cmLen: validate with subtraction so a
 		// corrupt CMO entry cannot wrap the sum and defeat this bounds check.
 		if cmLen > fileLimit || cmPos > fileLimit-cmLen {
