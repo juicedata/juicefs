@@ -270,12 +270,7 @@ func checkChange(src, dst object.ObjectStorage, obj object.Object, key string, c
 			checked.Increment()
 			checkedBytes.IncrInt64(obj.Size())
 		}
-		equal := cur.Size() == obj.Size()
-		if equal && !cur.Mtime().Equal(obj.Mtime()) {
-			// Head of an object may not return the millisecond part of mtime as List
-			equal = cur.Mtime().Unix() == obj.Mtime().Unix() && cur.Mtime().UnixMilli()%1000 == 0
-		}
-		if !equal {
+		if cur.Size() != obj.Size() || !sameMtime(cur.Mtime(), obj.Mtime()) {
 			return fmt.Errorf("%s changed during sync. Original: size=%d, mtime=%s; Current: size=%d, mtime=%s",
 				cur.Key(), obj.Size(), obj.Mtime(), cur.Size(), cur.Mtime())
 		}
@@ -292,6 +287,68 @@ func checkChange(src, dst object.ObjectStorage, obj object.Object, key string, c
 	} else {
 		return fmt.Errorf("check %s in %s: %s", key, src, err)
 	}
+}
+
+func sameMtime(cur, old time.Time) bool {
+	// Head of an object may not return the fractional part of mtime as List
+	return cur.Equal(old) || cur.Unix() == old.Unix() && cur.Nanosecond() == 0
+}
+
+func checkRetrySource(ctx context.Context, src object.ObjectStorage, obj object.Object, config *Config) error {
+	size := obj.Size()
+	if size == markDeleteDst {
+		return nil
+	}
+	changed := errors.New("source changed since the task was created, use --checkpoint-force-reset to compare it again")
+	obj = withoutSize(obj)
+	if obj.Size() < 0 {
+		return errors.New("the checkpoint has no size to compare the source with, use --checkpoint-force-reset to compare it again")
+	}
+	var target string
+	var isLink bool
+	if sl, ok := object.As[object.SupportSymlink](src); ok {
+		var err error
+		target, err = sl.Readlink(obj.Key())
+		isLink = err == nil
+	}
+	sameLink := isLink && obj.IsSymlink() && (obj.Size() == 0 || obj.Size() == int64(len(target)))
+	if config.Links && isLink {
+		if sameLink {
+			return nil
+		} else if !obj.IsSymlink() {
+			return changed
+		}
+		// a single object is recorded with the size and mtime of the link's target
+	}
+	start := time.Now()
+	cur, err := src.Head(ctx, obj.Key())
+	if errors.Is(err, os.ErrNotExist) || errors.Is(err, utils.ErrExtlink) {
+		if isLink && !sameLink {
+			return changed
+		}
+		return nil
+	} else if err != nil {
+		return fmt.Errorf("head %s in %s: %w", obj.Key(), src, err)
+	} else if cur == nil {
+		return fmt.Errorf("head %s in %s: no metadata returned", obj.Key(), src)
+	}
+	if cur.IsDir() != obj.IsDir() || config.Links && obj.IsSymlink() && !isLink {
+		return changed
+	}
+	if obj.IsDir() {
+		return nil
+	}
+	if cur.Size() != obj.Size() {
+		return changed
+	}
+	if !sameMtime(cur.Mtime(), obj.Mtime()) {
+		// Some storages return the current time instead of a stored mtime
+		again, err := src.Head(ctx, obj.Key())
+		if cur.Mtime().Before(start) || err != nil || again == nil || again.Size() != obj.Size() || again.Mtime().Equal(cur.Mtime()) {
+			return changed
+		}
+	}
+	return nil
 }
 
 func copyLink(src object.ObjectStorage, dst object.ObjectStorage, key string) error {

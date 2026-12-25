@@ -57,6 +57,25 @@ type prefixStateJSON struct {
 	FailedKeys    map[string]map[string]interface{} `json:"failed_keys"`
 }
 
+// marshalSavedTask keeps the marker in size, where older versions look for it.
+func marshalSavedTask(o object.Object) map[string]interface{} {
+	m := object.MarshalObject(o)
+	if size := withoutSize(o).Size(); size != o.Size() {
+		m["osize"] = size
+	}
+	return m
+}
+
+func unmarshalSavedTask(m map[string]interface{}) object.Object {
+	osize, ok := m["osize"]
+	if !ok {
+		return object.UnmarshalObject(m)
+	}
+	marker := int64(m["size"].(float64))
+	m["size"] = osize
+	return withSize(object.UnmarshalObject(m), marker)
+}
+
 func (s *PrefixState) MarshalJSON() ([]byte, error) {
 	j := prefixStateJSON{
 		ListDone:      s.ListDone,
@@ -66,10 +85,10 @@ func (s *PrefixState) MarshalJSON() ([]byte, error) {
 		FailedKeys:    make(map[string]map[string]interface{}, len(s.FailedKeys)),
 	}
 	for k, obj := range s.PendingKeys {
-		j.PendingKeys[k] = object.MarshalObject(obj)
+		j.PendingKeys[k] = marshalSavedTask(obj)
 	}
 	for k, obj := range s.FailedKeys {
-		j.FailedKeys[k] = object.MarshalObject(obj)
+		j.FailedKeys[k] = marshalSavedTask(obj)
 	}
 	return json.Marshal(j)
 }
@@ -84,15 +103,11 @@ func (s *PrefixState) UnmarshalJSON(data []byte) error {
 	s.ListDepth = j.ListDepth
 	s.PendingKeys = make(map[string]object.Object, len(j.PendingKeys))
 	for k, m := range j.PendingKeys {
-		if obj := object.UnmarshalObject(m); obj != nil {
-			s.PendingKeys[k] = obj
-		}
+		s.PendingKeys[k] = unmarshalSavedTask(m)
 	}
 	s.FailedKeys = make(map[string]object.Object, len(j.FailedKeys))
 	for k, m := range j.FailedKeys {
-		if obj := object.UnmarshalObject(m); obj != nil {
-			s.FailedKeys[k] = obj
-		}
+		s.FailedKeys[k] = unmarshalSavedTask(m)
 	}
 	return nil
 }
@@ -152,6 +167,7 @@ type CheckpointManager struct {
 	keyPrefix        sync.Map               // key -> prefix mapping for fast lookup
 	statsUpdater     func(*CheckpointStats) // callback to update stats before save
 	restoredPrefixes sync.Map               // for dedup: prefixes already restored
+	restoring        chan struct{}          // limits the source checks of all restored prefixes
 }
 
 func newCheckpoint(config *Config) *Checkpoint {
@@ -166,12 +182,17 @@ func newCheckpoint(config *Config) *Checkpoint {
 // NewCheckpointManager creates a new checkpoint manager
 func NewCheckpointManager(src, dst object.ObjectStorage, config *Config) *CheckpointManager {
 	checkpoint := newCheckpoint(config)
+	threads := 1
+	if config != nil {
+		threads = max(config.Threads, 1)
+	}
 	return &CheckpointManager{
 		multipartUploadStore: newMultipartUploadStore(checkpoint.MultipartUploads),
 		dst:                  object.DirStorage(dst),
 		checkpoint:           checkpoint,
 		checkpointKey:        generateCheckpointKey(src.String(), dst.String(), config),
 		stopChan:             make(chan struct{}),
+		restoring:            make(chan struct{}, threads),
 	}
 }
 

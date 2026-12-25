@@ -315,16 +315,38 @@ func restorePrefixFromCheckpoint(ctx context.Context, tasks chan<- object.Object
 	}
 
 	logger.Debugf("Restore prefix %q from checkpoint, restoreObjs: %d, listDone: %v", prefix, len(objs), listDone)
+	var wg sync.WaitGroup
 	for _, obj := range objs {
 		incrTotal(1)
 		select {
-		case tasks <- obj:
+		case checkpointMgr.restoring <- struct{}{}:
 		case <-ctx.Done():
-			return true
 		}
+		if ctx.Err() != nil {
+			break
+		}
+		wg.Go(func() {
+			defer func() { <-checkpointMgr.restoring }()
+			if !config.Dry {
+				if err := checkRetrySource(ctx, src, obj, config); err != nil {
+					if ctx.Err() == nil {
+						skipChangedTask(obj.Key(), err, checkpointMgr)
+					}
+					return
+				}
+			}
+			select {
+			case tasks <- obj:
+			case <-ctx.Done():
+			}
+		})
+	}
+	wg.Wait()
+	if ctx.Err() != nil {
+		return true
 	}
 
-	if !listDone && ctx.Err() == nil {
+	if !listDone {
 		if err := startProducer(ctx, tasks, src, dst, prefix, listDepth, config, checkpointMgr); err != nil && ctx.Err() == nil {
 			logger.Errorf("Failed to restart producer for prefix %s: %v", prefix, err)
 			failed.Increment()
