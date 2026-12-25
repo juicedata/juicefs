@@ -11,6 +11,8 @@
 
 - Use [Discussions](https://github.com/juicedata/juicefs/discussions) or [Discord](https://go.juicefs.com/discord) for setup and usage questions. Use the bug or enhancement template for problems and proposals.
 - For bugs, describe what happened, what you expected, the affected version and relevant environment. Provide minimal reproduction steps when possible. For intermittent or production-only failures, logs or a specific code path are useful even without a reliable reproduction; you do not need to establish the root cause before reporting.
+- **A source-code hypothesis is not sufficient evidence for a bug report.** For metadata engine or object storage backend bugs, reproduce against the actual backend rather than a mock server or emulator. Submit unverified source-code hypotheses as a [Discussion](https://github.com/juicedata/juicefs/discussions), not a bug report.
+- Check [.github/WONTFIX.md](.github/WONTFIX.md) for categories of issues and PRs that maintainers do not plan to accept or fix.
 - Separate observed results from suspected causes and suggested reproduction steps you have not run. State which versions and environments you actually checked.
 - Keep logs relevant and remove credentials and private data. Clearly describe any suspected data loss or corruption so maintainers can prioritize investigation.
 - For enhancements, describe the workload, the limitation it encounters, and why existing options are insufficient. A proposed implementation is optional.
@@ -19,8 +21,10 @@
 
 AI-assisted contributions follow the same quality standards as other contributions. You are responsible for reading, understanding and checking everything you submit, and for answering questions during review.
 
-- If AI generated substantial code, analysis or report text, briefly describe how it was used. Translation or copy-editing alone does not require disclosure; full prompts or chat transcripts are not needed.
-- Verify generated claims and references. Do not present unverified tool output as an established fact or claim checks you did not run.
+- If AI generated substantial code, analysis or report text, disclose it in the PR template's **AI Usage** section (`Harness`, `Model`, `Effort`). Translation or copy-editing alone does not require disclosure; full prompts or chat transcripts are not needed.
+- Verify generated claims and references. Do not present unverified tool output as an established fact or claim checks you did not run, and do not weaken or delete existing tests to pass CI.
+- Do not submit autonomous agent PRs without thorough human review and local validation, and answer reviewer questions directly rather than pasting raw LLM replies.
+- Maintainers may close submissions without a detailed technical review when they lack real reproduction or evidence, misrepresent validation, expand scope without consensus, or fall under [.github/WONTFIX.md](.github/WONTFIX.md).
 - Reviewers should assess evidence and the change itself, not infer quality from writing style or tool use.
 
 ## Coding Style
