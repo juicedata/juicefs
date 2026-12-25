@@ -381,6 +381,48 @@ func TestStoreDelayed(t *testing.T) {
 	}
 }
 
+type gatedStorage struct {
+	object.ObjectStorage
+	gate chan struct{}
+}
+
+func (g *gatedStorage) Put(ctx context.Context, key string, in io.Reader, getters ...object.AttrGetter) error {
+	<-g.gate
+	return g.ObjectStorage.Put(ctx, key, in, getters...)
+}
+
+// Blocks that did not fit in the upload queue are left for the background scan,
+// which must pick them up within seconds once the queue drains.
+func TestStoreUploadQueueOverflow(t *testing.T) {
+	t.Setenv("JFS_SCAN_INTERVAL", "")
+	mem, _ := object.CreateStorage("mem", "", "", "", "")
+	gated := &gatedStorage{mem, make(chan struct{})}
+	conf := defaultConf
+	conf.Writeback = true
+	conf.WritebackThresholdSize = conf.BlockSize + 1
+	conf.UploadDelay = 0
+	conf.PutTimeout = time.Minute
+	conf.CacheDir = t.TempDir()
+	store := NewCachedStore(gated, conf, nil)
+	shutdownOnCleanup(t, store)
+	// uploads are held, so the queue fills up and the last blocks overflow
+	n := cap(store.(*cachedStore).pendingCh) + 10
+	for i := 0; i < n; i++ {
+		require.NoError(t, forgetSlice(store, uint64(100+i), 1024))
+	}
+	close(gated.gate)
+	deadline := time.Now().Add(5 * time.Second)
+	for i := 0; i < n; i++ {
+		key := fmt.Sprintf("chunks/0/0/%d_0_1024", 100+i)
+		for _, err := mem.Head(ctx, key); err != nil; _, err = mem.Head(ctx, key) {
+			if time.Now().After(deadline) {
+				t.Fatalf("%s not uploaded 5s after the queue drained", key)
+			}
+			time.Sleep(50 * time.Millisecond)
+		}
+	}
+}
+
 func TestStoreMultiBuckets(t *testing.T) {
 	mem, _ := object.CreateStorage("mem", "", "", "", "")
 	conf := defaultConf

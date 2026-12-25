@@ -186,6 +186,8 @@ You can see how the default "upload first, then commit" write process will not p
 
 If you need to use JuiceFS as a temporary storage, which doesn't require persistence and distributed access, use [`--upload-delay`](../reference/command_reference.mdx#mount-data-cache-options) to delay data upload, this saves the upload process if files are deleted during the delay. Meanwhile, compared with a local disk, JuiceFS uploads files automatically when the cache directory is running out of space, which keeps the applications away from unexpected failures.
 
+Blocks that cannot be queued for upload right away (because the upload queue is full, or `--upload-delay` has not passed yet) are picked up by a background scan every second, or every `--upload-delay` if that is shorter. To change the interval, set the `JFS_SCAN_INTERVAL` environment variable before mounting to a positive duration such as `500ms` or `1m` (Go duration syntax); it overrides both, and invalid values are ignored with a warning.
+
 Add `--writeback` to the mount command to enable client write cache, but this mode comes with some risks and caveats:
 
 * Disk reliability is crucial to data integrity, if write cache data suffers loss before upload is complete, file data is lost forever. Use with caution when data reliability is critical.
