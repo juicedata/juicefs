@@ -384,3 +384,75 @@ func TestReaderWaitForIORechecksRefreshedSlice(t *testing.T) {
 	require.Equal(t, 2*readerTestSize, n)
 	require.Equal(t, append(bytes.Repeat([]byte{'b'}, readerTestSize), bytes.Repeat([]byte{'c'}, readerTestSize)...), buf)
 }
+
+func TestReaderReleasesBufferWithoutReadahead(t *testing.T) {
+	var reads atomic.Int32
+	m := &readerTestMeta{read: func() ([]meta.Slice, syscall.Errno) {
+		return []meta.Slice{{Id: 1, Size: 2 * readerTestSize, Len: 2 * readerTestSize}}, 0
+	}}
+	store := &readerTestStore{read: func(p *chunk.Page, _ int) (int, error) {
+		reads.Add(1)
+		copy(p.Data, bytes.Repeat([]byte{'a'}, len(p.Data)))
+		return len(p.Data), nil
+	}}
+
+	for _, tc := range []struct {
+		name         string
+		readAheadMax uint64
+		wantRetained int64
+	}{
+		{"no_readahead", 0, 0},
+		{"with_readahead", readerTestSize, readerTestSize},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			before := readBufferUsed.Load()
+			f, closeFile := newReaderTestFile(t, m, store, readerTestSize)
+			f.r.readAheadMax = tc.readAheadMax
+			f.r.readAheadTotal = 64 << 20
+			n, err := f.Read(meta.Background(), 0, make([]byte, readerTestSize))
+			require.Zero(t, err)
+			require.Equal(t, readerTestSize, n)
+			require.Equal(t, before+tc.wantRetained, readBufferUsed.Load())
+			closeFile()
+			require.Equal(t, before, readBufferUsed.Load())
+		})
+	}
+
+	t.Run("short_eof_read_retained", func(t *testing.T) {
+		reads.Store(0)
+		before := readBufferUsed.Load()
+		f, closeFile := newReaderTestFile(t, m, store, readerTestSize)
+		f.r.readAheadTotal = 64 << 20
+		n, err := f.Read(meta.Background(), readerTestSize-16, make([]byte, 16))
+		require.Zero(t, err)
+		require.Equal(t, 16, n)
+		require.Equal(t, before+readerTestSize, readBufferUsed.Load())
+		n, err = f.Read(meta.Background(), 0, make([]byte, 16))
+		require.Zero(t, err)
+		require.Equal(t, 16, n)
+		require.Equal(t, int32(1), reads.Load())
+		closeFile()
+		require.Equal(t, before, readBufferUsed.Load())
+	})
+
+	t.Run("eof_prefetch_does_not_reread_prev_block", func(t *testing.T) {
+		const bs, tail = 64 << 10, 4 << 10
+		reads.Store(0)
+		before := readBufferUsed.Load()
+		m64 := &readerTestMeta{read: func() ([]meta.Slice, syscall.Errno) {
+			return []meta.Slice{{Id: 1, Size: bs + tail, Len: bs + tail}}, 0
+		}}
+		f, _ := newReaderTestFile(t, m64, store, bs+tail)
+		f.r.blockSize = bs
+		f.r.readAheadTotal = 64 << 20
+		n, err := f.Read(meta.Background(), 0, make([]byte, bs))
+		require.Zero(t, err)
+		require.Equal(t, bs, n)
+		require.Equal(t, before, readBufferUsed.Load())
+		n, err = f.Read(meta.Background(), bs, make([]byte, tail))
+		require.Zero(t, err)
+		require.Equal(t, tail, n)
+		require.Equal(t, int32(2), reads.Load())
+		require.Equal(t, before, readBufferUsed.Load())
+	})
+}
