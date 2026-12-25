@@ -152,3 +152,21 @@ end
 
 return resolve(tonumber(KEYS[1]), KEYS[2], tonumber(KEYS[3]), ARGV)
 `
+
+const scriptDeleteLeakedLocks = `
+local deleted = {}
+for i = 1, #ARGV, 2 do
+    local sid = ARGV[i]
+    local field = ARGV[i + 1]
+    local alive = redis.call('ZSCORE', KEYS[2], sid)
+    if not alive and KEYS[3] then
+        alive = redis.call('ZSCORE', KEYS[3], sid)
+    end
+    if not alive then
+        if redis.call('HDEL', KEYS[1], field) == 1 then
+            table.insert(deleted, field)
+        end
+    end
+end
+return deleted
+`
