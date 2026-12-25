@@ -72,6 +72,292 @@ func TestScanCached(t *testing.T) {
 	require.Equal(t, num, cache.keys.len())
 }
 
+func TestScanCachedReconcileInPlace(t *testing.T) {
+	for _, eviction := range []string{EvictionNone, Eviction2Random, EvictionLRU} {
+		t.Run(eviction, func(t *testing.T) {
+			cfg := defaultConf
+			cfg.CacheEviction = eviction
+			cache := newTestCacheStore(t.TempDir(), &cfg, nil)
+			shutdownOnCleanup(t, cache)
+			rawDir := filepath.Join(cache.dir, cacheDir, "chunks", "0", "0")
+			stageDir := filepath.Join(cache.dir, stagingDir, "chunks", "0", "0")
+			require.NoError(t, os.MkdirAll(rawDir, 0755))
+			require.NoError(t, os.MkdirAll(stageDir, 0755))
+
+			writeFile := func(dir, name string) string {
+				p := filepath.Join(dir, name)
+				f, err := os.Create(p)
+				require.NoError(t, err)
+				require.NoError(t, f.Close())
+				return p
+			}
+
+			keepKey := "chunks/0/0/1_0_4096"
+			delKey := "chunks/0/0/2_0_8192"
+			stageKey := "chunks/0/0/3_0_2048"
+			keepPath := writeFile(rawDir, "1_0_4096")
+			delPath := writeFile(rawDir, "2_0_8192")
+			stagePath := writeFile(stageDir, "3_0_2048")
+			require.NoError(t, os.Link(stagePath, filepath.Join(rawDir, "3_0_2048")))
+
+			// Initial scan populates read-cached and staged blocks.
+			cache.scanCached(true)
+			require.Equal(t, 3, cache.keys.len())
+			require.Equal(t, int64((4096+4096)+(8192+4096)), cache.used)
+
+			// Set an older disk atime and newer in-memory atime, plus simulated usage drift.
+			oldTime := time.Now().Add(-2 * time.Hour)
+			require.NoError(t, os.Chtimes(keepPath, oldTime, oldTime))
+			memAtime := uint32(time.Now().Add(time.Hour).Unix())
+			cache.Lock()
+			cache.keys.add(cache.getCacheKey(keepKey), cacheItem{size: 4096, atime: memAtime})
+			cache.used += 12345
+			cache.Unlock()
+
+			// Delete one block on disk and unlink staging hardlink for staged block.
+			require.NoError(t, os.Remove(delPath))
+			require.NoError(t, os.Remove(stagePath))
+
+			// Two rescans verify both scanGen parities preserve atime, clean sizes, and sweep stale keys.
+			for round := 0; round < 2; round++ {
+				cache.scanCached(false)
+				require.Equal(t, 2, cache.keys.len())
+				require.Equal(t, int64((4096+4096)+(2048+4096)), cache.used)
+				require.Equal(t, memAtime, cache.keys.peekAtime(cache.getCacheKey(keepKey)))
+
+				it, ok := cache.keys.peek(cache.getCacheKey(keepKey))
+				require.True(t, ok)
+				require.Equal(t, int32(4096), it.size)
+				_, ok = cache.keys.peek(cache.getCacheKey(delKey))
+				require.False(t, ok)
+
+				stageIt, ok := cache.keys.peek(cache.getCacheKey(stageKey))
+				require.True(t, ok)
+				require.Equal(t, int32(2048), stageIt.size)
+
+				// Verify randomIter yields clean unmasked sizes.
+				for _, v := range cache.keys.randomIter() {
+					require.Less(t, v.size, scanGenBit)
+					require.Greater(t, v.size, int32(0))
+				}
+				if le, ok := cache.keys.(*lruEviction); ok {
+					require.True(t, le.verifyHeap())
+				}
+			}
+
+			// Keys added concurrently after beginScan must survive endScan.
+			cache.Lock()
+			cache.keys.beginScan(cache.used)
+			cache.keys.add(cache.getCacheKey(keepKey), cacheItem{size: 4096, atime: memAtime})
+			cache.keys.add(cache.getCacheKey("chunks/0/0/4_0_1024"), cacheItem{size: 1024, atime: memAtime})
+			cache.used = cache.keys.endScan()
+			cache.Unlock()
+			require.Equal(t, 2, cache.keys.len())
+			require.Equal(t, int64((4096+4096)+(1024+4096)), cache.used)
+			if le, ok := cache.keys.(*lruEviction); ok {
+				require.True(t, le.verifyHeap())
+			}
+			// Verify evictionIter and remove return clean unmasked sizes even with scanGen active.
+			cache.Lock()
+			if eviction != EvictionNone {
+				for _, v := range cache.keys.evictionIter() {
+					require.Greater(t, v.size, int32(0))
+					require.Less(t, v.size, scanGenBit)
+					break
+				}
+			}
+			cache.Unlock()
+		})
+	}
+}
+
+type scanPeakIndex struct {
+	KeyIndex
+	peak int
+}
+
+func (p *scanPeakIndex) add(k cacheKey, item cacheItem) {
+	p.KeyIndex.add(k, item)
+	p.peak = max(p.peak, p.len())
+}
+
+func newScanCache(t *testing.T, policy string) *diskCache {
+	cfg := defaultConf
+	cfg.CacheEviction, cfg.CacheExpire, cfg.FreeSpace = policy, 0, 0
+	c := newTestCacheStore(t.TempDir(), &cfg, nil)
+	c.m = new(cacheManagerMetrics)
+	c.m.initMetrics()
+	c.scanned = false
+	shutdownOnCleanup(t, c)
+	require.NoError(t, os.MkdirAll(c.cachePath("chunks/0/0"), 0755))
+	return c
+}
+
+func writeScanBlock(t *testing.T, c *diskCache, i uint32) string {
+	t.Helper()
+	path := c.cachePath(c.getPathFromKey(cacheKey{id: 1, indx: i, size: 4096}))
+	require.NoError(t, os.WriteFile(path, nil, 0600))
+	return path
+}
+
+func TestScanCachedIncremental(t *testing.T) {
+	const limit = 10
+	for _, policy := range []string{Eviction2Random, EvictionLRU} {
+		for _, phase := range []string{"startup", "rescan"} {
+			t.Run(policy+"/"+phase, func(t *testing.T) {
+				c := newScanCache(t, policy)
+				c.maxItems = limit
+				if phase == "rescan" {
+					old := writeScanBlock(t, c, 0)
+					c.scanCached(true)
+					require.Equal(t, 1, c.keys.len())
+					require.NoError(t, os.Remove(old))
+				}
+				// Use one directory so fastwalk visits files serially.
+				for i := uint32(1); i <= 2000; i++ {
+					writeScanBlock(t, c, i)
+				}
+				oldCount := c.keys.len()
+				index := &scanPeakIndex{KeyIndex: c.keys}
+				c.keys = index
+				c.scanCached(phase == "startup")
+				t.Logf("peak=%d final=%d", index.peak, index.len())
+				require.LessOrEqual(t, index.peak, oldCount+limit+1)
+				require.Positive(t, index.len())
+				require.LessOrEqual(t, index.len(), limit)
+				require.Equal(t, int64(index.len()*8192), c.used)
+				files, err := os.ReadDir(c.cachePath("chunks/0/0"))
+				require.NoError(t, err)
+				require.Len(t, files, index.len())
+				if lru, ok := index.KeyIndex.(*lruEviction); ok {
+					require.True(t, lru.verifyHeap())
+				}
+			})
+		}
+	}
+}
+
+func TestScanCachedReplacement(t *testing.T) {
+	for _, policy := range []string{Eviction2Random, EvictionLRU} {
+		t.Run(policy, func(t *testing.T) {
+			c := newScanCache(t, policy)
+			c.maxItems, c.capacity = 2, 2*8192
+			a := writeScanBlock(t, c, 1)
+			b := writeScanBlock(t, c, 2)
+			old := time.Now().Add(-time.Hour)
+			require.NoError(t, os.Chtimes(a, old, old))
+			c.scanCached(true)
+			require.NoError(t, os.Remove(b))
+			replacement := writeScanBlock(t, c, 3)
+			c.scanCached(false)
+			require.FileExists(t, a)
+			require.FileExists(t, replacement)
+			require.Equal(t, 2, c.keys.len())
+			require.Equal(t, c.capacity, c.used)
+			for _, path := range []string{a, replacement} {
+				_, ok := c.keys.peek(c.getCacheKey(filepath.Base(path)))
+				require.True(t, ok)
+			}
+		})
+	}
+}
+
+func TestScanCachedLiveBytes(t *testing.T) {
+	for _, policy := range []string{Eviction2Random, EvictionLRU} {
+		t.Run(policy, func(t *testing.T) {
+			c := newScanCache(t, policy)
+			c.capacity = 4 * 8192
+			// The oldest block is still on disk but has not been visited yet.
+			path := writeScanBlock(t, c, 0)
+			key := c.getCacheKey(filepath.Base(path))
+			c.add(key.String(), 4096, 1)
+			c.keys.beginScan(c.used)
+			for i := 1; i <= 4; i++ {
+				c.add(fmt.Sprintf("1_%d_4096", i), 4096, uint32(i+1))
+			}
+			require.Equal(t, 5, c.keys.len())
+			// A large ordinary write requires more than one pass of 2-random.
+			c.add("1_5_24576", 24576, 10)
+			require.LessOrEqual(t, c.used-8192, c.capacity)
+			require.FileExists(t, path)
+			_, ok := c.keys.peek(key)
+			require.True(t, ok)
+			c.addItem(key.String(), 4096, 11, true)
+			c.used = c.keys.endScan()
+			require.LessOrEqual(t, c.used, c.capacity)
+			if lru, ok := c.keys.(*lruEviction); ok {
+				require.True(t, lru.verifyHeap())
+			}
+		})
+	}
+}
+
+func TestScanCachedDisabled(t *testing.T) {
+	for _, policy := range []string{Eviction2Random, EvictionLRU} {
+		t.Run(policy, func(t *testing.T) {
+			c := newScanCache(t, policy)
+			c.maxItems, c.capacity = 10, 12*8192
+			c.scanInterval = -1
+			c.refreshCacheKeys()
+			require.False(t, c.scanned)
+			for i := 1; i <= 40; i++ {
+				size := int32(4096)
+				if i > 20 {
+					size = 16384
+				}
+				c.add(fmt.Sprintf("%d_0_%d", i, size), size, uint32(i))
+				require.LessOrEqual(t, int64(c.keys.len()), c.maxItems)
+				require.LessOrEqual(t, c.used, c.capacity)
+			}
+			require.Positive(t, c.keys.len())
+		})
+	}
+}
+
+func TestScanCachedGetAllocations(t *testing.T) {
+	for _, policy := range []string{EvictionNone, Eviction2Random, EvictionLRU} {
+		t.Run(policy, func(t *testing.T) {
+			c := newScanCache(t, policy)
+			key := cacheKey{id: 1, size: 4096}
+			c.keys.add(key, cacheItem{size: 4096})
+			allocs := testing.AllocsPerRun(100, func() {
+				if item, ok := c.keys.get(key); !ok || item.size != 4096 {
+					t.Fatal("expected cache hit")
+				}
+			})
+			require.Zero(t, allocs)
+		})
+	}
+}
+
+func BenchmarkScanCached(b *testing.B) {
+	const numFiles = 2000
+	for _, eviction := range []string{EvictionNone, Eviction2Random, EvictionLRU} {
+		b.Run(eviction, func(b *testing.B) {
+			cfg := defaultConf
+			cfg.CacheEviction = eviction
+			cache := newTestCacheStore(b.TempDir(), &cfg, nil)
+			b.Cleanup(cache.state.stop)
+			rawDir := filepath.Join(cache.dir, cacheDir, "chunks", "0", "0")
+			require.NoError(b, os.MkdirAll(rawDir, 0755))
+			for i := 1; i <= numFiles; i++ {
+				p := filepath.Join(rawDir, fmt.Sprintf("%d_0_4096", i))
+				f, err := os.Create(p)
+				require.NoError(b, err)
+				require.NoError(b, f.Close())
+			}
+			cache.scanCached(true)
+			require.Equal(b, numFiles, cache.keys.len())
+
+			b.ReportAllocs()
+			b.ResetTimer()
+			for i := 0; i < b.N; i++ {
+				cache.scanCached(false)
+			}
+		})
+	}
+}
+
 func BenchmarkLoadCached(b *testing.B) {
 	conf := testConf()
 	defer os.RemoveAll(conf.CacheDir)
