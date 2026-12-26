@@ -163,7 +163,7 @@ func TestStoreZstdCompressLevel(t *testing.T) {
 	mem, _ := object.CreateStorage("mem", "", "", "", "")
 	conf := defaultConf
 	conf.Compress = "zstd"
-	conf.AutoCreate = false
+	conf.CacheSize = 0
 	store1 := NewCachedStore(mem, conf, nil)
 	shutdownOnCleanup(t, store1)
 
