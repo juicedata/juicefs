@@ -25,7 +25,11 @@ import (
 )
 
 // ZSTD_LEVEL compression level used by Zstd
-const ZSTD_LEVEL = 1 // fastest
+const (
+	ZSTD_LEVEL     = 1 // fastest
+	ZSTD_MIN_LEVEL = 1
+	ZSTD_MAX_LEVEL = 22
+)
 
 // Compressor interface to be implemented by a compression algo
 type Compressor interface {
@@ -37,9 +41,21 @@ type Compressor interface {
 
 // NewCompressor returns a struct implementing Compressor interface
 func NewCompressor(algr string) Compressor {
+	return NewCompressorWithLevel(algr, ZSTD_LEVEL)
+}
+
+// NewCompressorWithLevel returns a Compressor configured with the given compression level.
+// A level of 0 uses the default level for the algorithm.
+func NewCompressorWithLevel(algr string, level int) Compressor {
 	algr = strings.ToLower(algr)
 	if algr == "zstd" {
-		return ZStandard{ZSTD_LEVEL}
+		if level == 0 {
+			level = ZSTD_LEVEL
+		}
+		if level < ZSTD_MIN_LEVEL || level > ZSTD_MAX_LEVEL {
+			return nil
+		}
+		return ZStandard{level}
 	} else if algr == "lz4" {
 		return LZ4{}
 	} else if algr == "none" || algr == "" {
