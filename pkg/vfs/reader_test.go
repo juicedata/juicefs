@@ -107,8 +107,8 @@ func TestReaderRefreshKeepsSharedSliceUnchanged(t *testing.T) {
 	done := make(chan result, 1)
 	readDone := make(chan struct{})
 	t.Cleanup(func() {
-		defer store.EvictCache(1, readerRefreshSize, nil)
-		defer store.EvictCache(2, readerRefreshSize, nil)
+		defer store.EvictCache(1, readerRefreshSize)
+		defer store.EvictCache(2, readerRefreshSize)
 		select {
 		case <-gate.resume:
 		default:
