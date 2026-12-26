@@ -62,7 +62,7 @@ func (g *gs) getClient() *storage.Client {
 
 func (g *gs) Create(ctx context.Context) error {
 	// check if the bucket is already exists
-	if objs, _, _, err := g.List(ctx, "", "", "", "", 1, true); err == nil && len(objs) > 0 {
+	if _, _, _, err := g.List(ctx, "", "", "", "", 1, true); err == nil {
 		return nil
 	}
 	projectID := os.Getenv("GOOGLE_CLOUD_PROJECT")
@@ -91,7 +91,8 @@ func (g *gs) Create(ctx context.Context) error {
 		StorageClass: g.tiers[0].Sc,
 		Location:     g.region,
 	})
-	if err != nil && strings.Contains(err.Error(), "You already own this bucket") {
+	if err != nil && (strings.Contains(err.Error(), "You already own this bucket") ||
+		strings.Contains(err.Error(), "you already own it")) {
 		return nil
 	}
 	return err
@@ -119,6 +120,9 @@ func (g *gs) Head(ctx context.Context, key string) (Object, error) {
 func (g *gs) Get(ctx context.Context, key string, off, limit int64, getters ...AttrGetter) (io.ReadCloser, error) {
 	reader, err := g.getClient().Bucket(g.bucket).Object(key).NewRangeReader(ctx, off, limit)
 	if err != nil {
+		if errors.Is(err, storage.ErrObjectNotExist) {
+			err = os.ErrNotExist
+		}
 		return nil, err
 	}
 	// TODO fire another attr request to get the actual storage class
@@ -169,27 +173,44 @@ func (g *gs) Delete(ctx context.Context, key string, getters ...AttrGetter) erro
 }
 
 func (g *gs) List(ctx context.Context, prefix, start, token, delimiter string, limit int64, followLink bool) ([]Object, bool, string, error) {
-	objectIterator := g.getClient().Bucket(g.bucket).Objects(ctx, &storage.Query{Prefix: prefix, Delimiter: delimiter, StartOffset: start})
-	pager := iterator.NewPager(objectIterator, int(limit), token)
-	var entries []*storage.ObjectAttrs
-	nextPageToken, err := pager.NextPage(&entries)
-	if err != nil {
-		return nil, false, "", err
-	}
-	n := len(entries)
-	objs := make([]Object, n)
-	for i := 0; i < n; i++ {
-		item := entries[i]
-		if delimiter != "" && item.Prefix != "" {
-			objs[i] = &obj{item.Prefix, 0, time.Unix(0, 0), true, item.StorageClass, ""}
-		} else {
-			objs[i] = &obj{item.Name, item.Size, item.Updated, strings.HasSuffix(item.Name, "/"), item.StorageClass, ""}
+	for {
+		if err := ctx.Err(); err != nil {
+			return nil, false, "", err
 		}
+		objectIterator := g.getClient().Bucket(g.bucket).Objects(ctx, &storage.Query{
+			Prefix:      prefix,
+			Delimiter:   delimiter,
+			StartOffset: start,
+		})
+		pager := iterator.NewPager(objectIterator, int(limit), token)
+		var entries []*storage.ObjectAttrs
+		nextPageToken, err := pager.NextPage(&entries)
+		if err != nil {
+			return nil, false, "", err
+		}
+		objs := make([]Object, 0, len(entries))
+		for _, item := range entries {
+			if delimiter != "" && item.Prefix != "" {
+				if start != "" && item.Prefix <= start {
+					continue
+				}
+				objs = append(objs, &obj{item.Prefix, 0, time.Unix(0, 0), true, item.StorageClass, ""})
+			} else {
+				if start != "" && item.Name <= start {
+					continue
+				}
+				objs = append(objs, &obj{item.Name, item.Size, item.Updated, strings.HasSuffix(item.Name, "/"), item.StorageClass, ""})
+			}
+		}
+		if len(objs) == 0 && nextPageToken != "" && nextPageToken != token {
+			token = nextPageToken
+			continue
+		}
+		if delimiter != "" {
+			sort.Slice(objs, func(i, j int) bool { return objs[i].Key() < objs[j].Key() })
+		}
+		return objs, nextPageToken != "", nextPageToken, nil
 	}
-	if delimiter != "" {
-		sort.Slice(objs, func(i, j int) bool { return objs[i].Key() < objs[j].Key() })
-	}
-	return objs, nextPageToken != "", nextPageToken, nil
 }
 
 // Restore GCS does not support restoring objects to a temporary readable state.
