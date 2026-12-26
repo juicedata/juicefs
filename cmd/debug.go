@@ -24,6 +24,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"os"
 	"os/exec"
@@ -146,6 +147,18 @@ func closeFile(file *os.File) {
 	}
 }
 
+func parsePortFromAddr(addr string) (int, error) {
+	_, portStr, err := net.SplitHostPort(strings.TrimSpace(addr))
+	if err != nil {
+		return 0, err
+	}
+	port, err := strconv.Atoi(portStr)
+	if err != nil || port <= 0 || port > 65535 {
+		return 0, fmt.Errorf("invalid port %q", portStr)
+	}
+	return port, nil
+}
+
 func getPprofPort(pid, amp string, requireRootPrivileges bool) (int, error) {
 	cfg := vfs.Config{}
 	_ = utils.WithTimeout(context.TODO(), func(context.Context) error {
@@ -159,13 +172,11 @@ func getPprofPort(pid, amp string, requireRootPrivileges bool) (int, error) {
 		return nil
 	}, 3*time.Second)
 
-	if cfg.Port != nil {
-		if len(strings.Split(cfg.Port.DebugAgent, ":")) >= 2 {
-			if port, err := strconv.Atoi(strings.Split(cfg.Port.DebugAgent, ":")[1]); err != nil {
-				logger.Warnf("failed to parse debug agent port: %v", err)
-			} else {
-				return port, nil
-			}
+	if cfg.Port != nil && cfg.Port.DebugAgent != "" {
+		if port, err := parsePortFromAddr(cfg.Port.DebugAgent); err != nil {
+			logger.Warnf("failed to parse debug agent port: %v", err)
+		} else {
+			return port, nil
 		}
 	}
 
@@ -187,21 +198,10 @@ func getPprofPort(pid, amp string, requireRootPrivileges bool) (int, error) {
 	var listenPort = -1
 	for _, line := range lines {
 		fields := strings.Fields(line)
-		if len(fields) != 0 {
-			port, err := func() (port int, err error) {
-				defer func() {
-					e := recover()
-					if e != nil {
-						err = fmt.Errorf("failed to parse listen port: %v", e)
-					}
-				}()
-				port, err = strconv.Atoi(strings.Split(fields[len(fields)-2], ":")[1])
-				if err != nil {
-					logger.Errorf("failed to parse port %v: %v", port, err)
-				}
-				return
-			}()
+		if len(fields) >= 2 {
+			port, err := parsePortFromAddr(fields[len(fields)-2])
 			if err != nil {
+				logger.Errorf("failed to parse listen port from %q: %v", fields[len(fields)-2], err)
 				continue
 			}
 			if port >= 6060 && port <= 6099 && port > listenPort {
