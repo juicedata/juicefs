@@ -409,7 +409,11 @@ func newOBS(endpoint, accessKey, secretKey, token string) (ObjectStorage, error)
 			endpoint = fmt.Sprintf("%s://%s", uri.Scheme, endpoint)
 		}
 	} else {
-		region = strings.Split(hostParts[1], ".")[1]
+		endpointParts := strings.Split(hostParts[1], ".")
+		if len(endpointParts) < 2 {
+			return nil, fmt.Errorf("invalid endpoint %s: cannot determine region", endpoint)
+		}
+		region = endpointParts[1]
 	}
 
 	// Use proxy setting from environment variables: HTTP_PROXY, HTTPS_PROXY, NO_PROXY
