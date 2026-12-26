@@ -300,15 +300,6 @@ func (s *wSlice) WriteAt(p []byte, off int64) (n int, err error) {
 }
 
 func (store *cachedStore) put(ctx context.Context, key string, p *Page, encrypted bool) error {
-	storage := store.storage
-	if encrypted {
-		// resolved on every attempt, as a reload may replace the storage
-		pe, ok := object.As[object.SupportPreEncrypt](storage)
-		if !ok {
-			return fmt.Errorf("storage %s no longer encrypts", storage)
-		}
-		storage = pe.RawStorage()
-	}
 	if store.upLimit != nil {
 		store.upLimit.Wait(int64(len(p.Data)))
 	}
@@ -319,6 +310,15 @@ func (store *cachedStore) put(ctx context.Context, key string, p *Page, encrypte
 	)
 	return utils.WithTimeout(ctx, func(ctx context.Context) error {
 		defer p.Release()
+		storage := store.storage
+		if encrypted {
+			// resolved right before Put, as a reload may replace the storage
+			pe, ok := object.As[object.SupportPreEncrypt](storage)
+			if !ok {
+				return fmt.Errorf("storage %s no longer encrypts", storage)
+			}
+			storage = pe.RawStorage()
+		}
 		st := time.Now()
 		err := storage.Put(ctx, key, bytes.NewReader(p.Data), object.WithRequestID(&reqID), object.WithStorageClass(&sc))
 		used := time.Since(st)
@@ -374,15 +374,10 @@ func (store *cachedStore) upload(ctx context.Context, key string, block *Page, s
 		return fmt.Errorf("Compress block key %s: %s", key, err)
 	}
 	buf.Data = buf.Data[:n]
-	// Encrypt once so that every attempt sends the same object.
 	payload := buf
 	pe, encrypted := object.As[object.SupportPreEncrypt](store.storage)
 	if encrypted {
-		ciphertext, err := pe.Encrypt(buf.Data)
-		if err != nil {
-			return fmt.Errorf("Encrypt block key %s: %s", key, err)
-		}
-		payload = NewPage(ciphertext)
+		payload = nil
 	}
 
 	try, max := 0, 3
@@ -394,6 +389,16 @@ func (store *cachedStore) upload(ctx context.Context, key string, block *Page, s
 		if s != nil && s.uploadError != nil {
 			err = fmt.Errorf("(cancelled) upload block %s: %s (after %d tries)", key, err, try)
 			break
+		}
+		if payload == nil {
+			// Encrypt once so that every attempt sends the same object.
+			ciphertext, e := pe.Encrypt(buf.Data)
+			if e != nil {
+				err = fmt.Errorf("encrypt: %s", e)
+				logger.Debugf("Upload %s: %s (try %d)", key, err, try+1)
+				continue
+			}
+			payload = NewPage(ciphertext)
 		}
 		if err = store.put(ctx, key, payload, encrypted); err == nil {
 			break

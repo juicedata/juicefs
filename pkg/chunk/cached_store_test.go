@@ -547,6 +547,19 @@ func (s *flakyPutStore) Put(ctx context.Context, key string, in io.Reader, gette
 	return s.ObjectStorage.Put(ctx, key, bytes.NewReader(data), getters...)
 }
 
+// flakyEncryptor fails the first Encrypt.
+type flakyEncryptor struct {
+	object.Encryptor
+	calls int
+}
+
+func (e *flakyEncryptor) Encrypt(plaintext []byte) ([]byte, error) {
+	if e.calls++; e.calls == 1 {
+		return nil, errors.New("key wrap failed")
+	}
+	return e.Encryptor.Encrypt(plaintext)
+}
+
 func TestUploadEncryptsOnceAcrossRetries(t *testing.T) {
 	key, err := rsa.GenerateKey(rand.Reader, 2048)
 	require.NoError(t, err)
@@ -554,12 +567,14 @@ func TestUploadEncryptsOnceAcrossRetries(t *testing.T) {
 	require.NoError(t, err)
 	mem, _ := object.CreateStorage("mem", "", "", "", "")
 	flaky := &flakyPutStore{ObjectStorage: mem}
-	blob := object.NewEncrypted(flaky, enc)
+	fenc := &flakyEncryptor{Encryptor: enc}
+	blob := object.NewEncrypted(flaky, fenc)
 	cs := NewCachedStore(blob, defaultConf, nil)
 	shutdownOnCleanup(t, cs)
 
 	data := bytes.Repeat([]byte("block"), 1000)
 	require.NoError(t, cs.(*cachedStore).upload(ctx, "chunks/0/0/1_0_5000", NewPage(append([]byte{}, data...)), nil))
+	require.Equal(t, 2, fenc.calls, "a failed encryption is retried, a successful one is not repeated")
 	require.Len(t, flaky.puts, 2)
 	require.Equal(t, flaky.puts[0], flaky.puts[1], "a retry must send the same ciphertext")
 
