@@ -377,9 +377,10 @@ func getChunkConf(c *cli.Context, format *meta.Format) *chunk.Config {
 		cm = 0600
 	}
 	chunkConf := &chunk.Config{
-		BlockSize:  format.BlockSize * 1024,
-		Compress:   format.Compression,
-		HashPrefix: format.HashPrefix,
+		BlockSize:     format.BlockSize * 1024,
+		Compress:      format.Compression,
+		CompressLevel: c.Int("compress-level"),
+		HashPrefix:    format.HashPrefix,
 
 		GetTimeout:             utils.Duration(c.String("get-timeout")),
 		PutTimeout:             utils.Duration(c.String("put-timeout")),
@@ -421,6 +422,9 @@ func getChunkConf(c *cli.Context, format *meta.Format) *chunk.Config {
 	}
 	if !c.IsSet("download-limit") {
 		chunkConf.DownloadLimit = format.DownloadLimit * 1e6 / 8
+	}
+	if c.IsSet("compress-level") && format.Name != "" && !strings.EqualFold(format.Compression, "zstd") {
+		logger.Warnf("compress-level is only supported for zstd compression, ignored")
 	}
 	chunkConf.SelfCheck(format.UUID)
 	return chunkConf
