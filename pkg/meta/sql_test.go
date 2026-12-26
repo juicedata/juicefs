@@ -755,6 +755,45 @@ func TestPostgreSQLClient(t *testing.T) { //skip mutate
 	testMeta(t, m)
 }
 
+func TestPostgreSQLClientUpgradeSetting(t *testing.T) { //skip mutate
+	if os.Getenv("SKIP_NON_CORE") == "true" {
+		t.Skipf("skip non-core test")
+	}
+	newClient := func() *dbMeta {
+		m, err := newSQLMeta("postgres", "localhost:5432/test?sslmode=disable", testConfig())
+		if err != nil {
+			t.Fatalf("create meta: %s", err)
+		}
+		t.Cleanup(func() { _ = m.Shutdown() })
+		return m.(*dbMeta)
+	}
+	old := newClient()
+	if err := old.Reset(); err != nil {
+		t.Fatalf("reset meta: %s", err)
+	}
+	t.Cleanup(func() { _ = old.Reset() })
+	if err := old.Init(testFormat(), true); err != nil {
+		t.Fatalf("init meta: %s", err)
+	}
+	// the type of this column before v1.4
+	if _, err := old.db.Exec("ALTER TABLE jfs_setting ALTER COLUMN value TYPE varchar(4096)"); err != nil {
+		t.Fatalf("restore old column type: %s", err)
+	}
+
+	m := newClient()
+	format, err := m.Load(true)
+	if err != nil {
+		t.Fatalf("load setting: %s", err)
+	}
+	format.TrashDays = 3
+	if err := m.Init(format, false); err != nil {
+		t.Fatalf("update setting of an old volume: %s", err)
+	}
+	if format, err = m.Load(true); err != nil || format.TrashDays != 3 {
+		t.Fatalf("load updated setting: %+v, %v", format, err)
+	}
+}
+
 func TestPostgreSQLClientWithSearchPath(t *testing.T) { //skip mutate
 	_, err := newSQLMeta("postgres", "localhost:5432/test?sslmode=disable&search_path=juicefs,public", testConfig())
 	if !strings.Contains(err.Error(), "currently, only one schema is supported in search_path") {
