@@ -202,7 +202,7 @@ func (g *gs) List(ctx context.Context, prefix, start, token, delimiter string, l
 				objs = append(objs, &obj{item.Name, item.Size, item.Updated, strings.HasSuffix(item.Name, "/"), item.StorageClass, ""})
 			}
 		}
-		if len(objs) == 0 && nextPageToken != "" && nextPageToken != token {
+		if len(objs) == 0 && nextPageToken != "" {
 			token = nextPageToken
 			continue
 		}

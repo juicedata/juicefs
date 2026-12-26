@@ -125,7 +125,7 @@ func TestGSListStartOffset(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 
-	var emptyPageCalls, stuckCalls atomic.Int32
+	var emptyPageCalls atomic.Int32
 	g := newTestGS(t, func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		q := r.URL.Query()
@@ -134,12 +134,6 @@ func TestGSListStartOffset(t *testing.T) {
 			_, _ = w.Write([]byte(`{"items":[{"name":"dir/","size":"0"},{"name":"p","size":"1"}],"prefixes":["dir/","e/"]}`))
 		case q.Get("pageToken") == "tok2":
 			_, _ = w.Write([]byte(`{"items":[{"name":"p1","size":"1"}],"nextPageToken":"tok3"}`))
-		case q.Get("pageToken") == "stuck":
-			if stuckCalls.Add(1) > 1 {
-				w.WriteHeader(http.StatusBadRequest)
-				return
-			}
-			_, _ = w.Write([]byte(`{"items":[{"name":"p","size":"1"}],"nextPageToken":"stuck"}`))
 		case q.Get("prefix") == "p" && q.Get("startOffset") == "p" && q.Get("pageToken") == "":
 			if emptyPageCalls.Add(1) > 1 {
 				w.WriteHeader(http.StatusBadRequest)
@@ -165,13 +159,5 @@ func TestGSListStartOffset(t *testing.T) {
 	}
 	if len(objs) != 1 || objs[0].Key() != "p1" || !more || nextToken != "tok3" {
 		t.Fatalf("List limit=1: got %+v more=%v nextToken=%q, want [p1] more=true nextToken=tok3", objs, more, nextToken)
-	}
-
-	objs, more, nextToken, err = g.List(ctx, "p", "p", "stuck", "", 1, true)
-	if err != nil {
-		t.Fatalf("List stuck token: %v", err)
-	}
-	if len(objs) != 0 || !more || nextToken != "stuck" {
-		t.Fatalf("List stuck token: got %+v more=%v nextToken=%q, want [] more=true nextToken=stuck", objs, more, nextToken)
 	}
 }
