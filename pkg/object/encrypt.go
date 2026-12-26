@@ -356,4 +356,20 @@ func (e *encrypted) Put(ctx context.Context, key string, in io.Reader, getters .
 	return e.ObjectStorage.Put(ctx, key, bytes.NewReader(ciphertext), getters...)
 }
 
+// SupportPreEncrypt lets a caller that retries Put encrypt the data once and
+// write the same ciphertext to RawStorage on every attempt.
+type SupportPreEncrypt interface {
+	Encrypt(plaintext []byte) ([]byte, error)
+	RawStorage() ObjectStorage
+}
+
+func (e *encrypted) Encrypt(plaintext []byte) ([]byte, error) {
+	return e.enc.Encrypt(plaintext)
+}
+
+func (e *encrypted) RawStorage() ObjectStorage {
+	return e.ObjectStorage
+}
+
 var _ ObjectStorage = (*encrypted)(nil)
+var _ SupportPreEncrypt = (*encrypted)(nil)

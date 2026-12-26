@@ -20,6 +20,8 @@ package chunk
 import (
 	"bytes"
 	"context"
+	"crypto/rand"
+	"crypto/rsa"
 	"errors"
 	"fmt"
 	"io"
@@ -521,6 +523,51 @@ func TestStoreRetry(t *testing.T) {
 	defer p.Release()
 	cs.(*cachedStore).load(context.TODO(), "non", p, false, false) // wont retry
 	require.Equal(t, int32(1), s.cnt)
+}
+
+// flakyPutStore fails the first Put and records the payload of every attempt.
+type flakyPutStore struct {
+	object.ObjectStorage
+	mu   sync.Mutex
+	puts [][]byte
+}
+
+func (s *flakyPutStore) Put(ctx context.Context, key string, in io.Reader, getters ...object.AttrGetter) error {
+	data, err := io.ReadAll(in)
+	if err != nil {
+		return err
+	}
+	s.mu.Lock()
+	s.puts = append(s.puts, data)
+	first := len(s.puts) == 1
+	s.mu.Unlock()
+	if first {
+		return errors.New("timeout")
+	}
+	return s.ObjectStorage.Put(ctx, key, bytes.NewReader(data), getters...)
+}
+
+func TestUploadEncryptsOnceAcrossRetries(t *testing.T) {
+	key, err := rsa.GenerateKey(rand.Reader, 2048)
+	require.NoError(t, err)
+	enc, err := object.NewDataEncryptor(object.NewRSAEncryptor(key), object.AES256GCM_RSA)
+	require.NoError(t, err)
+	mem, _ := object.CreateStorage("mem", "", "", "", "")
+	flaky := &flakyPutStore{ObjectStorage: mem}
+	blob := object.NewEncrypted(flaky, enc)
+	cs := NewCachedStore(blob, defaultConf, nil)
+	shutdownOnCleanup(t, cs)
+
+	data := bytes.Repeat([]byte("block"), 1000)
+	require.NoError(t, cs.(*cachedStore).upload(ctx, "chunks/0/0/1_0_5000", NewPage(append([]byte{}, data...)), nil))
+	require.Len(t, flaky.puts, 2)
+	require.Equal(t, flaky.puts[0], flaky.puts[1], "a retry must send the same ciphertext")
+
+	r, err := blob.Get(ctx, "chunks/0/0/1_0_5000", 0, -1)
+	require.NoError(t, err)
+	got, err := io.ReadAll(r)
+	require.NoError(t, err)
+	require.Equal(t, data, got)
 }
 
 func TestBlockIndexes(t *testing.T) {

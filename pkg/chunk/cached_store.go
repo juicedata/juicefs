@@ -299,7 +299,16 @@ func (s *wSlice) WriteAt(p []byte, off int64) (n int, err error) {
 	return n, nil
 }
 
-func (store *cachedStore) put(ctx context.Context, key string, p *Page) error {
+func (store *cachedStore) put(ctx context.Context, key string, p *Page, encrypted bool) error {
+	storage := store.storage
+	if encrypted {
+		// resolved on every attempt, as a reload may replace the storage
+		pe, ok := object.As[object.SupportPreEncrypt](storage)
+		if !ok {
+			return fmt.Errorf("storage %s no longer encrypts", storage)
+		}
+		storage = pe.RawStorage()
+	}
 	if store.upLimit != nil {
 		store.upLimit.Wait(int64(len(p.Data)))
 	}
@@ -311,7 +320,7 @@ func (store *cachedStore) put(ctx context.Context, key string, p *Page) error {
 	return utils.WithTimeout(ctx, func(ctx context.Context) error {
 		defer p.Release()
 		st := time.Now()
-		err := store.storage.Put(ctx, key, bytes.NewReader(p.Data), object.WithRequestID(&reqID), object.WithStorageClass(&sc))
+		err := storage.Put(ctx, key, bytes.NewReader(p.Data), object.WithRequestID(&reqID), object.WithStorageClass(&sc))
 		used := time.Since(st)
 		logRequest("PUT", key, "", reqID, err, used)
 		store.objectDataBytes.WithLabelValues("PUT", sc).Add(float64(len(p.Data)))
@@ -365,6 +374,16 @@ func (store *cachedStore) upload(ctx context.Context, key string, block *Page, s
 		return fmt.Errorf("Compress block key %s: %s", key, err)
 	}
 	buf.Data = buf.Data[:n]
+	// Encrypt once so that every attempt sends the same object.
+	payload := buf
+	pe, encrypted := object.As[object.SupportPreEncrypt](store.storage)
+	if encrypted {
+		ciphertext, err := pe.Encrypt(buf.Data)
+		if err != nil {
+			return fmt.Errorf("Encrypt block key %s: %s", key, err)
+		}
+		payload = NewPage(ciphertext)
+	}
 
 	try, max := 0, 3
 	if sync {
@@ -376,7 +395,7 @@ func (store *cachedStore) upload(ctx context.Context, key string, block *Page, s
 			err = fmt.Errorf("(cancelled) upload block %s: %s (after %d tries)", key, err, try)
 			break
 		}
-		if err = store.put(ctx, key, buf); err == nil {
+		if err = store.put(ctx, key, payload, encrypted); err == nil {
 			break
 		}
 		logger.Debugf("Upload %s: %s (try %d)", key, err, try+1)
