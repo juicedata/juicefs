@@ -1776,6 +1776,30 @@ func TestListAllWithDelimiterPermissionError(t *testing.T) {
 		}
 	})
 
+	t.Run("include end directory without listing its children", func(t *testing.T) {
+		store := &permErrStore{
+			ObjectStorage: base,
+			listErrs:      map[string]error{"secret/": os.ErrPermission},
+		}
+		ctx := WithOnPermissionError(context.Background(), func() {
+			t.Error("unexpected listing of secret/ children")
+		})
+		ch, err := ListAllWithDelimiter(ctx, store, "", "", "secret/\x00", true)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var got []Object
+		for o := range ch {
+			if o == nil {
+				t.Fatal("listing failed")
+			}
+			got = append(got, o)
+		}
+		if err := testKeysEqual(got, []string{"", "a.txt", "secret/"}); err != nil {
+			t.Fatal(err)
+		}
+	})
+
 	t.Run("return root permission error", func(t *testing.T) {
 		store := &permErrStore{
 			ObjectStorage: base,

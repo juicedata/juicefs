@@ -523,7 +523,7 @@ func Sync(ctx context.Context, src, dst object.ObjectStorage, config *Config) er
 				return err
 			}
 			stopManager = stop
-			launchWorker(addr, config, &wg)
+			launchWorker(ctx, addr, config, &wg)
 		}
 		logger.Infof("Syncing from %q to %q", src, dst)
 		if config.Start != "" {

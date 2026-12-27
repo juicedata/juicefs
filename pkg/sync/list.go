@@ -30,15 +30,47 @@ import (
 	"github.com/juicedata/juicefs/pkg/utils"
 )
 
-// Head follows symlinks, so it can report a directory or a missing target
-// where a no-follow listing would return the link itself.
+// Head may return the target's key (NFS) and still flag it as a link.
+// A followed listing uses the link's key with the target's file metadata.
+type followedFile struct {
+	object.File
+	key string
+}
+
+func (f *followedFile) Key() string     { return f.key }
+func (f *followedFile) IsSymlink() bool { return false }
+
+// Only a no-follow listing supplies the link's own mtime for --update.
+func listStartLink(ctx context.Context, store object.ObjectStorage, key string) (object.Object, error) {
+	objs, _, _, err := store.List(ctx, key, "", "", "/", 1, false)
+	if err != nil {
+		return nil, fmt.Errorf("list start link %q: %v", key, err)
+	}
+	if len(objs) == 0 || objs[0].Key() != key {
+		return nil, fmt.Errorf("start link %q missing from listing", key)
+	}
+	return objs[0], nil
+}
+
 func startObject(ctx context.Context, store object.ObjectStorage, key string, followLink bool) (object.Object, error) {
+	dir := strings.HasSuffix(key, "/")
 	obj, err := store.Head(ctx, key)
-	if !followLink && !strings.HasSuffix(key, "/") && (err != nil || obj.IsSymlink()) {
+	if dir && !followLink {
+		if err == nil && obj.IsSymlink() {
+			return nil, nil
+		}
+		// A trailing slash can force even Lstat to resolve the link.
 		if sl, ok := object.As[object.SupportSymlink](store); ok {
-			if target, e := sl.Readlink(key); e == nil {
-				return object.NewSymlink(key, target), nil
-			} else if err == nil || errors.Is(err, os.ErrNotExist) {
+			if _, e := sl.Readlink(strings.TrimSuffix(key, "/")); e == nil {
+				return nil, nil
+			}
+		}
+	} else if err != nil && !dir {
+		// Listings retain unresolved links even when following links.
+		if sl, ok := object.As[object.SupportSymlink](store); ok {
+			if _, e := sl.Readlink(key); e == nil {
+				return listStartLink(ctx, store, key)
+			} else if errors.Is(err, os.ErrNotExist) {
 				err = e
 			}
 		}
@@ -51,15 +83,32 @@ func startObject(ctx context.Context, store object.ObjectStorage, key string, fo
 		// skipping the prefix could lose later keys or trigger dst deletion.
 		return nil, fmt.Errorf("look up start key %q: %v", key, err)
 	}
+	if !followLink && obj.IsSymlink() {
+		return listStartLink(ctx, store, key)
+	}
 	// Filesystems may resolve "dir" to "dir/", but only the latter is listed.
-	if obj.IsDir() != strings.HasSuffix(key, "/") {
+	if obj.IsDir() != dir {
 		return nil, nil
+	}
+	if f, ok := obj.(object.File); ok {
+		if !dir && !f.Mode().IsRegular() {
+			return nil, nil
+		}
+		if f.IsSymlink() {
+			return &followedFile{f, key}, nil
+		}
 	}
 	return obj, nil
 }
 
 func listAll(ctx context.Context, store object.ObjectStorage, prefix, start, end string, followLink, includeStart bool, sortDir string) (<-chan object.Object, error) {
-	if sortDir != "" {
+	// A parallel walk can reach the end directory as a separate prefix.
+	// Only the directory itself can match, even if the start is earlier.
+	onlyPrefix := prefix != "" && prefix == end
+	if onlyPrefix && start < prefix {
+		start, includeStart = prefix, true
+	}
+	if sortDir != "" && !onlyPrefix {
 		return listAllWithExternalSort(ctx, store, prefix, start, end, followLink, includeStart, sortDir)
 	}
 	startTime := time.Now()
@@ -78,6 +127,10 @@ func listAll(ctx context.Context, store object.ObjectStorage, prefix, start, end
 			out <- obj
 			includeStart = false
 		}
+	}
+	if onlyPrefix {
+		close(out)
+		return out, nil
 	}
 
 	forward := func(ch <-chan object.Object) <-chan object.Object {

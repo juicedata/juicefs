@@ -25,7 +25,10 @@ import (
 	_ "net/http/pprof"
 	"os"
 	"os/user"
+	"path/filepath"
+	"runtime"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"syscall"
 	"testing"
@@ -111,6 +114,55 @@ func TestCluster(t *testing.T) {
 	http.DefaultClient.CloseIdleConnections()
 	if _, err := httpRequest(ctx, "http://"+addr+"/stats", nil); !errors.Is(err, syscall.ECONNREFUSED) {
 		t.Fatalf("manager should refuse stats after stopped, got %v", err)
+	}
+}
+
+func TestSyncKeyRangeCancelRemoteWorker(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("requires a POSIX shell")
+	}
+	oldArgs := os.Args
+	t.Cleanup(func() { os.Args = oldArgs })
+	os.Args = []string{"./juicefs", "sync", "src", "dst"}
+	config := &Config{Workers: []string{"worker"}}
+	config.SetClusterStorage("src", "dst")
+	for _, stalled := range []string{"rsync", "scp", "ssh"} {
+		t.Run(stalled, func(t *testing.T) {
+			dir := t.TempDir()
+			t.Setenv("PATH", dir)
+			scripts := map[string]string{"rsync": "exit 0", "scp": "exit 0", "ssh": "exit 0"}
+			if stalled == "scp" {
+				scripts["rsync"] = "exit 1"
+			}
+			// A transport child can keep the command's output pipes open.
+			scripts[stalled] = `/bin/sleep 3 &
+echo $! > "$0.started"
+wait`
+			for name, script := range scripts {
+				if err := os.WriteFile(filepath.Join(dir, name), []byte("#!/bin/sh\n"+script+"\n"), 0755); err != nil {
+					t.Fatal(err)
+				}
+			}
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			var wg sync.WaitGroup
+			launchWorker(ctx, "127.0.0.1:0", config, &wg)
+			for deadline := time.Now().Add(5 * time.Second); ; {
+				if _, err := os.Stat(filepath.Join(dir, stalled+".started")); err == nil {
+					break
+				}
+				if time.Now().After(deadline) {
+					t.Fatal("worker command did not start")
+				}
+				time.Sleep(10 * time.Millisecond)
+			}
+			start := time.Now()
+			cancel()
+			wg.Wait()
+			if elapsed := time.Since(start); elapsed > 2*time.Second {
+				t.Fatalf("waiting for %s after cancellation took %s", stalled, elapsed)
+			}
+		})
 	}
 }
 

@@ -150,6 +150,10 @@ func ListAllWithDelimiter(ctx context.Context, store ObjectStorage, prefix, star
 	listed := make(chan Object, 10240)
 	var walk func(string, []Object) error
 	walk = func(prefix string, entries []Object) error {
+		// A directory may be in range even when its smallest possible child is not.
+		shouldDescend := func(e Object) bool {
+			return e.IsDir() && e.Key() != prefix && (end == "" || e.Key()+"\x00" < end)
+		}
 		var concurrent = 10
 		var err error
 		var stopped atomic.Bool
@@ -170,7 +174,7 @@ func ListAllWithDelimiter(ctx context.Context, store ObjectStorage, prefix, star
 					if key < start && !strings.HasPrefix(start, key) {
 						continue
 					}
-					if !entries[i].IsDir() || key == prefix {
+					if !shouldDescend(entries[i]) {
 						continue
 					}
 					t.entries, t.hasMore, t.nextToken, t.err = listPage(key, key, "", 1000) // exclude itself
@@ -203,7 +207,7 @@ func ListAllWithDelimiter(ctx context.Context, store ObjectStorage, prefix, star
 			} else if !strings.HasPrefix(start, key) {
 				continue
 			}
-			if !e.IsDir() || key == prefix {
+			if !shouldDescend(e) {
 				continue
 			}
 

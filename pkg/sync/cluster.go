@@ -502,7 +502,14 @@ func ReadClusterWorkerConfig(r io.Reader) (string, string, map[string]string, er
 	return config.Source, config.Destination, config.Env, nil
 }
 
-func launchWorker(address string, config *Config, wg *sync.WaitGroup) {
+func launchWorker(ctx context.Context, address string, config *Config, wg *sync.WaitGroup) {
+	command := func(name string, args ...string) *exec.Cmd {
+		cmd := exec.CommandContext(ctx, name, args...)
+		isolateWorkerProcess(cmd)
+		// Bound the wait for output pipes inherited by transport subprocesses.
+		cmd.WaitDelay = time.Second
+		return cmd
+	}
 	workers := strings.Split(strings.Join(config.Workers, ","), ",")
 	for _, host := range workers {
 		wg.Add(1)
@@ -515,14 +522,17 @@ func launchWorker(address string, config *Config, wg *sync.WaitGroup) {
 				return
 			}
 			rpath := filepath.Join("/tmp", filepath.Base(path))
-			cmd := exec.Command("rsync", "-a", "-e", "ssh -o StrictHostKeyChecking=no -o PasswordAuthentication=no", path, host+":"+rpath)
+			cmd := command("rsync", "-a", "-e", "ssh -o StrictHostKeyChecking=no -o PasswordAuthentication=no", path, host+":"+rpath)
 			output, err := cmd.CombinedOutput()
 			logger.Debugf("exec: %q,err: %s", cmd.String(), string(output))
-			if err != nil {
+			if err != nil && ctx.Err() == nil {
 				// fallback to scp
-				cmd = exec.Command("scp", "-o", "StrictHostKeyChecking=no", "-o", "PasswordAuthentication=no", path, host+":"+rpath)
+				cmd = command("scp", "-o", "StrictHostKeyChecking=no", "-o", "PasswordAuthentication=no", path, host+":"+rpath)
 				output, err = cmd.CombinedOutput()
 				logger.Debugf("exec: %q,err: %s", cmd.String(), string(output))
+			}
+			if ctx.Err() != nil {
+				return
 			}
 			if err != nil {
 				logger.Errorf("copy itself to %q: %s", host, err)
@@ -536,8 +546,7 @@ func launchWorker(address string, config *Config, wg *sync.WaitGroup) {
 			}
 			defer clear(payload)
 			logger.Debugf("launch worker command args: [ssh, %q]", strings.Join(args, ", "))
-			cmd = exec.Command("ssh", args...)
-			isolateWorkerProcess(cmd)
+			cmd = command("ssh", args...)
 			cmd.Stdin = bytes.NewReader(payload)
 			stderr, err := cmd.StderrPipe()
 			if err != nil {
@@ -584,7 +593,7 @@ func launchWorker(address string, config *Config, wg *sync.WaitGroup) {
 			}()
 			err = cmd.Wait()
 			<-finished
-			if err != nil {
+			if err != nil && ctx.Err() == nil {
 				logger.Errorf("%q: %s", host, err)
 			}
 		}(host)

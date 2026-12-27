@@ -302,16 +302,29 @@ func produce(ctx context.Context, tasks chan<- object.Object, srckeys, dstkeys <
 	return nil
 }
 
+// A dry run has no failure counter. Keep the first listing error until all
+// producers for this level have finished.
+type prefixErrors struct {
+	once sync.Once
+	err  error
+}
+
+func (e *prefixErrors) record(err error) {
+	if err != nil {
+		e.once.Do(func() { e.err = err })
+	}
+}
+
 // restorePrefixFromCheckpoint restores the pending keys of a prefix from checkpoint and restarts the producer if the listing of the prefix is not done.
 // It returns true if the prefix is restored from checkpoint, otherwise false.
-func restorePrefixFromCheckpoint(ctx context.Context, tasks chan<- object.Object, src, dst object.ObjectStorage, prefix string, config *Config, checkpointMgr *CheckpointManager) bool {
+func restorePrefixFromCheckpoint(ctx context.Context, tasks chan<- object.Object, src, dst object.ObjectStorage, prefix string, config *Config, checkpointMgr *CheckpointManager) (bool, error) {
 	objs, listDone, listDepth, found := checkpointMgr.RestorePrefix(prefix)
 	if !found {
-		return false
+		return false, nil
 	}
 	if objs == nil {
 		// Already restored by another goroutine (dedup)
-		return true
+		return true, nil
 	}
 
 	logger.Debugf("Restore prefix %q from checkpoint, restoreObjs: %d, listDone: %v", prefix, len(objs), listDone)
@@ -320,17 +333,14 @@ func restorePrefixFromCheckpoint(ctx context.Context, tasks chan<- object.Object
 		select {
 		case tasks <- obj:
 		case <-ctx.Done():
-			return true
+			return true, ctx.Err()
 		}
 	}
 
 	if !listDone && ctx.Err() == nil {
-		if err := startProducer(ctx, tasks, src, dst, prefix, listDepth, config, checkpointMgr); err != nil && ctx.Err() == nil {
-			logger.Errorf("Failed to restart producer for prefix %s: %v", prefix, err)
-			failed.Increment()
-		}
+		return true, startProducer(ctx, tasks, src, dst, prefix, listDepth, config, checkpointMgr)
 	}
-	return true
+	return true, nil
 }
 
 func produceFromList(ctx context.Context, tasks chan<- object.Object, src, dst object.ObjectStorage, config *Config, checkpointMgr *CheckpointManager) error {
@@ -341,6 +351,7 @@ func produceFromList(ctx context.Context, tasks chan<- object.Object, src, dst o
 	defer f.Close()
 
 	prefixs := make(chan string, config.Threads)
+	var listErrors prefixErrors
 	var wg sync.WaitGroup
 	wg.Add(config.Threads)
 	for i := 0; i < config.Threads; i++ {
@@ -365,15 +376,11 @@ func produceFromList(ctx context.Context, tasks chan<- object.Object, src, dst o
 					}
 				}
 				logger.Debugf("start listing prefix %s", key)
-				if restorePrefixFromCheckpoint(ctx, tasks, src, dst, key, config, checkpointMgr) {
-					listedPrefix.Increment()
-					continue
+				restored, err := restorePrefixFromCheckpoint(ctx, tasks, src, dst, key, config, checkpointMgr)
+				if !restored {
+					err = startProducer(ctx, tasks, src, dst, key, config.ListDepth, config, checkpointMgr)
 				}
-				err := startProducer(ctx, tasks, src, dst, key, config.ListDepth, config, checkpointMgr)
-				if err != nil && ctx.Err() == nil {
-					logger.Errorf("list prefix %s: %s", key, err)
-					failed.Increment()
-				}
+				listErrors.record(err)
 				listedPrefix.Increment()
 			}
 		}()
@@ -401,6 +408,9 @@ func produceFromList(ctx context.Context, tasks chan<- object.Object, src, dst o
 
 	wg.Wait()
 	listedPrefix.Done()
+	if listErrors.err != nil {
+		return listErrors.err
+	}
 	return ctx.Err()
 }
 
@@ -452,6 +462,7 @@ func produceSingleObject(ctx context.Context, tasks chan<- object.Object, src, d
 }
 
 func restoreFromCheckpoint(ctx context.Context, tasks chan<- object.Object, src, dst object.ObjectStorage, config *Config, checkpointMgr *CheckpointManager) error {
+	var listErrors prefixErrors
 	var wg sync.WaitGroup
 	sem := make(chan struct{}, max(config.Threads, 1))
 	prefixes := checkpointMgr.ListPrefixes()
@@ -466,14 +477,29 @@ func restoreFromCheckpoint(ctx context.Context, tasks chan<- object.Object, src,
 		go func(prefix string) {
 			defer wg.Done()
 			defer func() { <-sem }()
-			restorePrefixFromCheckpoint(ctx, tasks, src, dst, prefix, config, checkpointMgr)
+			_, err := restorePrefixFromCheckpoint(ctx, tasks, src, dst, prefix, config, checkpointMgr)
+			listErrors.record(err)
 		}(prefix)
 	}
 	wg.Wait()
+	if listErrors.err != nil {
+		return listErrors.err
+	}
 	return ctx.Err()
 }
 
-func startProducer(ctx context.Context, tasks chan<- object.Object, src, dst object.ObjectStorage, prefix string, listDepth int, config *Config, checkpointMgr *CheckpointManager) error {
+func startProducer(ctx context.Context, tasks chan<- object.Object, src, dst object.ObjectStorage, prefix string, listDepth int, config *Config, checkpointMgr *CheckpointManager) (retErr error) {
+	var children prefixErrors
+	defer func() {
+		if retErr == nil {
+			retErr = children.err
+		} else if prefix != "" && ctx.Err() == nil {
+			// Count a failed prefix once, where the listing failed.
+			retErr = fmt.Errorf("list prefix %s: %w", prefix, retErr)
+			logger.Error(retErr)
+			failed.Increment()
+		}
+	}()
 	select {
 	case config.concurrentList <- 1:
 	case <-ctx.Done():
@@ -490,7 +516,7 @@ func startProducer(ctx context.Context, tasks chan<- object.Object, src, dst obj
 			return err
 		}
 	}
-	if config.ListThreads <= 1 || listDepth <= 0 {
+	if config.ListThreads <= 1 || listDepth <= 0 || prefix != "" && prefix == config.End {
 		return startSingleProducer(ctx, tasks, src, dst, prefix, config, checkpointMgr)
 	}
 
@@ -575,14 +601,11 @@ func startProducer(ctx context.Context, tasks chan<- object.Object, src, dst obj
 				defer wg.Done()
 				// In the produceFromList, only the top-level prefix from the file gets restored.
 				// Child prefixes in the checkpoint must be restored here, otherwise their pending/failed keys are lost.
-				if restorePrefixFromCheckpoint(ctx, tasks, src, dst, prefix, config, checkpointMgr) {
-					return
+				restored, err := restorePrefixFromCheckpoint(ctx, tasks, src, dst, prefix, config, checkpointMgr)
+				if !restored {
+					err = startProducer(ctx, tasks, src, dst, prefix, listDepth-1, config, checkpointMgr)
 				}
-				err := startProducer(ctx, tasks, src, dst, prefix, listDepth-1, config, checkpointMgr)
-				if err != nil && ctx.Err() == nil {
-					logger.Errorf("list prefix %s: %s", prefix, err)
-					failed.Increment()
-				}
+				children.record(err)
 			}(c.Key())
 		}
 	}()
