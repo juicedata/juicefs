@@ -114,6 +114,34 @@ func BenchmarkReadSliceBuf(b *testing.B) {
 	}
 }
 
+func BenchmarkBuildSlice(b *testing.B) {
+	for _, tc := range []struct {
+		name    string
+		count   int
+		overlap bool
+	}{
+		{"single", 1, false},
+		{"contiguous4", 4, false},
+		{"contiguous64", 64, false},
+		{"lastOverlap64", 64, true},
+	} {
+		b.Run(tc.name, func(b *testing.B) {
+			const size = 4096
+			ss := make([]*slice, tc.count)
+			for i := range ss {
+				ss[i] = newSlice(uint32(i)*size, uint64(i+1), size, 0, size)
+			}
+			if tc.overlap {
+				ss[len(ss)-1].pos = 0
+			}
+			b.ReportAllocs()
+			for b.Loop() {
+				buildSlice(ss)
+			}
+		})
+	}
+}
+
 func prepareParent(m Meta, name string, inode *Ino) error {
 	ctx := Background()
 	if err := m.Remove(ctx, 1, name, true, RmrDefaultThreads, nil); err != 0 && err != syscall.ENOENT {
