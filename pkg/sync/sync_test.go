@@ -431,10 +431,50 @@ func TestSyncKeyRangeErrors(t *testing.T) {
 			cfg := &Config{Start: "a", End: "c", DeleteDst: true, Threads: 1, ListThreads: 1, Limit: -1, MaxSize: math.MaxInt64, Quiet: true}
 			listCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
 			defer cancel()
-			if err := Sync(listCtx, store, dst, cfg); err == nil || listCtx.Err() != nil {
+			err := Sync(listCtx, store, dst, cfg)
+			// Head is not authoritative: listing still returns the start key.
+			// A failed page must still abort before destination deletion.
+			if name == "head" || name == "permission" {
+				if err != nil || listCtx.Err() != nil {
+					t.Fatalf("listing should satisfy an inclusive start without Head, got %v", err)
+				}
+			} else if err == nil || listCtx.Err() != nil {
 				t.Fatalf("expected a listing error, got %v", err)
 			}
 			assertDstHasKeys(t, dst, "a", "b")
+		})
+	}
+}
+
+type denyHeadStore struct {
+	object.ObjectStorage
+	heads atomic.Int32
+}
+
+func (s *denyHeadStore) Head(context.Context, string) (object.Object, error) {
+	s.heads.Add(1)
+	return nil, errors.New("403 Forbidden")
+}
+
+func TestSyncKeyRangeListWithoutHead(t *testing.T) {
+	for _, threads := range []int{1, 2} {
+		t.Run(fmt.Sprintf("listThreads=%d", threads), func(t *testing.T) {
+			src, _ := object.CreateStorage("file", t.TempDir()+"/", "", "", "")
+			dstBase, _ := object.CreateStorage("file", t.TempDir()+"/", "", "", "")
+			putObjects(t, src, "a", "b")
+			putObjects(t, dstBase, "a", "b")
+			dst := &denyHeadStore{ObjectStorage: dstBase}
+			cfg := newTestConfig()
+			cfg.Start, cfg.End = "a", "b"
+			cfg.Threads, cfg.ListThreads, cfg.ListDepth = 1, threads, 1
+			cfg.Dry = true
+			cfg.EnableCheckpoint = false
+			if err := Sync(ctx, src, dst, cfg); err != nil {
+				t.Fatal(err)
+			}
+			if dst.heads.Load() != 0 {
+				t.Fatalf("listing called Head %d times", dst.heads.Load())
+			}
 		})
 	}
 }
@@ -539,12 +579,21 @@ func TestSyncKeyRangeLink(t *testing.T) {
 type rangeLinkStore struct {
 	object.ObjectStorage
 	object.SupportSymlink
-	head    object.Object
-	headErr error
+	head     object.Object
+	headErr  error
+	listErr  error
+	listLink bool
 }
 
 func (s rangeLinkStore) Head(context.Context, string) (object.Object, error) {
 	return s.head, s.headErr
+}
+
+func (s rangeLinkStore) List(ctx context.Context, prefix, marker, token, delimiter string, limit int64, followLink bool) ([]object.Object, bool, string, error) {
+	if s.listErr != nil && (!s.listLink || followLink) {
+		return nil, false, "", s.listErr
+	}
+	return s.ObjectStorage.List(ctx, prefix, marker, token, delimiter, limit, followLink)
 }
 
 func TestSyncKeyRangeLinkHead(t *testing.T) {
@@ -585,7 +634,7 @@ func TestSyncKeyRangeLinkHead(t *testing.T) {
 		}
 	})
 	t.Run("external link", func(t *testing.T) {
-		store := rangeLinkStore{ObjectStorage: src, SupportSymlink: sl, headErr: utils.ErrExtlink}
+		store := rangeLinkStore{ObjectStorage: src, SupportSymlink: sl, headErr: utils.ErrExtlink, listErr: utils.ErrNotSUP, listLink: true}
 		obj, err := startObject(ctx, store, "link", true)
 		if err != nil || obj == nil || obj.Key() != "link" || !obj.IsSymlink() {
 			t.Fatalf("expected unresolved link, got %+v, %v", obj, err)

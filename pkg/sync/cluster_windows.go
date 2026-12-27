@@ -18,4 +18,12 @@ package sync
 
 import "os/exec"
 
+func setWorkerProcessGroup(cmd *exec.Cmd) {}
+
 func isolateWorkerProcess(cmd *exec.Cmd) {}
+
+func killWorkerProcess(cmd *exec.Cmd) {
+	if cmd != nil && cmd.Process != nil {
+		_ = cmd.Process.Kill()
+	}
+}

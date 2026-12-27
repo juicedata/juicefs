@@ -52,49 +52,88 @@ func listStartLink(ctx context.Context, store object.ObjectStorage, key string) 
 	return objs[0], nil
 }
 
+// listedStart finds key through List. Listing is exclusive of its marker,
+// but a prefix equal to the key returns that object before any child.
+// Destinations that allow List and Put but not Get can answer this without Head.
+func listedStart(ctx context.Context, store object.ObjectStorage, key string, followLink bool) (object.Object, error) {
+	objs, _, _, err := store.List(ctx, key, "", "", "/", 1, followLink)
+	if err != nil {
+		return nil, err
+	}
+	if len(objs) == 0 || objs[0].Key() != key {
+		return nil, os.ErrNotExist
+	}
+	return objs[0], nil
+}
+
 func startObject(ctx context.Context, store object.ObjectStorage, key string, followLink bool) (object.Object, error) {
 	dir := strings.HasSuffix(key, "/")
-	obj, err := store.Head(ctx, key)
-	if dir && !followLink {
-		if err == nil && obj.IsSymlink() {
+	obj, err := listedStart(ctx, store, key, followLink)
+	// Permission denied on List can still be a single visible key (Head),
+	// while a list-only bucket is handled above when List succeeds.
+	if errors.Is(err, utils.ErrNotSUP) || errors.Is(err, os.ErrPermission) {
+		obj, err = store.Head(ctx, key)
+		if dir && !followLink {
+			if err == nil && obj.IsSymlink() {
+				return nil, nil
+			}
+			// A trailing slash can force even Lstat to resolve the link.
+			if sl, ok := object.As[object.SupportSymlink](store); ok {
+				if _, e := sl.Readlink(strings.TrimSuffix(key, "/")); e == nil {
+					return nil, nil
+				}
+			}
+		} else if err != nil && !dir {
+			// Listings retain unresolved links even when following links.
+			if sl, ok := object.As[object.SupportSymlink](store); ok {
+				if _, e := sl.Readlink(key); e == nil {
+					return listStartLink(ctx, store, key)
+				} else if errors.Is(err, os.ErrNotExist) {
+					err = e
+				}
+			}
+		}
+		if errors.Is(err, os.ErrNotExist) || errors.Is(err, syscall.ENOTDIR) {
 			return nil, nil
 		}
-		// A trailing slash can force even Lstat to resolve the link.
+		if err != nil {
+			return nil, fmt.Errorf("look up start key %q: %v", key, err)
+		}
+	} else if errors.Is(err, os.ErrNotExist) || errors.Is(err, syscall.ENOTDIR) {
+		if dir && !followLink {
+			if sl, ok := object.As[object.SupportSymlink](store); ok {
+				if _, e := sl.Readlink(strings.TrimSuffix(key, "/")); e == nil {
+					return nil, nil
+				}
+			}
+		}
+		return nil, nil
+	} else if err != nil {
+		return nil, fmt.Errorf("look up start key %q: %v", key, err)
+	}
+	if dir && !followLink {
+		if obj.IsSymlink() {
+			return nil, nil
+		}
 		if sl, ok := object.As[object.SupportSymlink](store); ok {
 			if _, e := sl.Readlink(strings.TrimSuffix(key, "/")); e == nil {
 				return nil, nil
 			}
 		}
-	} else if err != nil && !dir {
-		// Listings retain unresolved links even when following links.
-		if sl, ok := object.As[object.SupportSymlink](store); ok {
-			if _, e := sl.Readlink(key); e == nil {
-				return listStartLink(ctx, store, key)
-			} else if errors.Is(err, os.ErrNotExist) {
-				err = e
-			}
+	} else if !followLink && obj.IsSymlink() {
+		if obj.Key() == key {
+			return obj, nil
 		}
-	}
-	if errors.Is(err, os.ErrNotExist) || errors.Is(err, syscall.ENOTDIR) {
-		return nil, nil
-	}
-	if err != nil {
-		// This is a single key failure, not a directory permission error:
-		// skipping the prefix could lose later keys or trigger dst deletion.
-		return nil, fmt.Errorf("look up start key %q: %v", key, err)
-	}
-	if !followLink && obj.IsSymlink() {
 		return listStartLink(ctx, store, key)
 	}
-	// Filesystems may resolve "dir" to "dir/", but only the latter is listed.
 	if obj.IsDir() != dir {
 		return nil, nil
 	}
 	if f, ok := obj.(object.File); ok {
-		if !dir && !f.Mode().IsRegular() {
+		if !dir && !f.Mode().IsRegular() && !f.IsSymlink() {
 			return nil, nil
 		}
-		if f.IsSymlink() {
+		if f.IsSymlink() || f.Key() != key {
 			return &followedFile{f, key}, nil
 		}
 	}

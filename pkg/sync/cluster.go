@@ -33,6 +33,7 @@ import (
 	"regexp"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -247,6 +248,10 @@ func sendStats(addr string, multipartUploads *workerMultipartUploads) error {
 }
 
 func startManager(ctx context.Context, config *Config, tasks <-chan object.Object, checkpointMgr *CheckpointManager) (string, func(), error) {
+	if config.workerActivity == nil {
+		config.workerActivity = &workerActivity{}
+	}
+	config.workerActivity.last.Store(0)
 	mux := http.NewServeMux()
 	mux.HandleFunc("/fetch", func(w http.ResponseWriter, req *http.Request) {
 		if ctx.Err() != nil {
@@ -301,6 +306,7 @@ func startManager(ctx context.Context, config *Config, tasks <-chan object.Objec
 			return
 		}
 		logger.Debugf("send %d objects(%s) to %s", len(objs), humanize.IBytes(uint64(total)), req.RemoteAddr)
+		config.workerActivity.touch()
 		_, _ = w.Write(d)
 	})
 	mux.HandleFunc("/stats", func(w http.ResponseWriter, req *http.Request) {
@@ -319,6 +325,7 @@ func startManager(ctx context.Context, config *Config, tasks <-chan object.Objec
 			http.Error(w, err.Error(), http.StatusBadRequest)
 			return
 		}
+		config.workerActivity.touch()
 		updateStats(&r)
 		srcDelayDelMu.Lock()
 		srcDelayDel = append(srcDelayDel, r.DelayDelDir...)
@@ -502,8 +509,38 @@ func ReadClusterWorkerConfig(r io.Reader) (string, string, map[string]string, er
 	return config.Source, config.Destination, config.Env, nil
 }
 
+// defaultWorkerIdleTimeout bounds a cancelled sync after a worker stops fetching
+// jobs or posting stats. Each manager session keeps its own deadline.
+const defaultWorkerIdleTimeout = 15 * time.Second
+
+type workerActivity struct {
+	last    atomic.Int64
+	idleFor time.Duration
+}
+
+func (a *workerActivity) touch() {
+	if a != nil {
+		a.last.Store(time.Now().UnixNano())
+	}
+}
+
+func (a *workerActivity) idleTimeout() time.Duration {
+	if a == nil || a.idleFor <= 0 {
+		return defaultWorkerIdleTimeout
+	}
+	return a.idleFor
+}
+
+func (a *workerActivity) fresh(window time.Duration) bool {
+	if a == nil || window <= 0 {
+		return false
+	}
+	last := a.last.Load()
+	return last != 0 && time.Since(time.Unix(0, last)) < window
+}
+
 func launchWorker(ctx context.Context, address string, config *Config, wg *sync.WaitGroup) {
-	command := func(name string, args ...string) *exec.Cmd {
+	cancellable := func(name string, args ...string) *exec.Cmd {
 		cmd := exec.CommandContext(ctx, name, args...)
 		isolateWorkerProcess(cmd)
 		// Bound the wait for output pipes inherited by transport subprocesses.
@@ -522,12 +559,12 @@ func launchWorker(ctx context.Context, address string, config *Config, wg *sync.
 				return
 			}
 			rpath := filepath.Join("/tmp", filepath.Base(path))
-			cmd := command("rsync", "-a", "-e", "ssh -o StrictHostKeyChecking=no -o PasswordAuthentication=no", path, host+":"+rpath)
+			cmd := cancellable("rsync", "-a", "-e", "ssh -o StrictHostKeyChecking=no -o PasswordAuthentication=no", path, host+":"+rpath)
 			output, err := cmd.CombinedOutput()
 			logger.Debugf("exec: %q,err: %s", cmd.String(), string(output))
 			if err != nil && ctx.Err() == nil {
 				// fallback to scp
-				cmd = command("scp", "-o", "StrictHostKeyChecking=no", "-o", "PasswordAuthentication=no", path, host+":"+rpath)
+				cmd = cancellable("scp", "-o", "StrictHostKeyChecking=no", "-o", "PasswordAuthentication=no", path, host+":"+rpath)
 				output, err = cmd.CombinedOutput()
 				logger.Debugf("exec: %q,err: %s", cmd.String(), string(output))
 			}
@@ -546,7 +583,13 @@ func launchWorker(ctx context.Context, address string, config *Config, wg *sync.
 			}
 			defer clear(payload)
 			logger.Debugf("launch worker command args: [ssh, %q]", strings.Join(args, ", "))
-			cmd = command("ssh", args...)
+			// Keep the SSH session across cancellation. Killing it does not stop
+			// the remote worker, and the manager would then checkpoint while a
+			// copy or deletion is still running. The process exits on its own
+			// after the worker drains and posts final stats. A session that
+			// never checks in, or that stops reporting, is still killed.
+			cmd = exec.Command("ssh", args...)
+			setWorkerProcessGroup(cmd)
 			cmd.Stdin = bytes.NewReader(payload)
 			stderr, err := cmd.StderrPipe()
 			if err != nil {
@@ -558,6 +601,8 @@ func launchWorker(ctx context.Context, address string, config *Config, wg *sync.
 				return
 			}
 			logger.Infof("launch a worker on %q", host)
+			exited := make(chan struct{})
+			go keepRemoteWorker(ctx, cmd, config.workerActivity, exited)
 			var finished = make(chan struct{})
 			var logRe = regexp.MustCompile(`^.*<([A-Z]+)>: (.*)`)
 			go func() {
@@ -592,11 +637,43 @@ func launchWorker(ctx context.Context, address string, config *Config, wg *sync.
 				}
 			}()
 			err = cmd.Wait()
+			close(exited)
 			<-finished
 			if err != nil && ctx.Err() == nil {
 				logger.Errorf("%q: %s", host, err)
 			}
 		}(host)
+	}
+}
+
+// keepRemoteWorker waits until ssh exits after a remote drain. Without manager
+// contact it is killed immediately; a worker that was running is killed only
+// after its stats go idle, so shutdown cannot hang on a dead session.
+func keepRemoteWorker(ctx context.Context, cmd *exec.Cmd, activity *workerActivity, exited <-chan struct{}) {
+	select {
+	case <-exited:
+		return
+	case <-ctx.Done():
+	}
+	idle := activity.idleTimeout()
+	if !activity.fresh(idle) {
+		killWorkerProcess(cmd)
+		return
+	}
+	timer := time.NewTimer(idle)
+	defer timer.Stop()
+	for {
+		select {
+		case <-exited:
+			return
+		case <-timer.C:
+			if activity.fresh(idle) {
+				timer.Reset(idle)
+				continue
+			}
+			killWorkerProcess(cmd)
+			return
+		}
 	}
 }
 

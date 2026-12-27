@@ -120,6 +120,17 @@ func onPermissionError(ctx context.Context) func() {
 	return fn
 }
 
+// dirContainsEnd reports whether end falls strictly inside directory e.
+// An inclusive sync end of "dir/" is passed as "dir/\x00", which is inside
+// that directory; every later sibling sorts after all of its keys.
+func dirContainsEnd(end string, e Object) bool {
+	if e == nil || end == "" || !e.IsDir() {
+		return false
+	}
+	key := e.Key()
+	return key != "" && strings.HasSuffix(key, "/") && strings.HasPrefix(end, key) && len(end) > len(key)
+}
+
 func ListAllWithDelimiter(ctx context.Context, store ObjectStorage, prefix, start, end string, followLink bool) (<-chan Object, error) {
 	marker := start
 	if start != "" && strings.HasPrefix(start, prefix) {
@@ -242,10 +253,14 @@ func ListAllWithDelimiter(ctx context.Context, store ObjectStorage, prefix, star
 			for t.hasMore {
 				var more []Object
 				startAfter := key
+				var last Object
 				if len(t.entries) > 0 {
-					startAfter = t.entries[len(t.entries)-1].Key()
+					last = t.entries[len(t.entries)-1]
+					startAfter = last.Key()
 				}
-				if end != "" && startAfter >= end {
+				// The last directory on this page already covers end, so the
+				// next sibling page is past the range and must not be fetched.
+				if end != "" && startAfter >= end || dirContainsEnd(end, last) {
 					break
 				}
 				more, t.hasMore, t.nextToken, t.err = listPage(key, startAfter, t.nextToken, 1e9)
@@ -279,10 +294,12 @@ func ListAllWithDelimiter(ctx context.Context, store ObjectStorage, prefix, star
 			if err = walk(prefix, entries); err != nil {
 				break
 			}
+			var last Object
 			if len(entries) > 0 {
-				marker = entries[len(entries)-1].Key()
+				last = entries[len(entries)-1]
+				marker = last.Key()
 			}
-			if !more || ctx.Err() != nil || end != "" && marker >= end {
+			if !more || ctx.Err() != nil || end != "" && marker >= end || dirContainsEnd(end, last) {
 				return
 			}
 			entries, more, token, err = listPage(prefix, marker, token, 1e9)

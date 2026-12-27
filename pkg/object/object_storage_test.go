@@ -1743,6 +1743,77 @@ func (s *permErrStore) List(ctx context.Context, prefix, startAfter, token, deli
 	return s.ObjectStorage.List(ctx, prefix, startAfter, token, delimiter, limit, followLink)
 }
 
+type rootEndPageStore struct {
+	ObjectStorage
+	failRoot   bool
+	rootCalls  int
+	childCalls int
+}
+
+func (s *rootEndPageStore) List(ctx context.Context, prefix, marker, token, delimiter string, limit int64, followLink bool) ([]Object, bool, string, error) {
+	if delimiter != "/" {
+		return nil, false, "", notSupported
+	}
+	switch prefix {
+	case "":
+		s.rootCalls++
+		if marker == "" {
+			return []Object{&obj{key: "a", size: 1}, &obj{key: "dir/", isDir: true}}, true, "next", nil
+		}
+		if s.failRoot {
+			return nil, false, "", errors.New("next root page failed")
+		}
+		return []Object{&obj{key: "z", size: 1}}, false, "", nil
+	case "dir/":
+		s.childCalls++
+		// The walk's first page excludes the directory by using its own key as the marker.
+		if marker == "" || marker == "dir/" {
+			return []Object{&obj{key: "dir/sub/", isDir: true}}, true, "next", nil
+		}
+		return nil, false, "", errors.New("next child page failed")
+	case "dir/sub/":
+		return []Object{&obj{key: "dir/sub/a", size: 1}}, false, "", nil
+	default:
+		return nil, false, "", nil
+	}
+}
+
+func TestListAllWithDelimiterStopsWhenEndIsInsideLastDir(t *testing.T) {
+	mem, err := newMem("end-page", "", "", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		name string
+		end  string
+		want []string
+	}{
+		{"inclusive directory", "dir/\x00", []string{"a", "dir/"}},
+		{"inside directory", "dir/sub/\x00", []string{"a", "dir/", "dir/sub/"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			store := &rootEndPageStore{ObjectStorage: mem, failRoot: true}
+			ch, err := ListAllWithDelimiter(context.Background(), store, "", "", tc.end, true)
+			if err != nil {
+				t.Fatal(err)
+			}
+			var got []string
+			for o := range ch {
+				if o == nil {
+					t.Fatal("listing failed after the range was already complete")
+				}
+				got = append(got, o.Key())
+			}
+			if !reflect.DeepEqual(got, tc.want) {
+				t.Fatalf("got %v, want %v (root calls %d child calls %d)", got, tc.want, store.rootCalls, store.childCalls)
+			}
+			if store.rootCalls != 1 {
+				t.Fatalf("fetched %d root pages after the range was complete", store.rootCalls)
+			}
+		})
+	}
+}
+
 func TestListAllWithDelimiterPermissionError(t *testing.T) {
 	dir := t.TempDir() + "/"
 	base, err := CreateStorage("file", dir, "", "", "")

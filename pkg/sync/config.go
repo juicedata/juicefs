@@ -85,6 +85,8 @@ type Config struct {
 
 	clusterSource      string
 	clusterDestination string
+	// workerActivity is set by the cluster manager. It is not a user option.
+	workerActivity *workerActivity
 }
 
 const JFS_UMASK = "JFS_UMASK"

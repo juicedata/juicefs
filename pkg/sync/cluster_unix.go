@@ -24,10 +24,22 @@ import (
 	"syscall"
 )
 
-func isolateWorkerProcess(cmd *exec.Cmd) {
+func setWorkerProcessGroup(cmd *exec.Cmd) {
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+}
+
+func isolateWorkerProcess(cmd *exec.Cmd) {
+	setWorkerProcessGroup(cmd)
 	// rsync and scp can start their own ssh process.
+	// Cancel is only valid on commands created with CommandContext.
 	cmd.Cancel = func() error {
 		return syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
 	}
+}
+
+func killWorkerProcess(cmd *exec.Cmd) {
+	if cmd == nil || cmd.Process == nil {
+		return
+	}
+	_ = syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
 }

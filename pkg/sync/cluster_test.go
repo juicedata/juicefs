@@ -620,3 +620,242 @@ func TestClusterWorkerCancel(t *testing.T) {
 		}
 	})
 }
+
+func ensureSyncBars() {
+	if handled != nil && copied != nil && copiedBytes != nil && skipped != nil && skippedBytes != nil {
+		return
+	}
+	progress := utils.NewProgress(true)
+	handled = progress.AddCountBar("Scanned objects", 0)
+	copied = progress.AddCountSpinner("Copied objects")
+	copiedBytes = progress.AddByteSpinner("Copied bytes")
+	skipped = progress.AddCountSpinner("Skipped objects")
+	skippedBytes = progress.AddByteSpinner("Skipped bytes")
+}
+
+func writeWorkerCommands(t *testing.T, dir, ssh string) {
+	t.Helper()
+	for name, body := range map[string]string{
+		"rsync": "#!/bin/sh\nexit 0\n",
+		"scp":   "#!/bin/sh\nexit 0\n",
+		"ssh":   ssh,
+	} {
+		if err := os.WriteFile(filepath.Join(dir, name), []byte(body), 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
+func TestRemoteWorkerDrainsBeforeShutdown(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("requires a POSIX shell")
+	}
+	ensureSyncBars()
+	oldArgs := os.Args
+	t.Cleanup(func() { os.Args = oldArgs })
+	os.Args = []string{"./juicefs", "sync", "src", "dst"}
+	dir := t.TempDir()
+	t.Setenv("PATH", dir)
+	writeWorkerCommands(t, dir, `#!/usr/bin/python3
+import json, sys, time, urllib.request
+args = sys.argv[1:]
+addr = None
+for i, arg in enumerate(args):
+    if arg == "--manager" and i + 1 < len(args):
+        addr = args[i + 1]
+open(sys.argv[0] + ".args", "w").write("\n".join(args))
+if not addr:
+    sys.exit(2)
+body = b""
+for _ in range(50):
+    try:
+        with urllib.request.urlopen("http://%s/fetch" % addr, timeout=5) as resp:
+            body = resp.read()
+        break
+    except Exception:
+        time.sleep(0.05)
+else:
+    sys.exit(3)
+open(sys.argv[0] + ".job", "wb").write(body)
+if body.strip() in (b"", b"[]", b"null"):
+    sys.exit(0)
+time.sleep(1.2)
+stats = json.dumps({"completed_keys": ["k"]}).encode()
+req = urllib.request.Request("http://%s/stats" % addr, data=stats, method="POST")
+with urllib.request.urlopen(req, timeout=5) as resp:
+    resp.read()
+open(sys.argv[0] + ".stats", "w").write("ok")
+`)
+	src, _ := object.CreateStorage("mem", "", "", "", "")
+	dst, _ := object.CreateStorage("mem", "", "", "", "")
+	cfg := newTestConfig()
+	cfg.Workers = []string{"worker"}
+	cfg.ManagerAddr = "127.0.0.1:0"
+	cfg.SetClusterStorage("src", "dst")
+	ckpt := NewCheckpointManager(src, dst, cfg)
+	ckpt.AddPendingKey("", &obj{key: "k", size: 1})
+	tasks := make(chan object.Object, 1)
+	tasks <- &obj{key: "k", size: 1}
+	mgrCtx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	addr, stop, err := startManager(mgrCtx, cfg, tasks, ckpt)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer stop()
+	var wg sync.WaitGroup
+	launchWorker(mgrCtx, addr, cfg, &wg)
+	job := filepath.Join(dir, "ssh.job")
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		if b, err := os.ReadFile(job); err == nil && len(bytes.TrimSpace(b)) > 2 {
+			break
+		}
+		if time.Now().After(deadline) {
+			args, _ := os.ReadFile(filepath.Join(dir, "ssh.args"))
+			t.Fatalf("worker did not fetch a job, args=%s", args)
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	start := time.Now()
+	cancel()
+	wg.Wait()
+	elapsed := time.Since(start)
+	if _, err := os.Stat(filepath.Join(dir, "ssh.stats")); err != nil {
+		t.Fatalf("wait returned after %s without remote stats: %v", elapsed, err)
+	}
+	if elapsed < time.Second {
+		t.Fatalf("ssh ended before the in-flight copy reported stats: %s", elapsed)
+	}
+	if elapsed > 5*time.Second {
+		t.Fatalf("remote drain took %s", elapsed)
+	}
+	state := ckpt.checkpoint.PrefixState[""]
+	if state == nil {
+		t.Fatal("prefix state missing")
+	}
+	state.RLock()
+	_, pending := state.PendingKeys["k"]
+	state.RUnlock()
+	if pending {
+		t.Fatal("remote completion was not recorded before shutdown returned")
+	}
+}
+
+func TestSilentRemoteWorkerShutdownIsBounded(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("requires a POSIX shell")
+	}
+	oldArgs := os.Args
+	t.Cleanup(func() { os.Args = oldArgs })
+	os.Args = []string{"./juicefs", "sync", "src", "dst"}
+	dir := t.TempDir()
+	t.Setenv("PATH", dir)
+	writeWorkerCommands(t, dir, `#!/usr/bin/python3
+import sys, time, urllib.request
+args = sys.argv[1:]
+addr = None
+for i, arg in enumerate(args):
+    if arg == "--manager" and i + 1 < len(args):
+        addr = args[i + 1]
+if not addr:
+    sys.exit(2)
+for _ in range(50):
+    try:
+        with urllib.request.urlopen("http://%s/fetch" % addr, timeout=5) as resp:
+            body = resp.read()
+        open(sys.argv[0] + ".job", "wb").write(body)
+        break
+    except Exception:
+        time.sleep(0.05)
+else:
+    sys.exit(3)
+time.sleep(30)
+`)
+	cfg := newTestConfig()
+	cfg.Workers = []string{"worker"}
+	cfg.ManagerAddr = "127.0.0.1:0"
+	cfg.SetClusterStorage("src", "dst")
+	cfg.workerActivity = &workerActivity{idleFor: 300 * time.Millisecond}
+	tasks := make(chan object.Object, 1)
+	tasks <- &obj{key: "k", size: 1}
+	mgrCtx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	addr, stop, err := startManager(mgrCtx, cfg, tasks, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer stop()
+	var wg sync.WaitGroup
+	launchWorker(mgrCtx, addr, cfg, &wg)
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		if _, err := os.Stat(filepath.Join(dir, "ssh.job")); err == nil {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("worker did not fetch a job")
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	start := time.Now()
+	cancel()
+	wg.Wait()
+	if elapsed := time.Since(start); elapsed > 2*time.Second {
+		t.Fatalf("silent worker blocked shutdown for %s", elapsed)
+	}
+}
+
+func TestCancelRemoteWorkerDetachedStderr(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("requires a POSIX shell")
+	}
+	oldArgs := os.Args
+	t.Cleanup(func() { os.Args = oldArgs })
+	os.Args = []string{"./juicefs", "sync", "src", "dst"}
+	dir := t.TempDir()
+	t.Setenv("PATH", dir)
+	writeWorkerCommands(t, dir, `#!/usr/bin/python3
+import os, sys, time
+child = sys.argv[0] + ".child"
+if os.fork() == 0:
+    os.setsid()
+    open(child, "w").write(str(os.getpid()))
+    time.sleep(30)
+    os._exit(0)
+open(sys.argv[0] + ".started", "w").write("1")
+time.sleep(30)
+`)
+	t.Cleanup(func() {
+		b, err := os.ReadFile(filepath.Join(dir, "ssh.child"))
+		if err != nil {
+			return
+		}
+		var pid int
+		if _, err := fmt.Sscanf(strings.TrimSpace(string(b)), "%d", &pid); err == nil && pid > 0 {
+			_ = syscall.Kill(pid, syscall.SIGKILL)
+		}
+	})
+	config := &Config{Workers: []string{"worker"}}
+	config.SetClusterStorage("src", "dst")
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	var wg sync.WaitGroup
+	launchWorker(ctx, "127.0.0.1:9", config, &wg)
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		if _, err := os.Stat(filepath.Join(dir, "ssh.started")); err == nil {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("worker command did not start")
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	start := time.Now()
+	cancel()
+	wg.Wait()
+	if elapsed := time.Since(start); elapsed > 2*time.Second {
+		t.Fatalf("detached stderr holder blocked shutdown for %s", elapsed)
+	}
+}
