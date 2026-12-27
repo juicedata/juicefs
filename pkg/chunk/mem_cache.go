@@ -182,28 +182,33 @@ func (c *memcache) cleanupExpire() {
 		interval = c.cacheExpire
 	}
 	for {
-		var freed int64
-		var cnt, deleted int
-		c.Lock()
-		cutoff := time.Now().Add(-c.cacheExpire)
-		for k, v := range c.pages {
-			cnt++
-			if cnt > 1e3 {
-				break
-			}
-			if v.atime.Before(cutoff) {
-				deleted++
-				freed += int64(cap(v.page.Data))
-				c.metrics.cacheEvicts.Add(1)
-				c.delete(k, v.page)
-			}
-		}
-		c.Unlock()
-		if deleted > 0 {
-			logger.Debugf("Expired cache blocks: %d blocks (%s), remaining: %d blocks (%s)", deleted, humanize.IBytes(uint64(freed)), len(c.pages), humanize.IBytes(uint64(c.used)))
-		}
+		cnt, deleted := c.expireBatch()
 		time.Sleep(interval / 1000 * time.Duration((cnt+1-deleted)*1000/(cnt+1)))
 	}
+}
+
+func (c *memcache) expireBatch() (cnt, deleted int) {
+	var freed int64
+	c.Lock()
+	cutoff := time.Now().Add(-c.cacheExpire)
+	for k, v := range c.pages {
+		cnt++
+		if cnt > 1e3 {
+			break
+		}
+		if v.atime.Before(cutoff) {
+			deleted++
+			freed += int64(cap(v.page.Data))
+			c.metrics.cacheEvicts.Add(1)
+			c.delete(k, v.page)
+		}
+	}
+	remaining, used := len(c.pages), c.used
+	c.Unlock()
+	if deleted > 0 {
+		logger.Debugf("Expired cache blocks: %d blocks (%s), remaining: %d blocks (%s)", deleted, humanize.IBytes(uint64(freed)), remaining, humanize.IBytes(uint64(used)))
+	}
+	return cnt, deleted
 }
 
 func (c *memcache) stage(key string, data []byte, tierID uint8) (string, error) {
