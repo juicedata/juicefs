@@ -327,6 +327,17 @@ func testDirStat(t *testing.T, m Meta) {
 	}); err != nil {
 		t.Fatalf("test dir usage duplicate batch cleanup: %v", err)
 	}
+
+	// Hard links to a symlink count as entries, but not as regular-file bytes.
+	ctx := Background()
+	var symlink Ino
+	require.Zero(t, m.Symlink(ctx, testInode, "symlink", "target", &symlink, nil))
+	require.Zero(t, m.Link(ctx, symlink, testInode, "alias", nil))
+	getStat := func() (*dirStat, syscall.Errno) { return m.GetDirStat(ctx, testInode) }
+	require.NoError(t, waitCheckResult(m, dirStat{0, 2 * align4K(0), 2}, getStat))
+	require.Zero(t, m.Unlink(ctx, testInode, "alias"))
+	require.Zero(t, m.Unlink(ctx, testInode, "symlink"))
+	require.NoError(t, waitCheckResult(m, dirStat{}, getStat))
 }
 
 func testRenameDirStat(t *testing.T, m Meta, trash bool) {

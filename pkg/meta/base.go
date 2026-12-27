@@ -1821,7 +1821,11 @@ func (m *baseMeta) Link(ctx Context, inode, parent Ino, name string, attr *Attr)
 	defer func() { m.of.InvalidateChunk(inode, invalidateAttrOnly) }()
 	err := m.en.doLink(ctx, inode, parent, name, attr)
 	if err == 0 {
-		m.updateDirStat(ctx, parent, int64(attr.Length), align4K(attr.Length), 1)
+		var length int64
+		if attr.Typ == TypeFile {
+			length = int64(attr.Length)
+		}
+		m.updateDirStat(ctx, parent, length, align4K(attr.Length), 1)
 		m.updateDirQuota(ctx, parent, align4K(attr.Length), 1)
 	}
 	return err
