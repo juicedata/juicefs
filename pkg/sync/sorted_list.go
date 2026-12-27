@@ -65,23 +65,23 @@ func listAllWithExternalSort(ctx context.Context, store object.ObjectStorage, pr
 }
 
 // listCommonPrefixWithExternalSort is listCommonPrefix for storages whose listing order can't be trusted.
-func listCommonPrefixWithExternalSort(ctx context.Context, store object.ObjectStorage, prefix string, cp chan object.Object, followLink bool, startAfter string, onChildPrefix func(string), sortDir string) (<-chan object.Object, error) {
+func listCommonPrefixWithExternalSort(ctx context.Context, store object.ObjectStorage, prefix string, cp chan object.Object, startAfter string, onChildPrefix func(string), config *Config) (<-chan object.Object, error) {
 	ctx = object.WithUnorderedList(ctx)
 	sortCtx, cancel := context.WithCancel(ctx)
 	in := make(chan object.Object, 1000)
-	sorted := object.SortObjects(sortCtx, sortDir, in)
+	sorted := object.SortObjects(sortCtx, config.ExternalSortDir, in)
 	var dirs []object.Object
 	var marker, token string
 	limit := delimiterListLimit(store)
 	for {
-		objs, hasMore, nextToken, err := store.List(ctx, prefix, marker, token, "/", limit, followLink)
+		objs, hasMore, nextToken, err := listPrefixPage(ctx, store, prefix, marker, token, limit, !config.Links)
 		if err != nil {
 			cancel()
 			close(in)
 			return nil, err
 		}
 		for _, o := range objs {
-			if startAfter != "" && o.Key() <= startAfter {
+			if !config.shouldList(prefix, startAfter, o) {
 				continue
 			}
 			if o.IsDir() && o.Key() > prefix {

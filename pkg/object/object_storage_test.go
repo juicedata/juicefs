@@ -1556,6 +1556,24 @@ func TestNameString(t *testing.T) {
 	}
 }
 
+func TestListAllWithDelimiterPages(t *testing.T) {
+	store := &tokenPagedStore{keys: []string{"a", "b", "c", "d", "e"}}
+	ch, err := ListAllWithDelimiter(context.Background(), store, "", "a", "e", true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var got []Object
+	for o := range ch {
+		if o == nil {
+			t.Fatal("listing failed")
+		}
+		got = append(got, o)
+	}
+	if err := testKeysEqual(got, []string{"b", "c", "d"}); err != nil {
+		t.Fatal(err)
+	}
+}
+
 func TestListAllWithDelimiterDeepStart(t *testing.T) {
 	ctx := context.Background()
 	cases := []struct {

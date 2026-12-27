@@ -19,13 +19,44 @@ package sync
 import (
 	"context"
 	"errors"
+	"fmt"
 	"math"
+	"os"
 	"strings"
+	"syscall"
 	"time"
 
 	"github.com/juicedata/juicefs/pkg/object"
 	"github.com/juicedata/juicefs/pkg/utils"
 )
+
+// Head follows symlinks, so it can report a directory or a missing target
+// where a no-follow listing would return the link itself.
+func startObject(ctx context.Context, store object.ObjectStorage, key string, followLink bool) (object.Object, error) {
+	obj, err := store.Head(ctx, key)
+	if !followLink && !strings.HasSuffix(key, "/") && (err != nil || obj.IsSymlink()) {
+		if sl, ok := object.As[object.SupportSymlink](store); ok {
+			if target, e := sl.Readlink(key); e == nil {
+				return object.NewSymlink(key, target), nil
+			} else if err == nil || errors.Is(err, os.ErrNotExist) {
+				err = e
+			}
+		}
+	}
+	if errors.Is(err, os.ErrNotExist) || errors.Is(err, syscall.ENOTDIR) {
+		return nil, nil
+	}
+	if err != nil {
+		// This is a single key failure, not a directory permission error:
+		// skipping the prefix could lose later keys or trigger dst deletion.
+		return nil, fmt.Errorf("look up start key %q: %v", key, err)
+	}
+	// Filesystems may resolve "dir" to "dir/", but only the latter is listed.
+	if obj.IsDir() != strings.HasSuffix(key, "/") {
+		return nil, nil
+	}
+	return obj, nil
+}
 
 func listAll(ctx context.Context, store object.ObjectStorage, prefix, start, end string, followLink, includeStart bool, sortDir string) (<-chan object.Object, error) {
 	if sortDir != "" {
@@ -36,19 +67,28 @@ func listAll(ctx context.Context, store object.ObjectStorage, prefix, start, end
 
 	out := make(chan object.Object, maxResults*10)
 
-	// As the result of object storage's List method doesn't include the marker key,
-	// we try List the marker key separately.
-	if includeStart && start != "" && strings.HasPrefix(start, prefix) {
-		if obj, err := store.Head(ctx, start); err == nil {
+	// List excludes the marker, but the user-specified start is inclusive.
+	if includeStart && start != "" && (end == "" || start <= end) && strings.HasPrefix(start, prefix) {
+		obj, err := startObject(ctx, store, start, followLink)
+		if err != nil {
+			return nil, err
+		}
+		if obj != nil {
 			logger.Debugf("Found start key: %s from %s in %s", start, store, time.Since(startTime))
 			out <- obj
+			includeStart = false
 		}
 	}
 
-	if ch, err := store.ListAll(ctx, prefix, start, followLink); err == nil {
+	forward := func(ch <-chan object.Object) <-chan object.Object {
 		go func() {
 			defer close(out)
 			for obj := range ch {
+				// A delimiter walk can return the marker again when it descends
+				// into a directory. It was either queued above or already synced.
+				if obj != nil && !includeStart && start != "" && obj.Key() == start {
+					continue
+				}
 				if obj != nil && end != "" && obj.Key() > end {
 					break
 				}
@@ -59,7 +99,10 @@ func listAll(ctx context.Context, store object.ObjectStorage, prefix, start, end
 				}
 			}
 		}()
-		return out, nil
+		return out
+	}
+	if ch, err := store.ListAll(ctx, prefix, start, followLink); err == nil {
+		return forward(ch), nil
 	} else if !errors.Is(err, utils.ErrNotSUP) {
 		return nil, err
 	}
@@ -69,7 +112,17 @@ func listAll(ctx context.Context, store object.ObjectStorage, prefix, start, end
 
 	objs, hasMore, nextToken, err := store.List(ctx, prefix, marker, "", "", maxResults, followLink)
 	if errors.Is(err, utils.ErrNotSUP) {
-		return object.ListAllWithDelimiter(ctx, store, prefix, start, end, followLink)
+		// The walk stops at an exclusive upper bound. The immediate
+		// successor of a key in byte order includes only that key.
+		stop := end
+		if stop != "" {
+			stop += "\x00"
+		}
+		ch, err := object.ListAllWithDelimiter(ctx, store, prefix, start, stop, followLink)
+		if err != nil || start == "" || includeStart {
+			return ch, err
+		}
+		return forward(ch), nil
 	}
 	if err != nil {
 		logger.Errorf("Can't list %s: %s", store, err.Error())
@@ -160,27 +213,54 @@ func delimiterListLimit(store object.ObjectStorage) int64 {
 	return maxResults
 }
 
-func listCommonPrefix(ctx context.Context, store object.ObjectStorage, prefix string, cp chan object.Object, followLink bool, startAfter string, onChildPrefix func(string), sortDir string) (<-chan object.Object, error) {
-	if sortDir != "" {
-		return listCommonPrefixWithExternalSort(ctx, store, prefix, cp, followLink, startAfter, onChildPrefix, sortDir)
+// A child prefix may contain the start key even when the directory
+// itself sorts before it. Only emit the directory itself if it is in range.
+func (c *Config) shouldList(prefix, startAfter string, o object.Object) bool {
+	key := o.Key()
+	return inListRange(key, startAfter, c.End, false) &&
+		(key >= c.Start || o.IsDir() && key > prefix && strings.HasPrefix(c.Start, key))
+}
+
+func listPrefixPage(ctx context.Context, store object.ObjectStorage, prefix, marker, token string, limit int64, followLink bool) ([]object.Object, bool, string, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, false, "", err
+	}
+	objs, more, next, err := store.List(ctx, prefix, marker, token, "/", limit, followLink)
+	if err == nil && more && token == next && (len(objs) == 0 || objs[len(objs)-1].Key() == marker) {
+		err = errors.New("delimiter listing did not advance")
+	}
+	return objs, more, next, err
+}
+
+func listCommonPrefix(ctx context.Context, store object.ObjectStorage, prefix string, cp chan object.Object, startAfter string, onChildPrefix func(string), config *Config) (<-chan object.Object, error) {
+	if config.ExternalSortDir != "" {
+		return listCommonPrefixWithExternalSort(ctx, store, prefix, cp, startAfter, onChildPrefix, config)
 	}
 	var total []object.Object
-	var objs []object.Object
-	var err error
-	var nextToken string
+	var token string
 	marker := startAfter
-	var hasMore bool
-	thisListMaxResults := delimiterListLimit(store)
+	// Seek to the parent of a nested start without skipping that directory.
+	if rest, ok := strings.CutPrefix(config.Start, prefix); ok {
+		if name, _, nested := strings.Cut(rest, "/"); nested {
+			marker = max(marker, prefix+name)
+		}
+	}
+	limit := delimiterListLimit(store)
 	for {
-		objs, hasMore, nextToken, err = store.List(ctx, prefix, marker, nextToken, "/", thisListMaxResults, followLink)
+		objs, hasMore, nextToken, err := listPrefixPage(ctx, store, prefix, marker, token, limit, !config.Links)
 		if err != nil {
 			return nil, err
 		}
+		token = nextToken
 		if len(objs) > 0 {
-			total = append(total, objs...)
+			for _, o := range objs {
+				if config.shouldList(prefix, startAfter, o) {
+					total = append(total, o)
+				}
+			}
 			marker = objs[len(objs)-1].Key()
 		}
-		if !hasMore {
+		if !hasMore || (config.End != "" && marker >= config.End) {
 			break
 		}
 	}

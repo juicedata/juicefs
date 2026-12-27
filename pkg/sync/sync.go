@@ -513,6 +513,7 @@ func Sync(ctx context.Context, src, dst object.ObjectStorage, config *Config) er
 		config.rules = parseIncludeRules(os.Args)
 	}
 
+	var listErr error
 	var stopManager func()
 	var stopStats func()
 	if config.Manager == "" {
@@ -542,7 +543,10 @@ func Sync(ctx context.Context, src, dst object.ObjectStorage, config *Config) er
 			err = startProducer(ctx, tasks, src, dst, "", config.ListDepth, config, checkpointMgr)
 		}
 		if err != nil && ctx.Err() == nil {
-			return err
+			// A later page can fail while workers are still copying earlier keys.
+			// Stop and join them before returning the listing error.
+			listErr = err
+			cancel()
 		}
 		close(tasks)
 	} else {
@@ -616,7 +620,11 @@ func Sync(ctx context.Context, src, dst object.ObjectStorage, config *Config) er
 		}
 		delWg.Wait()
 	}
-	return syncExitFunc()
+	err := syncExitFunc()
+	if listErr != nil {
+		return listErr
+	}
+	return err
 }
 
 func initSyncMetrics(config *Config) {

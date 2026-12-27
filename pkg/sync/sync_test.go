@@ -25,6 +25,7 @@ import (
 	"fmt"
 	"hash/crc32"
 	"io"
+	"io/fs"
 	"math"
 	"net"
 	"net/http"
@@ -294,6 +295,144 @@ func TestSyncDirsWithStartAndListThreads(t *testing.T) {
 				t.Fatalf("stat dst q: %s", err)
 			} else if fi.Mode().Perm() != 0700 {
 				t.Fatalf("mode of dir q should be synced: got %o, want 700", fi.Mode().Perm())
+			}
+		})
+	}
+}
+
+func TestSyncKeyRange(t *testing.T) {
+	src, _ := object.CreateStorage("file", t.TempDir()+"/", "", "", "")
+	putObjects(t, src, "0", "a", "aa", "b", "c", "d/sub/a", "d/sub/b", "d/sub/c", "z")
+	for _, threads := range []int{1, 2} {
+		for _, sorted := range []bool{false, true} {
+			t.Run(fmt.Sprintf("threads=%d/sorted=%t", threads, sorted), func(t *testing.T) {
+				cfg := &Config{
+					Threads: 1, ListThreads: threads, ListDepth: 2,
+					Limit: -1, MaxSize: math.MaxInt64, Quiet: true, DeleteDst: true,
+				}
+				if sorted {
+					cfg.ExternalSortDir = t.TempDir()
+				}
+				for _, tc := range []struct {
+					start, end string
+					want       []string
+				}{
+					{"a", "b", []string{"1", "a", "aa", "b", "y"}},
+					{"b", "b", []string{"1", "ab", "b", "y"}},
+					{"aa0", "bb", []string{"1", "b", "y"}},
+					{"a/nonexistent", "b", []string{"1", "aa", "b", "y"}},
+					{"d/sub/b", "d/sub/c", []string{"1", "ab", "d/sub/b", "d/sub/c", "y"}},
+				} {
+					dir := t.TempDir()
+					dst, _ := object.CreateStorage("file", dir+"/", "", "", "")
+					putObjects(t, dst, "1", "ab", "y")
+					cfg.Start, cfg.End = tc.start, tc.end
+					if err := Sync(ctx, src, dst, cfg); err != nil {
+						t.Fatal(err)
+					}
+					var got []string
+					err := fs.WalkDir(os.DirFS(dir), ".", func(key string, d fs.DirEntry, err error) error {
+						if err == nil && !d.IsDir() {
+							got = append(got, key)
+						}
+						return err
+					})
+					if err != nil {
+						t.Fatal(err)
+					}
+					if !reflect.DeepEqual(got, tc.want) {
+						t.Errorf("[%q, %q]: got %q, want %q", tc.start, tc.end, got, tc.want)
+					}
+				}
+			})
+		}
+	}
+}
+
+func TestListRangeResume(t *testing.T) {
+	src, _ := object.CreateStorage("file", t.TempDir()+"/", "", "", "")
+	putObjects(t, src, "dir/a", "dir/b", "dir/c")
+	for _, tc := range []struct {
+		start, end   string
+		includeStart bool
+		want         []string
+	}{
+		{"dir", "dir/", true, []string{"dir/"}},
+		{"dir/", "dir/a", true, []string{"dir/", "dir/a"}},
+		{"dir/a", "dir/b", true, []string{"dir/a", "dir/b"}},
+		{"dir/a", "dir/b", false, []string{"dir/b"}},
+	} {
+		ch, err := listAll(ctx, src, "", tc.start, tc.end, true, tc.includeStart, "")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got := collectKeys(t, ch); !reflect.DeepEqual(got, tc.want) {
+			t.Errorf("start=%q end=%q includeStart=%t: got %q, want %q", tc.start, tc.end, tc.includeStart, got, tc.want)
+		}
+	}
+}
+
+type rangeErrorStore struct {
+	object.ObjectStorage
+	headErr, pageErr error
+}
+
+func (s rangeErrorStore) Head(ctx context.Context, key string) (object.Object, error) {
+	if key == "a" && s.headErr != nil {
+		return nil, s.headErr
+	}
+	return s.ObjectStorage.Head(ctx, key)
+}
+
+func (s rangeErrorStore) List(ctx context.Context, prefix, marker, token, delimiter string, limit int64, follow bool) ([]object.Object, bool, string, error) {
+	if delimiter != "/" || s.headErr != nil {
+		return s.ObjectStorage.List(ctx, prefix, marker, token, delimiter, limit, follow)
+	}
+	if token == "" {
+		return nil, true, "next", nil
+	}
+	return nil, true, token, s.pageErr
+}
+
+func TestSyncKeyRangeErrors(t *testing.T) {
+	src, _ := object.CreateStorage("file", t.TempDir()+"/", "", "", "")
+	putObjects(t, src, "a", "b")
+	for name, store := range map[string]rangeErrorStore{
+		"head":          {src, errors.New("temporary head failure"), nil},
+		"permission":    {src, os.ErrPermission, nil},
+		"second page":   {src, nil, errors.New("list failed")},
+		"stalled token": {src, nil, nil},
+	} {
+		t.Run(name, func(t *testing.T) {
+			dst, _ := object.CreateStorage("file", t.TempDir()+"/", "", "", "")
+			putObjects(t, dst, "a", "b")
+			cfg := &Config{Start: "a", End: "c", DeleteDst: true, Threads: 1, ListThreads: 1, Limit: -1, MaxSize: math.MaxInt64, Quiet: true}
+			listCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+			defer cancel()
+			if err := Sync(listCtx, store, dst, cfg); err == nil || listCtx.Err() != nil {
+				t.Fatalf("expected a listing error, got %v", err)
+			}
+			assertDstHasKeys(t, dst, "a", "b")
+		})
+	}
+}
+
+func TestSyncKeyRangeLink(t *testing.T) {
+	for _, target := range []string{"dir", "missing"} {
+		t.Run(target, func(t *testing.T) {
+			src, _ := object.CreateStorage("file", t.TempDir()+"/", "", "", "")
+			putObjects(t, src, "dir/file")
+			if err := src.(object.SupportSymlink).Symlink(target, "link"); err != nil {
+				t.Fatal(err)
+			}
+			dst, _ := object.CreateStorage("file", t.TempDir()+"/", "", "", "")
+			putObjects(t, dst, "link")
+			cfg := &Config{Start: "link", End: "link", Links: true, DeleteDst: true, Threads: 1, ListThreads: 1, Limit: -1, MaxSize: math.MaxInt64, Quiet: true}
+			if err := Sync(ctx, src, dst, cfg); err != nil {
+				t.Fatal(err)
+			}
+			if got, err := dst.(object.SupportSymlink).Readlink("link"); err != nil || got != target {
+				t.Fatalf("link target = %q, want %q, err = %v", got, target, err)
 			}
 		})
 	}

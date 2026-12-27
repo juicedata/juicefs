@@ -109,7 +109,7 @@ func TestListSortedWithUnorderedStore(t *testing.T) {
 	// one level, resumed after "a/x.conda": the store would skip "a/x/" if it were sent as StartAfter
 	cp := make(chan object.Object, 10)
 	var children []string
-	ch, err = listCommonPrefixWithExternalSort(ctx, store, "a/", cp, true, "a/x.conda", func(p string) { children = append(children, p) }, sortDir)
+	ch, err = listCommonPrefixWithExternalSort(ctx, store, "a/", cp, "a/x.conda", func(p string) { children = append(children, p) }, &Config{ExternalSortDir: sortDir})
 	if err != nil {
 		t.Fatalf("list level: %s", err)
 	}

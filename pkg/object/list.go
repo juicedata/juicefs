@@ -128,7 +128,17 @@ func ListAllWithDelimiter(ctx context.Context, store ObjectStorage, prefix, star
 			marker = prefix + remaining[:idx]
 		}
 	}
-	entries, _, _, err := store.List(ctx, prefix, marker, "", "/", 1e9, followLink)
+	listPage := func(dir, marker, token string, limit int64) ([]Object, bool, string, error) {
+		if err := ctx.Err(); err != nil {
+			return nil, false, "", err
+		}
+		objs, more, next, err := store.List(ctx, dir, marker, token, "/", limit, followLink)
+		if err == nil && more && token == next && (len(objs) == 0 || objs[len(objs)-1].Key() == marker) {
+			err = errors.New("delimiter listing did not advance")
+		}
+		return objs, more, next, err
+	}
+	entries, more, token, err := listPage(prefix, marker, "", 1e9)
 	if err != nil {
 		if !errors.Is(err, os.ErrPermission) {
 			logger.Errorf("list %s: %s", prefix, err)
@@ -150,7 +160,7 @@ func ListAllWithDelimiter(ctx context.Context, store ObjectStorage, prefix, star
 			t.cond = utils.NewCond(t)
 			go func(c int) {
 				for i := c; i < len(entries); i += concurrent {
-					if stopped.Load() {
+					if stopped.Load() || ctx.Err() != nil {
 						return
 					}
 					key := entries[i].Key()
@@ -163,7 +173,7 @@ func ListAllWithDelimiter(ctx context.Context, store ObjectStorage, prefix, star
 					if !entries[i].IsDir() || key == prefix {
 						continue
 					}
-					t.entries, t.hasMore, t.nextToken, t.err = store.List(ctx, key, key, t.nextToken, "/", 1000, followLink) // exclude itself
+					t.entries, t.hasMore, t.nextToken, t.err = listPage(key, key, "", 1000) // exclude itself
 					t.Lock()
 					t.ready = true
 					t.cond.Signal()
@@ -185,7 +195,11 @@ func ListAllWithDelimiter(ctx context.Context, store ObjectStorage, prefix, star
 				return nil
 			}
 			if key >= start {
-				listed <- e
+				select {
+				case listed <- e:
+				case <-ctx.Done():
+					return ctx.Err()
+				}
 			} else if !strings.HasPrefix(start, key) {
 				continue
 			}
@@ -196,6 +210,10 @@ func ListAllWithDelimiter(ctx context.Context, store ObjectStorage, prefix, star
 			t := &threads[i%concurrent]
 			t.Lock()
 			for !t.ready {
+				if ctx.Err() != nil {
+					t.Unlock()
+					return ctx.Err()
+				}
 				t.cond.WaitWithTimeout(time.Millisecond * 10)
 			}
 			if t.err != nil {
@@ -219,8 +237,14 @@ func ListAllWithDelimiter(ctx context.Context, store ObjectStorage, prefix, star
 			}
 			for t.hasMore {
 				var more []Object
-				startAfter := t.entries[len(t.entries)-1].Key()
-				more, t.hasMore, t.nextToken, t.err = store.List(ctx, key, startAfter, t.nextToken, "/", 1e9, followLink)
+				startAfter := key
+				if len(t.entries) > 0 {
+					startAfter = t.entries[len(t.entries)-1].Key()
+				}
+				if end != "" && startAfter >= end {
+					break
+				}
+				more, t.hasMore, t.nextToken, t.err = listPage(key, startAfter, t.nextToken, 1e9)
 				if t.err != nil {
 					err = t.err
 					t.Unlock()
@@ -247,9 +271,21 @@ func ListAllWithDelimiter(ctx context.Context, store ObjectStorage, prefix, star
 
 	go func() {
 		defer close(listed)
-		err := walk(prefix, entries)
-		if err != nil {
-			listed <- nil
+		for err == nil {
+			if err = walk(prefix, entries); err != nil {
+				break
+			}
+			if len(entries) > 0 {
+				marker = entries[len(entries)-1].Key()
+			}
+			if !more || ctx.Err() != nil || end != "" && marker >= end {
+				return
+			}
+			entries, more, token, err = listPage(prefix, marker, token, 1e9)
+		}
+		select {
+		case listed <- nil:
+		case <-ctx.Done():
 		}
 	}()
 	return listed, nil
