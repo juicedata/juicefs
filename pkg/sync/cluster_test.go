@@ -599,6 +599,150 @@ func TestRetryUnfinished(t *testing.T) {
 		}
 	})
 
+	for _, resume := range []bool{false, true} {
+		for _, c := range []struct {
+			name   string
+			source string
+			kept   bool
+		}{
+			{"source absent", "", false},
+			{"source exists", "file", true},
+			{"source is a dangling link", "link", true},
+		} {
+			t.Run(fmt.Sprintf("delete-dst: %s, resume %v", c.name, resume), func(t *testing.T) {
+				_, _, _, config := setup("retry-delete-dst", 5, 0)
+				config.DeleteDst = true
+				srcDir, dstDir := t.TempDir()+"/", t.TempDir()+"/"
+				src, err := object.CreateStorage("file", srcDir, "", "", "")
+				if err != nil {
+					t.Fatal(err)
+				}
+				dst, err := object.CreateStorage("file", dstDir, "", "", "")
+				if err != nil {
+					t.Fatal(err)
+				}
+				mgr := NewCheckpointManager(src, dst, config)
+				if err := dst.Put(ctx, "lost", strings.NewReader("olddata")); err != nil {
+					t.Fatal(err)
+				}
+				o, err := dst.Head(ctx, "lost")
+				if err != nil {
+					t.Fatal(err)
+				}
+				mgr.AddPendingKey("", withSize(o, markDeleteDst))
+				handled.IncrInt64(4)
+				switch c.source {
+				case "file":
+					err = src.Put(ctx, "lost", strings.NewReader("newdata"))
+				case "link":
+					err = os.Symlink("nowhere", srcDir+"lost")
+				}
+				if err != nil {
+					t.Fatal(err)
+				}
+
+				if resume {
+					mgr.MarkListDone("")
+					mgr.GetOrCreatePrefixState("").isNew = false
+					handled.SetTotal(4)
+					tasks := make(chan object.Object, 1)
+					restorePrefixFromCheckpoint(ctx, tasks, src, dst, "", config, mgr)
+					close(tasks)
+					worker(ctx, tasks, src, dst, config, mgr, mgr)
+				} else {
+					retryUnfinished(ctx, src, dst, config, mgr, 0)
+				}
+
+				_, err = dst.Head(ctx, "lost")
+				if kept := err == nil; kept != c.kept {
+					t.Fatalf("expect kept %v in dst, got %v", c.kept, kept)
+				}
+				if state := mgr.GetOrCreatePrefixState(""); (state.FailedKeys["lost"] != nil) != c.kept {
+					t.Fatalf("unexpected failed keys %v", state.FailedKeys)
+				}
+			})
+		}
+	}
+
+	t.Run("links compared by record kind", func(t *testing.T) {
+		_, _, _, config := setup("retry-link-kind", 5, 0)
+		config.Links = true
+		srcDir := t.TempDir() + "/"
+		src, err := object.CreateStorage("file", srcDir, "", "", "")
+		if err != nil {
+			t.Fatal(err)
+		}
+		for name, mtime := range map[string]int64{"olddata": 1000, "replacement": 2000, "11 bytes xx": 3000} {
+			if err := os.WriteFile(srcDir+name, []byte("11 bytes xx"), 0644); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Chtimes(srcDir+name, time.Unix(mtime, 0), time.Unix(mtime, 0)); err != nil {
+				t.Fatal(err)
+			}
+		}
+		relink := func(target string) {
+			_ = os.Remove(srcDir + "lost")
+			if err := os.Symlink(target, srcDir+"lost"); err != nil {
+				t.Fatal(err)
+			}
+		}
+		relink("olddata")
+		single, err := src.Head(ctx, "lost")
+		if err != nil {
+			t.Fatal(err)
+		}
+		relink("replacement")
+		if err := checkRetrySource(ctx, src, withSize(single, markDeleteSrc), config); err == nil {
+			t.Fatal("expect an error for a link whose length equals the old referent size")
+		}
+		listed := object.NewSymlink("lost", "olddata")
+		relink("11 bytes xx")
+		if err := checkRetrySource(ctx, src, listed, config); err == nil {
+			t.Fatal("expect an error for a listed link with a different length")
+		}
+		config.Links = false
+		if err := os.Remove(srcDir + "lost"); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(srcDir+"lost", []byte("olddata"), 0644); err != nil {
+			t.Fatal(err)
+		}
+		cur, err := src.Head(ctx, "lost")
+		if err != nil {
+			t.Fatal(err)
+		}
+		m := object.MarshalObject(object.NewSymlink("lost", "olddata"))
+		m["mtime"] = fmt.Sprint(cur.Mtime().UnixNano())
+		m["size"], m["mode"] = float64(7), float64(m["mode"].(os.FileMode))
+		if err := checkRetrySource(ctx, src, withSize(object.UnmarshalObject(m), markDeleteSrc), config); err == nil {
+			t.Fatal("expect an error for a listed link replaced by a file without --links")
+		}
+	})
+
+	t.Run("do not delete a source which cannot be found", func(t *testing.T) {
+		src, dst, mgr, config := setup("retry-unseen", 5, 0)
+		config.DeleteSrc = true
+		add(t, src, mgr, "done", "lost")
+		mgr.MarkCompleted("done")
+		o, err := src.Head(ctx, "lost")
+		if err != nil {
+			t.Fatal(err)
+		}
+		mgr.AddPendingKey("", withSize(o, markDeleteSrc))
+		handled.IncrInt64(4)
+
+		retryUnfinished(ctx, missingHeadStore{src}, dst, config, mgr, 0)
+
+		assertDstHasKeys(t, src, "lost")
+		if objs, _ := mgr.unfinishedObjects(); len(objs) != 0 || failed.Current() != 0 {
+			t.Fatalf("expect nothing unfinished or failed, got %d (%d failed)", len(objs), failed.Current())
+		}
+		incrHandled(0)
+		if handled.Current() != handled.GetTotal() {
+			t.Fatalf("handled %d != total %d", handled.Current(), handled.GetTotal())
+		}
+	})
+
 	t.Run("directory replaced by file", func(t *testing.T) {
 		_, _, _, config := setup("retry-dir", 5, 0)
 		srcDir := t.TempDir() + "/"
@@ -720,6 +864,12 @@ func TestRetryUnfinished(t *testing.T) {
 			}
 		}
 	})
+}
+
+type missingHeadStore struct{ object.ObjectStorage }
+
+func (s missingHeadStore) Head(context.Context, string) (object.Object, error) {
+	return nil, os.ErrNotExist
 }
 
 type nowObject struct {

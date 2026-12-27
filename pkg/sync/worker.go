@@ -294,37 +294,62 @@ func sameMtime(cur, old time.Time) bool {
 	return cur.Equal(old) || cur.Unix() == old.Unix() && cur.Nanosecond() == 0
 }
 
+var errSourceGone = errors.New("source is gone")
+
+func readLink(src object.ObjectStorage, key string) (string, bool) {
+	sl, ok := object.As[object.SupportSymlink](src)
+	if !ok {
+		return "", false
+	}
+	target, err := sl.Readlink(key)
+	return target, err == nil
+}
+
+func checkSourceAbsent(ctx context.Context, src object.ObjectStorage, key string) error {
+	exists := errors.New("source exists now, use --checkpoint-force-reset to compare it again")
+	if _, isLink := readLink(src, key); isLink {
+		return exists
+	}
+	_, err := src.Head(ctx, key)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil
+	} else if err != nil {
+		return fmt.Errorf("head %s in %s: %w", key, src, err)
+	}
+	return exists
+}
+
 func checkRetrySource(ctx context.Context, src object.ObjectStorage, obj object.Object, config *Config) error {
 	size := obj.Size()
 	if size == markDeleteDst {
-		return nil
+		return checkSourceAbsent(ctx, src, obj.Key())
 	}
 	changed := errors.New("source changed since the task was created, use --checkpoint-force-reset to compare it again")
 	obj = withoutSize(obj)
 	if obj.Size() < 0 {
 		return errors.New("the checkpoint has no size to compare the source with, use --checkpoint-force-reset to compare it again")
 	}
-	var target string
-	var isLink bool
-	if sl, ok := object.As[object.SupportSymlink](src); ok {
-		var err error
-		target, err = sl.Readlink(obj.Key())
-		isLink = err == nil
-	}
-	sameLink := isLink && obj.IsSymlink() && (obj.Size() == 0 || obj.Size() == int64(len(target)))
-	if config.Links && isLink {
-		if sameLink {
-			return nil
-		} else if !obj.IsSymlink() {
+	target, isLink := readLink(src, obj.Key())
+	f, ok := obj.(object.File)
+	listedLink := ok && obj.IsSymlink() && f.Mode()&os.ModeSymlink != 0
+	if isLink && listedLink {
+		if obj.Size() != 0 && obj.Size() != int64(len(target)) {
 			return changed
 		}
-		// a single object is recorded with the size and mtime of the link's target
+		if config.Links {
+			return nil
+		}
+	} else if isLink && config.Links && !obj.IsSymlink() {
+		return changed
 	}
 	start := time.Now()
 	cur, err := src.Head(ctx, obj.Key())
 	if errors.Is(err, os.ErrNotExist) || errors.Is(err, utils.ErrExtlink) {
-		if isLink && !sameLink {
+		if isLink && !listedLink {
 			return changed
+		}
+		if !isLink && size == markDeleteSrc {
+			return errSourceGone
 		}
 		return nil
 	} else if err != nil {
@@ -332,7 +357,7 @@ func checkRetrySource(ctx context.Context, src object.ObjectStorage, obj object.
 	} else if cur == nil {
 		return fmt.Errorf("head %s in %s: no metadata returned", obj.Key(), src)
 	}
-	if cur.IsDir() != obj.IsDir() || config.Links && obj.IsSymlink() && !isLink {
+	if cur.IsDir() != obj.IsDir() || obj.IsSymlink() && !isLink && (config.Links || listedLink) {
 		return changed
 	}
 	if obj.IsDir() {

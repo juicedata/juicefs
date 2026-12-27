@@ -418,7 +418,7 @@ func retryUnfinished(ctx context.Context, src, dst object.ObjectStorage, config 
 			for o := range tasks {
 				if err := checkRetrySource(ctx, src, o, config); err != nil {
 					if ctx.Err() == nil {
-						skipChangedTask(o.Key(), err, checkpointMgr)
+						settleUnrunTask(o.Key(), err, checkpointMgr)
 					}
 					continue
 				}
@@ -432,7 +432,13 @@ func retryUnfinished(ctx context.Context, src, dst object.ObjectStorage, config 
 	wg.Wait()
 }
 
-func skipChangedTask(key string, err error, checkpointMgr *CheckpointManager) {
+func settleUnrunTask(key string, err error, checkpointMgr *CheckpointManager) {
+	if errors.Is(err, errSourceGone) {
+		logger.Debugf("Source of %s is gone, nothing to delete", key)
+		checkpointMgr.MarkCompleted(key)
+		incrHandled(1)
+		return
+	}
 	logger.Errorf("Neither copy nor delete %s: %s", key, err)
 	failed.Increment()
 	checkpointMgr.MarkFailed(key)

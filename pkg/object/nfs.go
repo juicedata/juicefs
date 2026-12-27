@@ -368,6 +368,9 @@ func (n *nfsStore) List(ctx context.Context, prefix, marker, token, delimiter st
 			continue
 		}
 		f := toFile(p, e, e.isSymlink, n.getOwnerGroup)
+		if e.isSymlink {
+			f.mode |= os.ModeSymlink
+		}
 		objs = append(objs, f)
 		if len(objs) == int(limit) {
 			break
