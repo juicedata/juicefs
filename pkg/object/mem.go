@@ -142,13 +142,13 @@ func (m *memStore) List(ctx context.Context, prefix, marker, token, delimiter st
 			if delimiter != "" {
 				remainString := strings.TrimPrefix(k, prefix)
 				if pos := strings.Index(remainString, delimiter); pos != -1 {
-					commonPrefix := remainString[0 : pos+1]
-					if _, ok := commonPrefixsMap[commonPrefix]; ok {
+					commonPrefix := k[:len(prefix)+pos+1]
+					if commonPrefix <= marker || commonPrefixsMap[commonPrefix] {
 						continue
 					}
 					f := &file{
 						obj{
-							prefix + commonPrefix,
+							commonPrefix,
 							0,
 							time.Unix(0, 0),
 							strings.HasSuffix(commonPrefix, "/"),

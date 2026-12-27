@@ -687,6 +687,39 @@ func TestMem(t *testing.T) {
 	testStorage(t, m)
 }
 
+func TestMemListDelimiterMarker(t *testing.T) {
+	store, _ := newMem("", "", "", "")
+	ctx := t.Context()
+	for _, key := range []string{"p/a/", "p/a/x", "p/a/y", "p/b"} {
+		if err := store.Put(ctx, key, strings.NewReader("")); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	marker, token := "p/", ""
+	for _, want := range []string{"p/a/", "p/b"} {
+		objects, more, next, err := store.List(ctx, "p/", marker, token, "/", 1, true)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := testKeysEqual(objects, []string{want}); err != nil {
+			t.Fatalf("after %q: %s", marker, err)
+		}
+		if want == "p/a/" && !more {
+			t.Fatal("missing next page after common prefix")
+		}
+		marker, token = objects[0].Key(), next
+	}
+
+	objects, _, _, err := store.List(ctx, "p/", "p/a/x", "", "/", 10, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := testKeysEqual(objects, []string{"p/b"}); err != nil {
+		t.Fatalf("marker inside common prefix: %s", err)
+	}
+}
+
 func TestDisk(t *testing.T) {
 	diskPath := t.TempDir() + "/"
 	s, _ := newDisk(diskPath, "", "", "")
