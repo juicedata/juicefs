@@ -2600,3 +2600,187 @@ func TestShouldRetry(t *testing.T) {
 		}
 	}
 }
+
+type inclusiveFlatStore struct {
+	object.ObjectStorage
+	keys []string
+	// splitMarker reports an inclusive page that contains only the marker,
+	// then the following keys on the next token.
+	splitMarker bool
+}
+
+func (s *inclusiveFlatStore) ListAll(context.Context, string, string, bool) (<-chan object.Object, error) {
+	return nil, utils.ErrNotSUP
+}
+
+func (s *inclusiveFlatStore) List(ctx context.Context, prefix, marker, token, delimiter string, limit int64, follow bool) ([]object.Object, bool, string, error) {
+	if delimiter != "" {
+		return nil, false, "", utils.ErrNotSUP
+	}
+	var objs []object.Object
+	for _, key := range s.keys {
+		if prefix != "" && !strings.HasPrefix(key, prefix) {
+			continue
+		}
+		if marker != "" && key < marker {
+			continue
+		}
+		obj, err := s.Head(ctx, key)
+		if err != nil {
+			return nil, false, "", err
+		}
+		objs = append(objs, obj)
+	}
+	if s.splitMarker && marker != "" && token == "" {
+		for _, obj := range objs {
+			if obj.Key() == marker {
+				return []object.Object{obj}, true, "cont", nil
+			}
+		}
+	}
+	if s.splitMarker && token == "cont" {
+		if marker == "" {
+			if len(objs) == 0 {
+				return nil, false, "", nil
+			}
+			return objs[:1], true, "cont", nil
+		}
+		var rest []object.Object
+		for _, obj := range objs {
+			if obj.Key() > marker {
+				rest = append(rest, obj)
+			}
+		}
+		return rest, false, "", nil
+	}
+	return objs, false, "", nil
+}
+
+func TestFlatPageSuppressesInclusiveStart(t *testing.T) {
+	src, _ := object.CreateStorage("mem", "flat-src", "", "", "")
+	dstBase, _ := object.CreateStorage("mem", "flat-dst", "", "", "")
+	putObjects(t, src, "a", "b")
+	putObjects(t, dstBase, "a", "b")
+	dst := &inclusiveFlatStore{ObjectStorage: dstBase, keys: []string{"a", "b"}}
+	cfg := &Config{
+		Start: "a", End: "b", DeleteDst: true,
+		Threads: 1, ListThreads: 1, Limit: -1, MaxSize: math.MaxInt64, Quiet: true,
+	}
+	if err := Sync(ctx, src, dst, cfg); err != nil {
+		t.Fatal(err)
+	}
+	assertDstHasKeys(t, dstBase, "a", "b")
+}
+
+func TestFlatPageSoleKeyIsNotDeleted(t *testing.T) {
+	src, _ := object.CreateStorage("mem", "flat-one-src", "", "", "")
+	dstBase, _ := object.CreateStorage("mem", "flat-one-dst", "", "", "")
+	putObjects(t, src, "a")
+	putObjects(t, dstBase, "a")
+	dst := &inclusiveFlatStore{ObjectStorage: dstBase, keys: []string{"a"}}
+	cfg := &Config{
+		Start: "a", End: "a", DeleteDst: true,
+		Threads: 1, ListThreads: 1, Limit: -1, MaxSize: math.MaxInt64, Quiet: true,
+	}
+	if err := Sync(ctx, src, dst, cfg); err != nil {
+		t.Fatal(err)
+	}
+	assertDstHasKeys(t, dstBase, "a")
+}
+
+func TestFlatPageExclusiveResumeSkipsStart(t *testing.T) {
+	base, _ := object.CreateStorage("mem", "flat-resume", "", "", "")
+	putObjects(t, base, "a", "b", "c")
+	store := &inclusiveFlatStore{ObjectStorage: base, keys: []string{"a", "b", "c"}}
+	ch, err := listAll(ctx, store, "", "a", "c", true, false, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := collectKeys(t, ch); !reflect.DeepEqual(got, []string{"b", "c"}) {
+		t.Fatalf("exclusive resume got %q", got)
+	}
+}
+
+func TestFlatPageRetainsSoleMarker(t *testing.T) {
+	base, _ := object.CreateStorage("mem", "flat-sole", "", "", "")
+	putObjects(t, base, "a", "b")
+	store := &inclusiveFlatStore{ObjectStorage: base, keys: []string{"a", "b"}, splitMarker: true}
+	listCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	ch, err := listAll(listCtx, store, "", "a", "b", true, false, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := collectKeys(t, ch)
+	if listCtx.Err() != nil {
+		t.Fatalf("listing stalled while retaining marker, got %q", got)
+	}
+	if !reflect.DeepEqual(got, []string{"b"}) {
+		t.Fatalf("sole marker page got %q, want [b]", got)
+	}
+}
+
+// b2MarkerStore lists from the marker inclusively, drops that name, and ignores
+// the continuation token. A one-entry probe therefore repeats an empty page.
+type b2MarkerStore struct {
+	object.ObjectStorage
+	keys []string
+}
+
+func (s *b2MarkerStore) ListAll(context.Context, string, string, bool) (<-chan object.Object, error) {
+	return nil, utils.ErrNotSUP
+}
+
+func (s *b2MarkerStore) List(_ context.Context, prefix, startAfter, _ string, _ string, limit int64, _ bool) ([]object.Object, bool, string, error) {
+	var matched []string
+	for _, key := range s.keys {
+		if prefix != "" && !strings.HasPrefix(key, prefix) {
+			continue
+		}
+		if startAfter != "" && key < startAfter {
+			continue
+		}
+		matched = append(matched, key)
+	}
+	window := matched
+	var next string
+	if limit > 0 && int64(len(window)) > limit {
+		next = window[limit]
+		window = window[:limit]
+	}
+	objs := make([]object.Object, 0, len(window))
+	for _, key := range window {
+		if startAfter != "" && key <= startAfter {
+			continue
+		}
+		objs = append(objs, &obj{key: key, size: 1, isDir: strings.HasSuffix(key, "/")})
+	}
+	return objs, next != "", next, nil
+}
+
+func TestB2ParentProbeAdvancesPastMarker(t *testing.T) {
+	base, _ := object.CreateStorage("mem", "b2-src", "", "", "")
+	putObjects(t, base, "dir", "dir/a")
+	src := &b2MarkerStore{ObjectStorage: base, keys: []string{"dir", "dir/a"}}
+	obj, err := startObject(ctx, src, "dir/", true)
+	if err != nil {
+		t.Fatalf("lookup start dir/: %v", err)
+	}
+	if obj != nil {
+		t.Fatalf("directory object dir/ should be absent, got %s", obj.Key())
+	}
+	dst, _ := object.CreateStorage("mem", "b2-dst", "", "", "")
+	cfg := &Config{
+		Start: "dir/", End: "dir/a",
+		Threads: 1, ListThreads: 1, Limit: -1, MaxSize: math.MaxInt64, Quiet: true,
+	}
+	listCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	if err := Sync(listCtx, src, dst, cfg); err != nil {
+		t.Fatal(err)
+	}
+	assertDstHasKeys(t, dst, "dir/a")
+	if _, err := dst.Head(ctx, "dir"); !os.IsNotExist(err) {
+		t.Fatalf("object dir outside the range was copied: %v", err)
+	}
+}

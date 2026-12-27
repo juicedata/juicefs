@@ -621,18 +621,12 @@ func Sync(ctx context.Context, src, dst object.ObjectStorage, config *Config) er
 	return err
 }
 
-// persistCancelCheckpoint saves a checkpoint only when every remote SSH
-// session exited by itself. A killed or failed session can leave the worker
-// writing, so the previous checkpoint is removed instead of resumed.
+// persistCancelCheckpoint saves resume state on cancel. A dry run must not
+// save or delete a checkpoint. Killing the local SSH session does not prove
+// the remote worker stopped, and discarding the previous checkpoint would
+// drop progress from this run and earlier ones.
 func persistCancelCheckpoint(config *Config, checkpointMgr *CheckpointManager) {
-	if checkpointMgr == nil {
-		return
-	}
-	if config != nil && len(config.Workers) > 0 && !config.workerActivity.remoteExitConfirmed() {
-		logger.Warnf("remote worker did not confirm it stopped; discarding checkpoint")
-		if e := checkpointMgr.DeleteCheckpoint(); e != nil && !errors.Is(e, os.ErrNotExist) {
-			logger.Warnf("Failed to delete checkpoint after unconfirmed remote exit: %v", e)
-		}
+	if checkpointMgr == nil || (config != nil && config.Dry) {
 		return
 	}
 	if e := checkpointMgr.Save(checkpointMgr.checkpoint); e != nil {

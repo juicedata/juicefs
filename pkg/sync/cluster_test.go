@@ -962,8 +962,8 @@ func TestCancelCheckpointRequiresRemoteExit(t *testing.T) {
 	}
 	cfg.workerActivity.unconfirmed.Store(1)
 	persistCancelCheckpoint(cfg, mgr)
-	if _, err := mgr.Load(); err == nil {
-		t.Fatal("checkpoint remained resumable without remote exit confirmation")
+	if _, err := mgr.Load(); err != nil {
+		t.Fatalf("cancel discarded an existing checkpoint without remote confirmation: %v", err)
 	}
 
 	src, _ = object.CreateStorage("mem", "ckpt-src-confirmed", "", "", "")
@@ -976,4 +976,46 @@ func TestCancelCheckpointRequiresRemoteExit(t *testing.T) {
 	if _, err := mgr.Load(); err != nil {
 		t.Fatalf("confirmed remote exit should save a checkpoint: %v", err)
 	}
+}
+
+func TestDryCancelKeepsCheckpoint(t *testing.T) {
+	src, _ := object.CreateStorage("mem", "ckpt-src-dry-cancel", "", "", "")
+	dst, _ := object.CreateStorage("mem", "ckpt-dst-dry-cancel", "", "", "")
+	cfg := newTestConfig()
+	cfg.Workers = []string{"w"}
+	cfg.workerActivity = &workerActivity{}
+	mgr := NewCheckpointManager(src, dst, cfg)
+	mgr.AddPendingKey("", &obj{key: "keep", size: 1})
+	if err := mgr.Save(mgr.checkpoint); err != nil {
+		t.Fatal(err)
+	}
+	before := readCheckpoint(t, dst, mgr.checkpointKey)
+	cfg.Dry = true
+	cfg.workerActivity.unconfirmed.Store(1)
+	persistCancelCheckpoint(cfg, mgr)
+	after := readCheckpoint(t, dst, mgr.checkpointKey)
+	if !bytes.Equal(before, after) {
+		t.Fatal("dry cancel saved or deleted the existing checkpoint")
+	}
+	loaded, err := mgr.Load()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := loaded.PrefixState[""].PendingKeys["keep"]; !ok {
+		t.Fatal("dry cancel dropped pending checkpoint state")
+	}
+}
+
+func readCheckpoint(t *testing.T, store object.ObjectStorage, key string) []byte {
+	t.Helper()
+	r, err := store.Get(ctx, key, 0, -1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer r.Close()
+	data, err := io.ReadAll(r)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return data
 }

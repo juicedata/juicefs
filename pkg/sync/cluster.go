@@ -532,10 +532,6 @@ func (a *workerActivity) recordRemoteExit(killed bool, waitErr error) {
 	}
 }
 
-func (a *workerActivity) remoteExitConfirmed() bool {
-	return a == nil || a.unconfirmed.Load() == 0
-}
-
 func (a *workerActivity) touch() {
 	if a != nil {
 		a.last.Store(time.Now().UnixNano())

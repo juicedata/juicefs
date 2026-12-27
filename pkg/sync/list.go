@@ -103,9 +103,13 @@ func parentPrefix(key string) string {
 }
 
 func listParentPage(ctx context.Context, store object.ObjectStorage, parent, marker, token string, follow bool) ([]object.Object, bool, string, error) {
-	objs, hasMore, next, err := store.List(ctx, parent, marker, token, "/", 1, follow)
+	// Two names, not one. B2 starts at the marker inclusively and then drops
+	// that name, so a single slot comes back empty and the ignored token
+	// cannot move the probe forward.
+	const limit int64 = 2
+	objs, hasMore, next, err := store.List(ctx, parent, marker, token, "/", limit, follow)
 	if errors.Is(err, utils.ErrNotSUP) {
-		objs, hasMore, next, err = store.List(ctx, parent, marker, token, "", 1, follow)
+		objs, hasMore, next, err = store.List(ctx, parent, marker, token, "", limit, follow)
 	}
 	return objs, hasMore, next, err
 }
@@ -125,17 +129,23 @@ func findDirInParent(ctx context.Context, store object.ObjectStorage, key string
 			return nil, err
 		}
 		if len(objs) > 0 {
-			got := objs[0].Key()
-			if got == key {
-				return objs[0], nil
+			var last string
+			for _, obj := range objs {
+				got := obj.Key()
+				if got == key {
+					return obj, nil
+				}
+				if got > key {
+					return nil, os.ErrNotExist
+				}
+				last = got
 			}
-			if got > key {
-				return nil, os.ErrNotExist
-			}
-			if got <= marker && (next == "" || next == token) {
+			if last <= marker && (next == "" || next == token) {
 				return nil, listStalled(parent)
 			}
-			marker = got
+			if last > marker {
+				marker = last
+			}
 			if next != "" && next != token {
 				token = next
 			} else {
@@ -149,10 +159,24 @@ func findDirInParent(ctx context.Context, store object.ObjectStorage, key string
 		if !hasMore {
 			return nil, os.ErrNotExist
 		}
-		if next == "" || next == token {
-			return nil, listStalled(parent)
+		if next != "" && next != token {
+			token = next
+			continue
 		}
-		token = next
+		// The token did not move. Step just past an inclusive marker so the
+		// next name is not filtered out of another one-entry page.
+		if next != "" && marker != "" && strings.HasPrefix(next, marker) && next > marker {
+			stepped := marker + "\x00"
+			if stepped > marker && stepped <= key {
+				marker = stepped
+				token = ""
+				continue
+			}
+			if next > key {
+				return nil, os.ErrNotExist
+			}
+		}
+		return nil, listStalled(parent)
 	}
 }
 
@@ -367,6 +391,14 @@ func listAll(ctx context.Context, store object.ObjectStorage, prefix, start, end
 					break END
 				}
 				lastkey = key
+				// Flat listings and exclusive resumes can see the marker again
+				// (GCS StartOffset is inclusive). Skip that copy, but keep it
+				// as lastkey when it is the only object so the next page does
+				// not restart.
+				if !includeStart && start != "" && key == start {
+					first = false
+					continue
+				}
 				// logger.Debugf("key: %s", key)
 				select {
 				case out <- obj:
@@ -406,9 +438,15 @@ func listAll(ctx context.Context, store object.ObjectStorage, prefix, start, end
 				logger.Errorf("Fail to list after %s: %s", marker, err.Error())
 				break
 			}
+			prevToken := nextToken
 			nextToken = nextToken2
 			if len(objs) > 0 && objs[0].Key() == marker {
-				// workaround from a object store that is not compatible to S3.
+				// Drop a repeated marker. A page of only that key keeps the
+				// cursor already stored in lastkey; if the token also stays
+				// put, another request would return the same page.
+				if len(objs) == 1 && (nextToken == "" || nextToken == prevToken) {
+					break END
+				}
 				objs = objs[1:]
 			}
 		}
