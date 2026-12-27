@@ -693,6 +693,33 @@ func TestDisk(t *testing.T) {
 	testStorage(t, s)
 }
 
+func TestDiskGetRange(t *testing.T) {
+	s, err := newDisk(t.TempDir()+"/", "", "", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Put(t.Context(), "key", strings.NewReader("abcdef")); err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		off, limit int64
+		want       string
+	}{
+		{0, -1, "abcdef"},
+		{0, 0, "abcdef"},
+		{2, 0, "cdef"},
+		{2, -1, "cdef"},
+		{2, 2, "cd"},
+		{2, 10, "cdef"},
+		{6, 0, ""},
+		{7, -1, ""},
+	} {
+		if got, err := get(s, "key", tc.off, tc.limit); err != nil || got != tc.want {
+			t.Errorf("Get(off=%d, limit=%d) = %q, %v, want %q, nil", tc.off, tc.limit, got, err, tc.want)
+		}
+	}
+}
+
 func TestQingStor(t *testing.T) { //skip mutate
 	if os.Getenv("QY_ACCESS_KEY") == "" {
 		t.SkipNow()

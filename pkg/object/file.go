@@ -177,6 +177,9 @@ func (d *filestore) Get(ctx context.Context, key string, off, limit int64, gette
 		return io.NopCloser(bytes.NewBuffer([]byte{})), nil
 	}
 
+	if off > 0 && limit <= 0 {
+		limit = finfo.Size() - off
+	}
 	if limit > 0 {
 		return &SectionReaderCloser{
 			SectionReader: io.NewSectionReader(f, off, limit),
