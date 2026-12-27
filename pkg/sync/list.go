@@ -32,38 +32,155 @@ import (
 
 // Head may return the target's key (NFS) and still flag it as a link.
 // A followed listing uses the link's key with the target's file metadata.
+// Dangling links keep symlink mode; only a resolved target is normalized.
 type followedFile struct {
 	object.File
 	key string
 }
 
-func (f *followedFile) Key() string     { return f.key }
-func (f *followedFile) IsSymlink() bool { return false }
+func (f *followedFile) Key() string { return f.key }
 
-// Only a no-follow listing supplies the link's own mtime for --update.
+func (f *followedFile) IsSymlink() bool { return f.Mode()&os.ModeSymlink != 0 }
+
+func listStalled(where string) error {
+	return fmt.Errorf("listing %s did not advance", where)
+}
+
+// listStartLink reads the link's own metadata. List pages until the key
+// appears; an empty page with a moving token is not proof that it is absent.
 func listStartLink(ctx context.Context, store object.ObjectStorage, key string) (object.Object, error) {
-	objs, _, _, err := store.List(ctx, key, "", "", "/", 1, false)
+	obj, err := findListedKey(ctx, store, key, "/", false)
+	if errors.Is(err, utils.ErrNotSUP) {
+		obj, err = findListedKey(ctx, store, key, "", false)
+	}
 	if err != nil {
 		return nil, fmt.Errorf("list start link %q: %v", key, err)
 	}
-	if len(objs) == 0 || objs[0].Key() != key {
+	if obj == nil || obj.Key() != key {
 		return nil, fmt.Errorf("start link %q missing from listing", key)
 	}
-	return objs[0], nil
+	return obj, nil
 }
 
-// listedStart finds key through List. Listing is exclusive of its marker,
-// but a prefix equal to the key returns that object before any child.
-// Destinations that allow List and Put but not Get can answer this without Head.
+// findListedKey pages prefix=key until that object appears. Listing is exclusive
+// of its marker, but a prefix equal to the key returns that object before any
+// child when the backend includes it. An empty page whose token advances is
+// continued; a token that does not move is a stall, not a missing key.
+func findListedKey(ctx context.Context, store object.ObjectStorage, key, delimiter string, follow bool) (object.Object, error) {
+	var token string
+	for {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		objs, hasMore, next, err := store.List(ctx, key, "", token, delimiter, 1, follow)
+		if err != nil {
+			return nil, err
+		}
+		if len(objs) > 0 {
+			if objs[0].Key() == key {
+				return objs[0], nil
+			}
+			// A different key sorts after the exact key, so the key is not in this listing.
+			return nil, os.ErrNotExist
+		}
+		if !hasMore {
+			return nil, os.ErrNotExist
+		}
+		if next == "" || next == token {
+			return nil, listStalled(key)
+		}
+		token = next
+	}
+}
+
+func parentPrefix(key string) string {
+	trimmed := strings.TrimSuffix(key, "/")
+	i := strings.LastIndex(trimmed, "/")
+	if i < 0 {
+		return ""
+	}
+	return trimmed[:i+1]
+}
+
+func listParentPage(ctx context.Context, store object.ObjectStorage, parent, marker, token string, follow bool) ([]object.Object, bool, string, error) {
+	objs, hasMore, next, err := store.List(ctx, parent, marker, token, "/", 1, follow)
+	if errors.Is(err, utils.ErrNotSUP) {
+		objs, hasMore, next, err = store.List(ctx, parent, marker, token, "", 1, follow)
+	}
+	return objs, hasMore, next, err
+}
+
+// findDirInParent locates a directory object whose own listing returns only
+// children (WebDAV List("dir/") does not return "dir/").
+func findDirInParent(ctx context.Context, store object.ObjectStorage, key string, follow bool) (object.Object, error) {
+	parent := parentPrefix(key)
+	marker := strings.TrimSuffix(key, "/")
+	var token string
+	for {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		objs, hasMore, next, err := listParentPage(ctx, store, parent, marker, token, follow)
+		if err != nil {
+			return nil, err
+		}
+		if len(objs) > 0 {
+			got := objs[0].Key()
+			if got == key {
+				return objs[0], nil
+			}
+			if got > key {
+				return nil, os.ErrNotExist
+			}
+			if got <= marker && (next == "" || next == token) {
+				return nil, listStalled(parent)
+			}
+			marker = got
+			if next != "" && next != token {
+				token = next
+			} else {
+				token = ""
+			}
+			if !hasMore {
+				return nil, os.ErrNotExist
+			}
+			continue
+		}
+		if !hasMore {
+			return nil, os.ErrNotExist
+		}
+		if next == "" || next == token {
+			return nil, listStalled(parent)
+		}
+		token = next
+	}
+}
+
+// listedStart finds key without assuming every backend returns it from List(key).
+// Filesystem stores answer with one stat. Delimiter listings that are unsupported
+// fall back to a flat list before Head. Directory keys missing from their own
+// listing are resolved from the parent.
 func listedStart(ctx context.Context, store object.ObjectStorage, key string, followLink bool) (object.Object, error) {
-	objs, _, _, err := store.List(ctx, key, "", "", "/", 1, followLink)
-	if err != nil {
-		return nil, err
+	if lu, ok := object.As[object.KeyLookup](store); ok {
+		obj, err := lu.Lookup(ctx, key, followLink)
+		if err == nil || errors.Is(err, os.ErrNotExist) || errors.Is(err, syscall.ENOTDIR) {
+			return obj, err
+		}
+		if !errors.Is(err, utils.ErrNotSUP) && !errors.Is(err, os.ErrPermission) {
+			return nil, err
+		}
 	}
-	if len(objs) == 0 || objs[0].Key() != key {
-		return nil, os.ErrNotExist
+	obj, err := findListedKey(ctx, store, key, "/", followLink)
+	if errors.Is(err, utils.ErrNotSUP) {
+		obj, err = findListedKey(ctx, store, key, "", followLink)
 	}
-	return objs[0], nil
+	if err == nil {
+		return obj, nil
+	}
+	if errors.Is(err, os.ErrNotExist) && strings.HasSuffix(key, "/") {
+		return findDirInParent(ctx, store, key, followLink)
+	}
+	return nil, err
 }
 
 func startObject(ctx context.Context, store object.ObjectStorage, key string, followLink bool) (object.Object, error) {
@@ -111,6 +228,9 @@ func startObject(ctx context.Context, store object.ObjectStorage, key string, fo
 	} else if err != nil {
 		return nil, fmt.Errorf("look up start key %q: %v", key, err)
 	}
+	if obj == nil {
+		return nil, nil
+	}
 	if dir && !followLink {
 		if obj.IsSymlink() {
 			return nil, nil
@@ -130,10 +250,16 @@ func startObject(ctx context.Context, store object.ObjectStorage, key string, fo
 		return nil, nil
 	}
 	if f, ok := obj.(object.File); ok {
-		if !dir && !f.Mode().IsRegular() && !f.IsSymlink() {
+		symlink := f.Mode()&os.ModeSymlink != 0
+		if !dir && !f.Mode().IsRegular() && !f.IsSymlink() && !symlink {
 			return nil, nil
 		}
-		if f.IsSymlink() || f.Key() != key {
+		// Keep a dangling link's own metadata. Rewrite only a resolved target
+		// whose key or symlink flag came from the other end of the link.
+		if symlink && f.Key() == key {
+			return f, nil
+		}
+		if f.IsSymlink() || symlink || f.Key() != key {
 			return &followedFile{f, key}, nil
 		}
 	}

@@ -24,6 +24,7 @@ import (
 	"net/http"
 	_ "net/http/pprof"
 	"os"
+	"os/exec"
 	"os/user"
 	"path/filepath"
 	"runtime"
@@ -635,6 +636,16 @@ func ensureSyncBars() {
 
 func writeWorkerCommands(t *testing.T, dir, ssh string) {
 	t.Helper()
+	if strings.Contains(ssh, "python") {
+		py, err := exec.LookPath("python3")
+		if err != nil {
+			if _, statErr := os.Stat("/usr/bin/python3"); statErr != nil {
+				t.Skip("python3 is not available")
+			}
+			py = "/usr/bin/python3"
+		}
+		ssh = strings.Replace(ssh, "#!/usr/bin/python3", "#!"+py, 1)
+	}
 	for name, body := range map[string]string{
 		"rsync": "#!/bin/sh\nexit 0\n",
 		"scp":   "#!/bin/sh\nexit 0\n",
@@ -740,6 +751,9 @@ open(sys.argv[0] + ".stats", "w").write("ok")
 	if pending {
 		t.Fatal("remote completion was not recorded before shutdown returned")
 	}
+	if cfg.workerActivity.unconfirmed.Load() != 0 {
+		t.Fatal("ssh that exited by itself was not a confirmed remote exit")
+	}
 }
 
 func TestSilentRemoteWorkerShutdownIsBounded(t *testing.T) {
@@ -833,7 +847,9 @@ time.sleep(30)
 		}
 		var pid int
 		if _, err := fmt.Sscanf(strings.TrimSpace(string(b)), "%d", &pid); err == nil && pid > 0 {
-			_ = syscall.Kill(pid, syscall.SIGKILL)
+			if proc, err := os.FindProcess(pid); err == nil {
+				_ = proc.Kill()
+			}
 		}
 	})
 	config := &Config{Workers: []string{"worker"}}
@@ -857,5 +873,107 @@ time.sleep(30)
 	wg.Wait()
 	if elapsed := time.Since(start); elapsed > 2*time.Second {
 		t.Fatalf("detached stderr holder blocked shutdown for %s", elapsed)
+	}
+}
+
+func TestRemoteStatsDoNotHoldShutdown(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("requires a POSIX shell")
+	}
+	oldArgs := os.Args
+	t.Cleanup(func() { os.Args = oldArgs })
+	os.Args = []string{"./juicefs", "sync", "src", "dst"}
+	dir := t.TempDir()
+	t.Setenv("PATH", dir)
+	writeWorkerCommands(t, dir, `#!/usr/bin/python3
+import json, sys, time, urllib.request
+args = sys.argv[1:]
+addr = None
+for i, arg in enumerate(args):
+    if arg == "--manager" and i + 1 < len(args):
+        addr = args[i + 1]
+if not addr:
+    sys.exit(2)
+for _ in range(50):
+    try:
+        with urllib.request.urlopen("http://%s/fetch" % addr, timeout=5) as resp:
+            open(sys.argv[0] + ".job", "wb").write(resp.read())
+        break
+    except Exception:
+        time.sleep(0.05)
+else:
+    sys.exit(3)
+deadline = time.time() + 30
+while time.time() < deadline:
+    try:
+        req = urllib.request.Request("http://%s/stats" % addr, data=b"{}", method="POST")
+        with urllib.request.urlopen(req, timeout=5) as resp:
+            resp.read()
+    except Exception:
+        pass
+    time.sleep(0.05)
+`)
+	cfg := newTestConfig()
+	cfg.Workers = []string{"worker"}
+	cfg.ManagerAddr = "127.0.0.1:0"
+	cfg.SetClusterStorage("src", "dst")
+	cfg.workerActivity = &workerActivity{idleFor: 300 * time.Millisecond}
+	tasks := make(chan object.Object, 1)
+	tasks <- &obj{key: "k", size: 1}
+	mgrCtx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	addr, stop, err := startManager(mgrCtx, cfg, tasks, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer stop()
+	var wg sync.WaitGroup
+	launchWorker(mgrCtx, addr, cfg, &wg)
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		if _, err := os.Stat(filepath.Join(dir, "ssh.job")); err == nil {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("worker did not fetch a job")
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	start := time.Now()
+	cancel()
+	wg.Wait()
+	if elapsed := time.Since(start); elapsed > 2*time.Second {
+		t.Fatalf("stats kept the remote session open for %s", elapsed)
+	}
+	if cfg.workerActivity.unconfirmed.Load() == 0 {
+		t.Fatal("killing ssh after the idle budget was treated as a confirmed remote exit")
+	}
+}
+
+func TestCancelCheckpointRequiresRemoteExit(t *testing.T) {
+	src, _ := object.CreateStorage("mem", "ckpt-src-unconfirmed", "", "", "")
+	dst, _ := object.CreateStorage("mem", "ckpt-dst-unconfirmed", "", "", "")
+	cfg := newTestConfig()
+	cfg.Workers = []string{"w"}
+	cfg.workerActivity = &workerActivity{}
+	mgr := NewCheckpointManager(src, dst, cfg)
+	if err := mgr.Save(mgr.checkpoint); err != nil {
+		t.Fatal(err)
+	}
+	cfg.workerActivity.unconfirmed.Store(1)
+	persistCancelCheckpoint(cfg, mgr)
+	if _, err := mgr.Load(); err == nil {
+		t.Fatal("checkpoint remained resumable without remote exit confirmation")
+	}
+
+	src, _ = object.CreateStorage("mem", "ckpt-src-confirmed", "", "", "")
+	dst, _ = object.CreateStorage("mem", "ckpt-dst-confirmed", "", "", "")
+	cfg = newTestConfig()
+	cfg.Workers = []string{"w"}
+	cfg.workerActivity = &workerActivity{}
+	mgr = NewCheckpointManager(src, dst, cfg)
+	persistCancelCheckpoint(cfg, mgr)
+	if _, err := mgr.Load(); err != nil {
+		t.Fatalf("confirmed remote exit should save a checkpoint: %v", err)
 	}
 }

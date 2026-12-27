@@ -126,6 +126,13 @@ type FileSystem interface {
 	Chown(path string, owner, group string) error
 }
 
+// KeyLookup resolves one key without listing sibling names.
+// follow reports the target of a symlink. A dangling link keeps its own
+// metadata, including symlink mode.
+type KeyLookup interface {
+	Lookup(ctx context.Context, key string, follow bool) (Object, error)
+}
+
 var notSupported = utils.ErrNotSUP
 
 type DefaultObjectStorage struct{}

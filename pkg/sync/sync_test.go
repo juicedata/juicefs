@@ -612,7 +612,9 @@ func TestSyncKeyRangeLinkHead(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		store := rangeLinkStore{ObjectStorage: src, SupportSymlink: sl, head: target}
+		// List must not answer this probe. startObject has to consume Head,
+		// which returns the target key with the link flag still set.
+		store := rangeLinkStore{ObjectStorage: src, SupportSymlink: sl, head: target, listErr: utils.ErrNotSUP}
 		obj, err := startObject(ctx, store, "link", true)
 		if err != nil {
 			t.Fatal(err)
@@ -643,6 +645,194 @@ func TestSyncKeyRangeLinkHead(t *testing.T) {
 			t.Fatal("expected Head error when Readlink fails")
 		}
 	})
+}
+
+type omitDirObjectStore struct {
+	object.ObjectStorage
+}
+
+// List("dir/") returns children only, matching WebDAV.
+func (s omitDirObjectStore) List(ctx context.Context, prefix, marker, token, delimiter string, limit int64, follow bool) ([]object.Object, bool, string, error) {
+	if delimiter != "/" {
+		return nil, false, "", utils.ErrNotSUP
+	}
+	if strings.HasSuffix(prefix, "/") && marker < prefix {
+		marker = prefix
+	}
+	return s.ObjectStorage.List(ctx, prefix, marker, token, delimiter, limit, follow)
+}
+
+func TestSyncWebDAVDirectoryStart(t *testing.T) {
+	for _, threads := range []int{1, 2} {
+		t.Run(fmt.Sprintf("list-threads=%d", threads), func(t *testing.T) {
+			base, _ := object.CreateStorage("file", t.TempDir()+"/", "", "", "")
+			putObjects(t, base, "dir/file")
+			src := omitDirObjectStore{base}
+			dst, _ := object.CreateStorage("file", t.TempDir()+"/", "", "", "")
+			putObjects(t, dst, "dir/")
+			cfg := &Config{
+				Start: "a", End: "dir/", Dirs: true, DeleteDst: true,
+				Threads: 1, ListThreads: threads, ListDepth: 2, Limit: -1, MaxSize: math.MaxInt64, Quiet: true,
+			}
+			if err := Sync(ctx, src, dst, cfg); err != nil {
+				t.Fatal(err)
+			}
+			assertDstHasKeys(t, dst, "dir/")
+		})
+	}
+}
+
+type continueKeyStore struct {
+	object.ObjectStorage
+	key string
+}
+
+func (s continueKeyStore) List(ctx context.Context, prefix, marker, token, delimiter string, limit int64, follow bool) ([]object.Object, bool, string, error) {
+	if limit == 1 && prefix == s.key && delimiter == "/" {
+		if token == "" {
+			return nil, true, "more", nil
+		}
+		if token == "more" {
+			obj, err := s.ObjectStorage.Head(ctx, s.key)
+			if err != nil {
+				return nil, false, "", err
+			}
+			return []object.Object{obj}, false, "", nil
+		}
+	}
+	return s.ObjectStorage.List(ctx, prefix, marker, token, delimiter, limit, follow)
+}
+
+func TestSyncStartKeyOnLaterPage(t *testing.T) {
+	base, _ := object.CreateStorage("file", t.TempDir()+"/", "", "", "")
+	putObjects(t, base, "a")
+	src := continueKeyStore{base, "a"}
+	dir := t.TempDir()
+	dst, _ := object.CreateStorage("file", dir+"/", "", "", "")
+	putObjects(t, dst, "a")
+	cfg := &Config{Start: "a", End: "a", DeleteDst: true, Threads: 1, ListThreads: 1, Limit: -1, MaxSize: math.MaxInt64, Quiet: true}
+	if err := Sync(ctx, src, dst, cfg); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(dir + "/a"); err != nil {
+		t.Fatalf("start key on a later page was treated as missing: %v", err)
+	}
+}
+
+type flatStartStore struct {
+	object.ObjectStorage
+	heads atomic.Int32
+	key   string
+}
+
+func (s *flatStartStore) Head(context.Context, string) (object.Object, error) {
+	s.heads.Add(1)
+	return nil, errors.New("403 Forbidden")
+}
+
+func (s *flatStartStore) List(ctx context.Context, prefix, marker, token, delimiter string, limit int64, follow bool) ([]object.Object, bool, string, error) {
+	if delimiter != "" {
+		return nil, false, "", utils.ErrNotSUP
+	}
+	if s.key < marker || (prefix != "" && !strings.HasPrefix(s.key, prefix)) {
+		return nil, false, "", nil
+	}
+	obj, err := s.ObjectStorage.Head(ctx, s.key)
+	if err != nil {
+		return nil, false, "", err
+	}
+	return []object.Object{obj}, false, "", nil
+}
+
+func TestSyncFlatListStartWithoutHead(t *testing.T) {
+	base, _ := object.CreateStorage("file", t.TempDir()+"/", "", "", "")
+	putObjects(t, base, "a")
+	dstBase, _ := object.CreateStorage("file", t.TempDir()+"/", "", "", "")
+	putObjects(t, dstBase, "a")
+	src := &flatStartStore{ObjectStorage: base, key: "a"}
+	dst := &flatStartStore{ObjectStorage: dstBase, key: "a"}
+	cfg := &Config{Start: "a", End: "a", DeleteDst: true, Threads: 1, ListThreads: 1, Limit: -1, MaxSize: math.MaxInt64, Quiet: true}
+	if err := Sync(ctx, src, dst, cfg); err != nil {
+		t.Fatal(err)
+	}
+	if n := src.heads.Load() + dst.heads.Load(); n != 0 {
+		t.Fatalf("flat listing fell back to Head %d times", n)
+	}
+	assertDstHasKeys(t, dstBase, "a")
+}
+
+type listCounter struct {
+	object.ObjectStorage
+	lists  atomic.Int32
+	unwrap bool
+}
+
+func (c *listCounter) Unwrap() object.ObjectStorage {
+	if !c.unwrap {
+		return nil
+	}
+	return c.ObjectStorage
+}
+
+func (c *listCounter) List(ctx context.Context, prefix, marker, token, delimiter string, limit int64, follow bool) ([]object.Object, bool, string, error) {
+	c.lists.Add(1)
+	return c.ObjectStorage.List(ctx, prefix, marker, token, delimiter, limit, follow)
+}
+
+func TestStartKeyExactLookupSkipsDirectoryScan(t *testing.T) {
+	dir := t.TempDir() + "/"
+	src, _ := object.CreateStorage("file", dir, "", "", "")
+	putObjects(t, src, "keep")
+	for i := 0; i < 30; i++ {
+		if err := os.WriteFile(fmt.Sprintf("%sother-%02d", dir, i), []byte("x"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	wrapped := &listCounter{ObjectStorage: src, unwrap: true}
+	obj, err := startObject(ctx, wrapped, "keep", true)
+	if err != nil || obj == nil || obj.Key() != "keep" {
+		t.Fatalf("lookup keep: %+v %v", obj, err)
+	}
+	if wrapped.lists.Load() != 0 {
+		t.Fatalf("filesystem start lookup listed the directory %d times", wrapped.lists.Load())
+	}
+	if obj, err := startObject(ctx, wrapped, "missing", true); err != nil || obj != nil {
+		t.Fatalf("missing key: %+v %v", obj, err)
+	}
+	if wrapped.lists.Load() != 0 {
+		t.Fatalf("missing filesystem key listed the directory %d times", wrapped.lists.Load())
+	}
+	plain := &listCounter{ObjectStorage: src}
+	if obj, err := startObject(ctx, plain, "keep", true); err != nil || obj == nil || obj.Key() != "keep" {
+		t.Fatalf("list-only lookup: %+v %v", obj, err)
+	}
+	if plain.lists.Load() == 0 {
+		t.Fatal("list-only store did not use listing")
+	}
+}
+
+func TestSyncDanglingLinkKeepsLargerDestination(t *testing.T) {
+	srcDir := t.TempDir() + "/"
+	src, _ := object.CreateStorage("file", srcDir, "", "", "")
+	if err := src.(object.SupportSymlink).Symlink("missing", "link"); err != nil {
+		t.Fatal(err)
+	}
+	obj, err := startObject(ctx, src, "link", true)
+	if err != nil || obj == nil || !obj.IsSymlink() || obj.Key() != "link" {
+		t.Fatalf("dangling link = %+v, %v", obj, err)
+	}
+	dstDir := t.TempDir() + "/"
+	dst, _ := object.CreateStorage("file", dstDir, "", "", "")
+	body := bytes.Repeat([]byte("x"), 2048)
+	if err := os.WriteFile(dstDir+"link", body, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	cfg := &Config{Start: "link", End: "link", MinSize: 1024, DeleteDst: true, Threads: 1, ListThreads: 1, Limit: -1, MaxSize: math.MaxInt64, Quiet: true}
+	syncErr := Sync(ctx, src, dst, cfg)
+	got, readErr := os.ReadFile(dstDir + "link")
+	if readErr != nil || !bytes.Equal(got, body) {
+		t.Fatalf("destination file changed (sync err=%v read err=%v len=%d)", syncErr, readErr, len(got))
+	}
 }
 
 func TestSyncIncludeAndExclude(t *testing.T) {

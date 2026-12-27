@@ -252,6 +252,7 @@ func startManager(ctx context.Context, config *Config, tasks <-chan object.Objec
 		config.workerActivity = &workerActivity{}
 	}
 	config.workerActivity.last.Store(0)
+	config.workerActivity.unconfirmed.Store(0)
 	mux := http.NewServeMux()
 	mux.HandleFunc("/fetch", func(w http.ResponseWriter, req *http.Request) {
 		if ctx.Err() != nil {
@@ -514,8 +515,25 @@ func ReadClusterWorkerConfig(r io.Reader) (string, string, map[string]string, er
 const defaultWorkerIdleTimeout = 15 * time.Second
 
 type workerActivity struct {
-	last    atomic.Int64
-	idleFor time.Duration
+	last        atomic.Int64
+	idleFor     time.Duration
+	unconfirmed atomic.Int32
+}
+
+// recordRemoteExit notes that a local SSH session ended. A zero exit that we
+// did not kill means the remote command finished. Killing the session, or any
+// other exit, is not confirmation that the remote worker stopped.
+func (a *workerActivity) recordRemoteExit(killed bool, waitErr error) {
+	if a == nil {
+		return
+	}
+	if killed || waitErr != nil {
+		a.unconfirmed.Add(1)
+	}
+}
+
+func (a *workerActivity) remoteExitConfirmed() bool {
+	return a == nil || a.unconfirmed.Load() == 0
 }
 
 func (a *workerActivity) touch() {
@@ -583,13 +601,12 @@ func launchWorker(ctx context.Context, address string, config *Config, wg *sync.
 			}
 			defer clear(payload)
 			logger.Debugf("launch worker command args: [ssh, %q]", strings.Join(args, ", "))
-			// Keep the SSH session across cancellation. Killing it does not stop
-			// the remote worker, and the manager would then checkpoint while a
-			// copy or deletion is still running. The process exits on its own
-			// after the worker drains and posts final stats. A session that
-			// never checks in, or that stops reporting, is still killed.
+			// Cancellation bounds how long the local SSH session may stay up.
+			// The remote command can outlive a killed client, so a checkpoint
+			// is kept only when this session exits by itself.
 			cmd = exec.Command("ssh", args...)
 			setWorkerProcessGroup(cmd)
+			cmd.WaitDelay = time.Second
 			cmd.Stdin = bytes.NewReader(payload)
 			stderr, err := cmd.StderrPipe()
 			if err != nil {
@@ -602,10 +619,17 @@ func launchWorker(ctx context.Context, address string, config *Config, wg *sync.
 			}
 			logger.Infof("launch a worker on %q", host)
 			exited := make(chan struct{})
-			go keepRemoteWorker(ctx, cmd, config.workerActivity, exited)
-			var finished = make(chan struct{})
+			killedCh := make(chan bool, 1)
+			go func() {
+				killedCh <- keepRemoteWorker(ctx, cmd, config.workerActivity, exited)
+			}()
+			finished := make(chan struct{}, 1)
 			var logRe = regexp.MustCompile(`^.*<([A-Z]+)>: (.*)`)
 			go func() {
+				if stderr == nil {
+					finished <- struct{}{}
+					return
+				}
 				r := bufio.NewReader(stderr)
 				for {
 					line, err := r.ReadString('\n')
@@ -638,7 +662,16 @@ func launchWorker(ctx context.Context, address string, config *Config, wg *sync.
 			}()
 			err = cmd.Wait()
 			close(exited)
-			<-finished
+			killed := <-killedCh
+			if ctx.Err() != nil {
+				select {
+				case <-finished:
+				case <-time.After(200 * time.Millisecond):
+				}
+			} else {
+				<-finished
+			}
+			config.workerActivity.recordRemoteExit(killed, err)
 			if err != nil && ctx.Err() == nil {
 				logger.Errorf("%q: %s", host, err)
 			}
@@ -646,35 +679,28 @@ func launchWorker(ctx context.Context, address string, config *Config, wg *sync.
 	}
 }
 
-// keepRemoteWorker waits until ssh exits after a remote drain. Without manager
-// contact it is killed immediately; a worker that was running is killed only
-// after its stats go idle, so shutdown cannot hang on a dead session.
-func keepRemoteWorker(ctx context.Context, cmd *exec.Cmd, activity *workerActivity, exited <-chan struct{}) {
+// keepRemoteWorker waits for ssh to exit on its own, then kills the local
+// session. The wait is one idle budget and is not extended when stats keep
+// arriving, so a chatty or stuck worker cannot hold shutdown open. The bool
+// reports that the local process was killed; that is not remote confirmation.
+func keepRemoteWorker(ctx context.Context, cmd *exec.Cmd, activity *workerActivity, exited <-chan struct{}) bool {
 	select {
 	case <-exited:
-		return
+		return false
 	case <-ctx.Done():
 	}
 	idle := activity.idleTimeout()
-	if !activity.fresh(idle) {
-		killWorkerProcess(cmd)
-		return
-	}
-	timer := time.NewTimer(idle)
-	defer timer.Stop()
-	for {
+	if activity.fresh(idle) {
+		timer := time.NewTimer(idle)
 		select {
 		case <-exited:
-			return
+			timer.Stop()
+			return false
 		case <-timer.C:
-			if activity.fresh(idle) {
-				timer.Reset(idle)
-				continue
-			}
-			killWorkerProcess(cmd)
-			return
 		}
 	}
+	killWorkerProcess(cmd)
+	return true
 }
 
 func marshalObjects(objs []object.Object) ([]byte, error) {

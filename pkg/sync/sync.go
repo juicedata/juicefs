@@ -409,13 +409,7 @@ func Sync(ctx context.Context, src, dst object.ObjectStorage, config *Config) er
 			logger.Info(msg)
 
 			if ctx.Err() != nil {
-				if checkpointMgr != nil {
-					if e := checkpointMgr.Save(checkpointMgr.checkpoint); e != nil {
-						logger.Warnf("Failed to save checkpoint on cancel: %v", e)
-					} else {
-						logger.Infof("Checkpoint saved successfully")
-					}
-				}
+				persistCancelCheckpoint(config, checkpointMgr)
 				return ctx.Err()
 			}
 
@@ -625,6 +619,27 @@ func Sync(ctx context.Context, src, dst object.ObjectStorage, config *Config) er
 		return listErr
 	}
 	return err
+}
+
+// persistCancelCheckpoint saves a checkpoint only when every remote SSH
+// session exited by itself. A killed or failed session can leave the worker
+// writing, so the previous checkpoint is removed instead of resumed.
+func persistCancelCheckpoint(config *Config, checkpointMgr *CheckpointManager) {
+	if checkpointMgr == nil {
+		return
+	}
+	if config != nil && len(config.Workers) > 0 && !config.workerActivity.remoteExitConfirmed() {
+		logger.Warnf("remote worker did not confirm it stopped; discarding checkpoint")
+		if e := checkpointMgr.DeleteCheckpoint(); e != nil && !errors.Is(e, os.ErrNotExist) {
+			logger.Warnf("Failed to delete checkpoint after unconfirmed remote exit: %v", e)
+		}
+		return
+	}
+	if e := checkpointMgr.Save(checkpointMgr.checkpoint); e != nil {
+		logger.Warnf("Failed to save checkpoint on cancel: %v", e)
+	} else {
+		logger.Infof("Checkpoint saved successfully")
+	}
 }
 
 func initSyncMetrics(config *Config) {

@@ -129,6 +129,33 @@ func (d *filestore) Head(ctx context.Context, key string) (Object, error) {
 	return toFile(key, fi, isSymlink, getOwnerGroup), nil
 }
 
+// Lookup stats key itself. It does not read or sort the parent directory.
+func (d *filestore) Lookup(_ context.Context, key string, follow bool) (Object, error) {
+	p, err := d.path(key)
+	if err != nil {
+		return nil, err
+	}
+	fi, err := os.Lstat(p)
+	if err != nil {
+		return nil, err
+	}
+	isSymlink := fi.Mode()&os.ModeSymlink != 0
+	if isSymlink && follow {
+		target, statErr := os.Stat(p)
+		if statErr != nil {
+			return toFile(key, fi, true, getOwnerGroup), nil
+		}
+		if target.IsDir() && !strings.HasSuffix(key, dirSuffix) {
+			key += dirSuffix
+		}
+		return toFile(key, target, false, getOwnerGroup), nil
+	}
+	if fi.IsDir() && !strings.HasSuffix(key, dirSuffix) {
+		key += dirSuffix
+	}
+	return toFile(key, fi, isSymlink, getOwnerGroup), nil
+}
+
 func toFile(key string, fi fs.FileInfo, isSymlink bool, ownerGetter func(fs.FileInfo) (string, string)) *file {
 	size := fi.Size()
 	if fi.IsDir() {
