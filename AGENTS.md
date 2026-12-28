@@ -1,7 +1,6 @@
 # AGENTS.md
 
-Read and follow [CONTRIBUTING.md](CONTRIBUTING.md) before working on issues
-or pull requests.
+Read and follow [CONTRIBUTING.md](CONTRIBUTING.md) before starting work.
 
 JuiceFS is a POSIX-compatible distributed file system written in Go
 (`module github.com/juicedata/juicefs`). A client coordinates a **metadata engine**
@@ -22,9 +21,9 @@ Entry points: `main.go` (root) and `cmd/main.go` (CLI commands live in `cmd/`).
 | -------------- | --------------------------------------------------------------- |
 | `cmd/`         | CLI subcommands (`mount`, `gateway`, `sync`, `format`, `gc`, …) |
 | `pkg/meta/`    | Metadata engine abstraction + per-engine implementations        |
-| `pkg/vfs/`     | Virtual filesystem layer (POSIX semantics)                      |
+| `pkg/vfs/`     | Virtual file system layer (POSIX semantics)                     |
 | `pkg/fuse/`    | FUSE bindings (Linux/macOS); `pkg/winfsp/` for Windows          |
-| `pkg/fs/`      | High-level filesystem logic                                     |
+| `pkg/fs/`      | High-level file system logic                                    |
 | `pkg/chunk/`   | Chunk / slice / block data management and caching               |
 | `pkg/object/`  | Object storage backend abstraction                              |
 | `pkg/gateway/` | S3-compatible gateway                                           |
@@ -69,39 +68,19 @@ make test.fdb                # FoundationDB tests (-tags fdb)
 | `cmd/**`           | `make test.cmd`                                                   |
 | any other `pkg/**` | `make test.pkg`                                                   |
 
-- When fixing a bug, add a regression test that fails before the fix and passes after.
-- Group new test cases for the same module/category together; extend an existing test
-  rather than scattering new cases.
+## Lint
 
-## Lint & format
-
-- Run `go fmt` before committing.
-- Linting uses `golangci-lint` per `.golangci.yml`; pre-commit pins v1.52.2 and CI runs v2.6 (see `.github/workflows/verify.yml`).
-- Install hooks once with `pre-commit install` (config in `.pre-commit-config.yaml`).
-
-## Code style & license header
-
-- Follow [Effective Go](https://go.dev/doc/effective_go) and
-  [Go Code Review Comments](https://github.com/golang/go/wiki/CodeReviewComments).
-- Prefer self-explanatory code over redundant comments; keep necessary comments concise.
-- Every new `.go` file MUST start with the Apache 2.0 header (see `main.go` for the canonical template).
+`golangci-lint` is configured in `.golangci.yml`. The pre-commit hook uses
+v1.52.2 (`.pre-commit-config.yaml`) and CI uses v2.6 (`.github/workflows/verify.yml`).
 
 ## Version compatibility
 
-- Persistent metadata or serialization changes in `pkg/meta/{interface,redis,sql,tkv}.go`
-  must remain readable by new clients, and old clients must not silently drop new
-  fields when rewriting records.
-- When metadata fields change, review `pkg/meta/{dump,backup}.go`, `pkg/meta/*_bak.go`,
-  and `pb/backup.proto`. Released dump/load formats must remain readable; tolerate
-  unknown fields where feasible, reject unsupported formats explicitly, and never
-  silently lose correctness-critical data.
-- Evaluate mixed-version behavior for metadata features or semantic changes. If
-  unsafe, raise (never lower) `MinClientVersion` and enable the feature only after
-  old clients have exited.
+- Keep metadata and dump/load formats backward compatible and, if mixing client
+  versions is unsafe, raise `MinClientVersion` and wait for older clients to
+  exit before enabling the change.
 - FUSE option changes must preserve existing names and defaults. Review graceful
   restart, `FuseOptions`, `StripOptions`, and old-config normalization in
   `cmd/mount_unix.go`, `pkg/vfs/vfs.go`, and `pkg/fuse/fuse.go`.
-- Add compatibility tests, or explicitly report missing coverage during review.
 
 ## Agent boundaries
 
@@ -110,16 +89,9 @@ make test.fdb                # FoundationDB tests (-tags fdb)
   don't bypass safety checks.
 - Metadata-engine parity: a semantic change in `pkg/meta/` must behave identically
   across all three families (Redis, SQL/DB, KV) and be covered by their shared tests.
-- Behavior changes need matching unit tests; user-facing changes update the docs.
-- Keep issues and pr comments concise: state the problem clearly and avoid lengthy exposition.
-- Keep PRs minimal and focused on the current task; avoid unrelated features,
-  refactors, or formatting-only churn.
 - Do not hand-edit generated code or vendored dependencies.
 - Match existing conventions in the file you are editing.
 - Confirm before destructive or hard-to-reverse actions (deleting files, force pushes,
   schema/data changes).
 - Do not extract single-use helpers preemptively. Inline the logic at the call site unless the helper is reused,
   hides a genuinely complex boundary, or has a clear independent name that improves the caller.
-- Before adding complexity for a speculative or vanishingly unlikely race or security edge case,
-  explain the concrete failure mode, likelihood, and complexity cost to the user and get their buy-in.
-  Do not silently expand scope for theoretical robustness.
