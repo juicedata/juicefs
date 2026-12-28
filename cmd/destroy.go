@@ -22,6 +22,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 
 	"github.com/juicedata/juicefs/pkg/meta"
 	"github.com/juicedata/juicefs/pkg/object"
@@ -159,7 +160,11 @@ func destroy(ctx *cli.Context) error {
 		}
 	}
 
-	objs, err := object.ListAll(object.WithUnorderedList(ctx.Context), blob, "", "", true)
+	var listFailed atomic.Bool
+	listCtx := object.WithOnPermissionError(object.WithUnorderedList(ctx.Context), func() {
+		listFailed.Store(true)
+	})
+	objs, err := object.ListAll(listCtx, blob, "", "", true)
 	if err != nil && strings.Contains(err.Error(), "NoSuchBucket") {
 		if !ctx.Bool("force") {
 			logger.Fatalf("data storage %s does not exist (error: %v); retry with \"--force\" to skip object deletion", blob, err)
@@ -172,7 +177,6 @@ func destroy(ctx *cli.Context) error {
 		progress := utils.NewProgress(false)
 		spin := progress.AddCountSpinner("Deleted objects")
 		var failed int
-		var listFailed bool
 		var dirs []string
 		var mu sync.Mutex
 		var wg sync.WaitGroup
@@ -182,9 +186,7 @@ func destroy(ctx *cli.Context) error {
 				defer wg.Done()
 				for obj := range objs {
 					if obj == nil {
-						mu.Lock()
-						listFailed = true
-						mu.Unlock()
+						listFailed.Store(true)
 						break
 					}
 					if obj.IsDir() {
@@ -219,7 +221,7 @@ func destroy(ctx *cli.Context) error {
 		if failed > 0 {
 			logger.Errorf("%d objects are failed to delete, please do it manually.", failed)
 		}
-		if listFailed {
+		if listFailed.Load() {
 			if !ctx.Bool("force") {
 				return fmt.Errorf("failed to list all objects in %s, cleanup is incomplete and volume metadata was preserved; retry with \"--force\" to force destroy", blob)
 			}
