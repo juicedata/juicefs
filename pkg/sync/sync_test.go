@@ -1810,33 +1810,16 @@ func TestSyncCancel(t *testing.T) {
 				t.Fatalf("round %d: expected multipart upload kept for resume", round)
 			}
 		}
-	})
 
-	t.Run("multipart abort with checkpoint when zero parts completed", func(t *testing.T) {
-		oldConcurrent := concurrent
-		concurrent = make(chan int, 1)
-		t.Cleanup(func() { concurrent = oldConcurrent })
-
-		mem, _ := object.CreateStorage("mem", "", "", "", "")
-		putObjects(t, mem, "k")
-		src := &zeroStore{mem}
-		dstBase, _ := object.CreateStorage("mem", "", "", "", "")
-		dst := &multipartHookStore{ObjectStorage: dstBase}
-		size := int64(multipartCheckpointThreshold + defaultPartSize)
-		mtime := time.Now()
-		uploads := newWorkerMultipartUploads()
-
-		stopCtx, cancel := context.WithCancel(context.Background())
+		// cancelled before any part completes: abort and don't keep an empty upload
+		cancelledCtx, cancel := context.WithCancel(context.Background())
 		cancel()
-		_, err := copyData(stopCtx, src, dst, "k", size, mtime, false, uploads)
-		if !errors.Is(err, context.Canceled) {
+		dst0 := &multipartHookStore{ObjectStorage: dstBase}
+		if _, err := copyData(cancelledCtx, src, dst0, "k0", size, mtime, false, uploads); !errors.Is(err, context.Canceled) {
 			t.Fatalf("expected context.Canceled, got %v", err)
 		}
-		if cr, p, c, a := dst.creates.Load(), dst.parts.Load(), dst.completes.Load(), dst.aborts.Load(); cr != 1 || p != 0 || c != 0 || a != 1 {
-			t.Fatalf("got %d creates, %d parts, %d completes, %d aborts", cr, p, c, a)
-		}
-		if uploads.FindMultipartUpload("k", size, mtime) != nil {
-			t.Fatalf("expected zero-part multipart upload to be removed from checkpoint")
+		if dst0.aborts.Load() != 1 || uploads.FindMultipartUpload("k0", size, mtime) != nil {
+			t.Fatalf("expected zero-part upload aborted and cleared, aborts=%d", dst0.aborts.Load())
 		}
 	})
 

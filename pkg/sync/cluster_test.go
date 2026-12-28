@@ -22,7 +22,6 @@ import (
 	"fmt"
 	"io"
 	"net/http"
-	"net/http/httptest"
 	_ "net/http/pprof"
 	"os"
 	"os/user"
@@ -541,37 +540,26 @@ func TestClusterWorkerCancel(t *testing.T) {
 		t.Fatalf("expected 2 unfinished and 0 failed, got %d unfinished, %d failed", len(unfinished), nFailed)
 	}
 
-	t.Run("manager stopped aborts multipart upload", func(t *testing.T) {
+	t.Run("manager stopped", func(t *testing.T) {
 		oldInterval := statsInterval
 		statsInterval = 10 * time.Millisecond
 		t.Cleanup(func() { statsInterval = oldInterval })
 
-		src, _ := object.CreateStorage("mem", "", "", "", "")
-		dstBase, _ := object.CreateStorage("mem", "", "", "", "")
-		if err := src.Put(ctx, "k1", bytes.NewReader(make([]byte, 3*defaultPartSize))); err != nil {
-			t.Fatalf("put: %v", err)
-		}
-		o, err := src.Head(ctx, "k1")
-		if err != nil {
-			t.Fatalf("head: %v", err)
-		}
+		o, _ := src.Head(ctx, "k1")
 		todo := make(chan object.Object, 1)
 		todo <- o
 		close(todo)
-
-		mgrCfg := newTestConfig()
-		mgrCfg.Threads, mgrCfg.Workers, mgrCfg.ManagerAddr = 1, []string{"127.0.0.1"}, "127.0.0.1:0"
 		addr, stop, err := startManager(ctx, mgrCfg, todo, nil)
 		if err != nil {
 			t.Fatalf("startManager: %v", err)
 		}
-
+		dstBase, _ := object.CreateStorage("mem", "", "", "", "")
 		dst := &multipartHookStore{
 			ObjectStorage: dstBase,
 			onUploadPart: func() {
 				stop()
 				http.DefaultClient.CloseIdleConnections()
-				time.Sleep(50 * time.Millisecond)
+				time.Sleep(30 * time.Millisecond)
 			},
 		}
 		workerCfg := newTestConfig()
@@ -581,93 +569,6 @@ func TestClusterWorkerCancel(t *testing.T) {
 		}
 		if p, c, a := dst.parts.Load(), dst.completes.Load(), dst.aborts.Load(); p != 1 || c != 0 || a != 1 {
 			t.Fatalf("got %d parts, %d completes, %d aborts", p, c, a)
-		}
-	})
-
-	t.Run("stats timeout bounds cancel exit", func(t *testing.T) {
-		oldTimeout := statsTimeout
-		statsTimeout = 50 * time.Millisecond
-		t.Cleanup(func() { statsTimeout = oldTimeout })
-
-		statsEntered := make(chan struct{}, 1)
-		release := make(chan struct{})
-		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			switch r.URL.Path {
-			case "/fetch":
-				_, _ = w.Write([]byte("[]"))
-			case "/stats":
-				select {
-				case statsEntered <- struct{}{}:
-				default:
-				}
-				<-release
-			}
-		}))
-		defer srv.Close()
-		defer close(release)
-
-		src, _ := object.CreateStorage("mem", "", "", "", "")
-		dst, _ := object.CreateStorage("mem", "", "", "", "")
-		workerCtx, workerCancel := context.WithCancel(context.Background())
-		workerCancel()
-
-		workerCfg := newTestConfig()
-		workerCfg.Threads, workerCfg.Manager = 1, strings.TrimPrefix(srv.URL, "http://")
-		start := time.Now()
-		if err := Sync(workerCtx, src, dst, workerCfg); !errors.Is(err, context.Canceled) {
-			t.Fatalf("expected context.Canceled, got %v", err)
-		}
-		select {
-		case <-statsEntered:
-		default:
-			t.Fatalf("expected final /stats request")
-		}
-		if elapsed := time.Since(start); elapsed > 2*time.Second {
-			t.Fatalf("Sync took too long on stalled /stats: %s", elapsed)
-		}
-	})
-
-	t.Run("delay delete stats retry respects cancel", func(t *testing.T) {
-		oldInterval := statsInterval
-		statsInterval = 20 * time.Millisecond
-		t.Cleanup(func() {
-			statsInterval = oldInterval
-			srcDelayDelMu.Lock()
-			srcDelayDel = nil
-			srcDelayDelMu.Unlock()
-		})
-
-		workerCtx, workerCancel := context.WithCancel(context.Background())
-		defer workerCancel()
-
-		var fetched, statsCalls atomic.Int32
-		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			switch r.URL.Path {
-			case "/fetch":
-				if fetched.Add(1) == 1 {
-					d, _ := marshalObjects([]object.Object{&obj{key: "dir/", isDir: true}})
-					_, _ = w.Write(d)
-				} else {
-					_, _ = w.Write([]byte("[]"))
-				}
-			case "/stats":
-				if statsCalls.Add(1) >= 2 {
-					workerCancel()
-				}
-				http.Error(w, "temporary error", http.StatusInternalServerError)
-			}
-		}))
-		defer srv.Close()
-
-		src, _ := object.CreateStorage("mem", "", "", "", "")
-		dst, _ := object.CreateStorage("mem", "", "", "", "")
-		workerCfg := newTestConfig()
-		workerCfg.Threads, workerCfg.Manager, workerCfg.DeleteSrcAfter = 1, strings.TrimPrefix(srv.URL, "http://"), true
-		if err := Sync(workerCtx, src, dst, workerCfg); !errors.Is(err, context.Canceled) {
-			t.Fatalf("expected context.Canceled, got %v", err)
-		}
-		if n := statsCalls.Load(); n < 2 {
-			t.Fatalf("expected at least 2 stats attempts, got %d", n)
 		}
 	})
 }

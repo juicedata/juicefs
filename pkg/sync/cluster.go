@@ -110,7 +110,6 @@ func httpRequest(ctx context.Context, url string, body []byte) (ans []byte, err 
 var (
 	sendStatMu    sync.Mutex
 	statsInterval = time.Second
-	statsTimeout  = 10 * time.Second
 )
 
 func getMultipartUploads(uploads *workerMultipartUploads) map[string]*multipartUploadState {
@@ -210,7 +209,7 @@ func sendStats(addr string, multipartUploads *workerMultipartUploads) error {
 	}
 	r.MultipartUploads = getMultipartUploads(multipartUploads)
 	d, _ := json.Marshal(r)
-	reqCtx, cancel := context.WithTimeout(context.Background(), statsTimeout)
+	reqCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 	ans, err := httpRequest(reqCtx, fmt.Sprintf("http://%s/stats", addr), d)
 	if err != nil || string(ans) != "OK" {
