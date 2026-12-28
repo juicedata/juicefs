@@ -541,10 +541,6 @@ func TestClusterWorkerCancel(t *testing.T) {
 	}
 
 	t.Run("manager stopped", func(t *testing.T) {
-		oldInterval := statsInterval
-		statsInterval = 10 * time.Millisecond
-		t.Cleanup(func() { statsInterval = oldInterval })
-
 		o, _ := src.Head(ctx, "k1")
 		todo := make(chan object.Object, 1)
 		todo <- o
@@ -559,13 +555,13 @@ func TestClusterWorkerCancel(t *testing.T) {
 			onUploadPart: func() {
 				stop()
 				http.DefaultClient.CloseIdleConnections()
-				time.Sleep(30 * time.Millisecond)
+				time.Sleep(1200 * time.Millisecond)
 			},
 		}
 		workerCfg := newTestConfig()
 		workerCfg.Threads, workerCfg.Manager = 1, addr
-		if err := Sync(context.Background(), src, dst, workerCfg); !errors.Is(err, syscall.ECONNREFUSED) {
-			t.Fatalf("expected ECONNREFUSED, got %v", err)
+		if err := Sync(context.Background(), src, dst, workerCfg); !errors.Is(err, context.Canceled) {
+			t.Fatalf("expected context.Canceled, got %v", err)
 		}
 		if p, c, a := dst.parts.Load(), dst.completes.Load(), dst.aborts.Load(); p != 1 || c != 0 || a != 1 {
 			t.Fatalf("got %d parts, %d completes, %d aborts", p, c, a)

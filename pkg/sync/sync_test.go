@@ -1787,7 +1787,7 @@ func TestSyncCancel(t *testing.T) {
 		t.Cleanup(func() { concurrent = oldConcurrent })
 
 		mem, _ := object.CreateStorage("mem", "", "", "", "")
-		putObjects(t, mem, "k")
+		putObjects(t, mem, "k", "k0")
 		src := &zeroStore{mem}
 		dstBase, _ := object.CreateStorage("mem", "", "", "", "")
 		dst := &multipartHookStore{ObjectStorage: dstBase}

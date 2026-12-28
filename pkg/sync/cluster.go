@@ -107,10 +107,7 @@ func httpRequest(ctx context.Context, url string, body []byte) (ans []byte, err 
 	return io.ReadAll(resp.Body)
 }
 
-var (
-	sendStatMu    sync.Mutex
-	statsInterval = time.Second
-)
+var sendStatMu sync.Mutex
 
 func getMultipartUploads(uploads *workerMultipartUploads) map[string]*multipartUploadState {
 	if uploads == nil {

@@ -209,8 +209,8 @@ func try(n int, f func() error) (err error) {
 
 // Sync syncs all the keys between to object storage
 func Sync(ctx context.Context, src, dst object.ObjectStorage, config *Config) error {
-	ctx, cancel := context.WithCancelCause(ctx)
-	defer cancel(nil)
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
 	skipDeleteDst.Store(false)
 
 	var checkpointMgr *CheckpointManager
@@ -440,36 +440,24 @@ func Sync(ctx context.Context, src, dst object.ObjectStorage, config *Config) er
 				}
 			}
 		} else {
-			var err error
-			if !errors.Is(context.Cause(ctx), syscall.ECONNREFUSED) {
-				err = sendStats(config.Manager, workerUploads)
-			}
 			if ctx.Err() != nil {
-				return context.Cause(ctx)
-			}
-			if errors.Is(err, syscall.ECONNREFUSED) {
-				return err
+				_ = sendStats(config.Manager, workerUploads)
+				return ctx.Err()
 			}
 			for {
+				if err := sendStats(config.Manager, workerUploads); errors.Is(err, syscall.ECONNREFUSED) {
+					return err
+				}
 				srcDelayDelMu.Lock()
 				remaining := len(srcDelayDel)
 				srcDelayDelMu.Unlock()
 				if remaining == 0 {
 					break
 				}
-				if err != nil {
-					select {
-					case <-time.After(statsInterval):
-					case <-ctx.Done():
-						return context.Cause(ctx)
-					}
-				}
-				err = sendStats(config.Manager, workerUploads)
-				if ctx.Err() != nil {
-					return context.Cause(ctx)
-				}
-				if errors.Is(err, syscall.ECONNREFUSED) {
-					return err
+				select {
+				case <-time.After(time.Second):
+				case <-ctx.Done():
+					return ctx.Err()
 				}
 			}
 			logger.Infof("This worker process has already completed its tasks")
@@ -564,18 +552,13 @@ func Sync(ctx context.Context, src, dst object.ObjectStorage, config *Config) er
 		statsStop := make(chan struct{})
 		var statsWg sync.WaitGroup
 		statsWg.Go(func() {
-			ticker := time.NewTicker(statsInterval)
+			ticker := time.NewTicker(time.Second)
 			defer ticker.Stop()
 			for {
 				select {
 				case <-ticker.C:
-					select {
-					case <-statsStop:
-						return
-					default:
-					}
 					if err := sendStats(config.Manager, workerUploads); errors.Is(err, syscall.ECONNREFUSED) {
-						cancel(err)
+						cancel()
 						return
 					}
 				case <-statsStop:
