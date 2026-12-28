@@ -572,6 +572,15 @@ func (s *multipartUploadStore) GetMultipartPart(state *multipartUploadState, num
 	return &part, chksum, true
 }
 
+func (s *multipartUploadStore) recordedUploadID(key string) string {
+	s.RLock()
+	defer s.RUnlock()
+	if state := s.uploads[key]; state != nil {
+		return state.Upload.UploadID
+	}
+	return ""
+}
+
 func (s *multipartUploadStore) FinishMultipartUpload(key string) {
 	s.Lock()
 	defer s.Unlock()

@@ -26,6 +26,7 @@ import (
 	_ "net/http/pprof"
 	"os"
 	"os/user"
+	"strconv"
 	"strings"
 	"sync/atomic"
 	"syscall"
@@ -266,6 +267,65 @@ func (s failPutStore) Put(ctx context.Context, key string, in io.Reader, getters
 	return errors.New("put failed")
 }
 
+type headViewStore struct {
+	object.ObjectStorage
+	mtime func(time.Time) time.Time
+	link  bool
+}
+
+func (s headViewStore) Head(ctx context.Context, key string) (object.Object, error) {
+	o, err := s.ObjectStorage.Head(ctx, key)
+	if err != nil {
+		return nil, err
+	}
+	m := map[string]interface{}{"key": o.Key(), "size": float64(o.Size()), "mtime": strconv.FormatInt(s.mtime(o.Mtime()).UnixNano(), 10), "isdir": o.IsDir(), "isSymlink": s.link, "mode": float64(0644), "owner": "", "group": ""}
+	return object.UnmarshalObject(m), nil
+}
+
+func TestCheckRetrySourceWithoutReadlink(t *testing.T) {
+	config := newTestConfig()
+	mem, _ := object.CreateStorage("mem", "retry-head-src", "", "", "")
+	if err := mem.Put(ctx, "a", strings.NewReader("data")); err != nil {
+		t.Fatal(err)
+	}
+	listed, err := mem.Head(ctx, "a")
+	if err != nil {
+		t.Fatal(err)
+	}
+	same := func(m time.Time) time.Time { return m }
+	ceil := func(m time.Time) time.Time { return m.Add(time.Second - 1).Truncate(time.Second) }
+
+	linked := headViewStore{mem, same, true}
+	config.Links = false
+	if err := checkRetrySource(ctx, linked, listed, config); err != nil {
+		t.Fatalf("followed link: %s", err)
+	}
+	config.Links = true
+	if err := checkRetrySource(ctx, linked, listed, config); err == nil {
+		t.Fatal("expect an error for a file replaced by a link")
+	}
+
+	rounded := headViewStore{mem, ceil, false}
+	for i := 0; i < 2; i++ {
+		if err := checkRetrySource(ctx, rounded, listed, config); (err == nil) != (i == 0) {
+			t.Fatalf("rounded Head time, round %d: %v", i, err)
+		}
+		time.Sleep(time.Millisecond)
+		if err := mem.Put(ctx, "a", strings.NewReader("DATA")); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
+type abortStore struct {
+	object.ObjectStorage
+	aborted *[]string
+}
+
+func (s abortStore) AbortUpload(ctx context.Context, key, uploadID string) {
+	*s.aborted = append(*s.aborted, key+":"+uploadID)
+}
+
 type inplaceStore struct{ object.ObjectStorage }
 
 func (s inplaceStore) Limits() object.Limits { return object.Limits{PutInplace: true} }
@@ -498,6 +558,69 @@ func TestRetryUnfinished(t *testing.T) {
 				t.Fatalf("expect lost in failed keys, got %v", state.FailedKeys)
 			}
 		})
+	}
+
+	for _, resume := range []bool{false, true} {
+		for _, c := range []struct {
+			name   string
+			marker int64
+			config func(*Config)
+		}{
+			{"copy", 0, func(c *Config) {}},
+			{"delete-src-after", 0, func(c *Config) { c.DeleteSrcAfter = true }},
+			{"delete-src", markDeleteSrc, func(c *Config) { c.DeleteSrc = true }},
+			{"checksum", markChecksum, func(c *Config) { c.CheckAll = true }},
+			{"permissions", markCopyPerms, func(c *Config) { c.Perms = true }},
+		} {
+			t.Run(fmt.Sprintf("skip missing source: %s, resume %v", c.name, resume), func(t *testing.T) {
+				src, dst, mgr, config := setup(fmt.Sprintf("retry-missing-%s-%v", c.name, resume), 5, 0)
+				c.config(config)
+				if err := src.Put(ctx, "lost", strings.NewReader("")); err != nil {
+					t.Fatal(err)
+				}
+				task, err := src.Head(ctx, "lost")
+				if err != nil {
+					t.Fatal(err)
+				}
+				if c.marker != 0 {
+					task = withSize(task, c.marker)
+				}
+				mgr.AddPendingKey("", task)
+				mgr.EnsureMultipartUploadState("lost", 5<<30, task.Mtime(), 8<<20, &object.MultipartUpload{UploadID: "upload-id", MinPartSize: 5 << 20, MaxCount: 10000})
+				var aborted []string
+				dst = abortStore{dst, &aborted}
+				handled.IncrInt64(4)
+				if err := src.Delete(ctx, "lost"); err != nil {
+					t.Fatal(err)
+				}
+				if err := dst.Put(ctx, "lost", strings.NewReader("olddata")); err != nil {
+					t.Fatal(err)
+				}
+
+				if resume {
+					mgr.MarkListDone("")
+					mgr.GetOrCreatePrefixState("").isNew = false
+					handled.SetTotal(4)
+					tasks := make(chan object.Object, 1)
+					restorePrefixFromCheckpoint(ctx, tasks, src, dst, "", config, mgr)
+					close(tasks)
+					worker(ctx, tasks, src, dst, config, mgr, mgr)
+				} else {
+					retryUnfinished(ctx, src, dst, config, mgr, 0)
+				}
+
+				assertContent(t, dst, "lost", "olddata")
+				if len(aborted) != 1 || aborted[0] != "lost:upload-id" || mgr.recordedUploadID("lost") != "" {
+					t.Fatalf("expect the recorded upload to be aborted and dropped, got %v", aborted)
+				}
+				if failed.Current() != 0 || skipped.Current() != 1 {
+					t.Fatalf("expect 0 failed and 1 skipped, got %d and %d", failed.Current(), skipped.Current())
+				}
+				if objs, n := mgr.unfinishedObjects(); len(objs) != 0 || n != 0 {
+					t.Fatalf("expect no unfinished objects, got %d (%d failed)", len(objs), n)
+				}
+			})
+		}
 	}
 
 	for _, c := range []struct {

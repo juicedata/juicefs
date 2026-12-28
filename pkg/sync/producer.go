@@ -330,7 +330,7 @@ func restorePrefixFromCheckpoint(ctx context.Context, tasks chan<- object.Object
 			if !config.Dry {
 				if err := checkRetrySource(ctx, src, obj, config); err != nil {
 					if ctx.Err() == nil {
-						settleUnrunTask(obj.Key(), err, checkpointMgr)
+						settleUnrunTask(ctx, dst, obj.Key(), err, checkpointMgr)
 					}
 					return
 				}

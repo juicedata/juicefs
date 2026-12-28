@@ -348,7 +348,7 @@ func checkRetrySource(ctx context.Context, src object.ObjectStorage, obj object.
 		if isLink && !listedLink {
 			return changed
 		}
-		if !isLink && size == markDeleteSrc {
+		if !isLink && (size == markDeleteSrc || !obj.IsDir()) {
 			return errSourceGone
 		}
 		return nil
@@ -356,6 +356,9 @@ func checkRetrySource(ctx context.Context, src object.ObjectStorage, obj object.
 		return fmt.Errorf("head %s in %s: %w", obj.Key(), src, err)
 	} else if cur == nil {
 		return fmt.Errorf("head %s in %s: no metadata returned", obj.Key(), src)
+	}
+	if config.Links && cur.IsSymlink() && !obj.IsSymlink() {
+		return changed
 	}
 	if cur.IsDir() != obj.IsDir() || obj.IsSymlink() && !isLink && (config.Links || listedLink) {
 		return changed
@@ -367,6 +370,9 @@ func checkRetrySource(ctx context.Context, src object.ObjectStorage, obj object.
 		return changed
 	}
 	if !sameMtime(cur.Mtime(), obj.Mtime()) {
+		if cur.Mtime().Equal(obj.Mtime().Add(time.Second-1).Truncate(time.Second)) && listedUnchanged(ctx, src, obj) {
+			return nil
+		}
 		// Some storages return the current time instead of a stored mtime
 		again, err := src.Head(ctx, obj.Key())
 		if cur.Mtime().Before(start) || err != nil || again == nil || again.Size() != obj.Size() || again.Mtime().Equal(cur.Mtime()) {
@@ -374,6 +380,11 @@ func checkRetrySource(ctx context.Context, src object.ObjectStorage, obj object.
 		}
 	}
 	return nil
+}
+
+func listedUnchanged(ctx context.Context, src object.ObjectStorage, obj object.Object) bool {
+	objs, _, _, err := src.List(ctx, obj.Key(), "", "", "", 1, true)
+	return err == nil && len(objs) == 1 && objs[0].Key() == obj.Key() && objs[0].Size() == obj.Size() && objs[0].Mtime().Equal(obj.Mtime())
 }
 
 func copyLink(src object.ObjectStorage, dst object.ObjectStorage, key string) error {
