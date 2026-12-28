@@ -326,6 +326,80 @@ func (s abortStore) AbortUpload(ctx context.Context, key, uploadID string) {
 	*s.aborted = append(*s.aborted, key+":"+uploadID)
 }
 
+type badLinkStore struct{ object.ObjectStorage }
+
+func (s badLinkStore) Readlink(name string) (string, error) {
+	return "", errors.New("connection lost")
+}
+
+func (s badLinkStore) Symlink(oldName, newName string) error { return utils.ErrNotSUP }
+
+type extLinkStore struct{ object.ObjectStorage }
+
+func (s extLinkStore) Head(ctx context.Context, key string) (object.Object, error) {
+	return nil, utils.ErrExtlink
+}
+
+func (s extLinkStore) Readlink(name string) (string, error) {
+	return s.ObjectStorage.(object.SupportSymlink).Readlink(name)
+}
+
+func (s extLinkStore) Symlink(oldName, newName string) error { return utils.ErrNotSUP }
+
+func TestCheckRetrySourceFailedLookup(t *testing.T) {
+	ctx := context.Background()
+	dir := t.TempDir() + "/"
+	src, err := object.CreateStorage("file", dir, "", "", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := src.Put(ctx, "file", strings.NewReader("data")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink("file", dir+"link"); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink("nowhere", dir+"dangling"); err != nil {
+		t.Fatal(err)
+	}
+	file, err := src.Head(ctx, "file")
+	if err != nil {
+		t.Fatal(err)
+	}
+	link, err := src.Head(ctx, "link")
+	if err != nil {
+		t.Fatal(err)
+	}
+	listed := object.NewSymlink("dangling", "nowhere")
+
+	bad := badLinkStore{src}
+	for _, links := range []bool{false, true} {
+		config := &Config{Links: links}
+		if err := checkRetrySource(ctx, bad, withSize(file, file.Size()), config); err != nil {
+			t.Fatalf("unchanged file, links %v: %s", links, err)
+		}
+		if err := checkRetrySource(ctx, bad, withSize(link, link.Size()), config); err == nil {
+			t.Fatalf("expect a failed readlink to fail a link, links %v", links)
+		}
+		for _, size := range []int64{listed.Size(), markDeleteSrc} {
+			err := checkRetrySource(ctx, bad, withSize(listed, size), config)
+			if err == nil || errors.Is(err, errSourceGone) {
+				t.Fatalf("expect a failed readlink to fail a dangling link, links %v, got %v", links, err)
+			}
+		}
+		err := checkRetrySource(ctx, extLinkStore{src}, withSize(file, file.Size()), config)
+		if err == nil || errors.Is(err, errSourceGone) {
+			t.Fatalf("expect an external ancestor to fail the check, links %v, got %v", links, err)
+		}
+		if err := checkRetrySource(ctx, extLinkStore{src}, withSize(file, markDeleteDst), config); err == nil {
+			t.Fatalf("expect an external ancestor to fail the delete check, links %v", links)
+		}
+	}
+	if err := checkRetrySource(ctx, extLinkStore{src}, withSize(object.NewSymlink("link", "file"), 4), &Config{}); err != nil {
+		t.Fatalf("a listed external link is left to the worker: %s", err)
+	}
+}
+
 type inplaceStore struct{ object.ObjectStorage }
 
 func (s inplaceStore) Limits() object.Limits { return object.Limits{PutInplace: true} }
@@ -731,6 +805,7 @@ func TestRetryUnfinished(t *testing.T) {
 			{"source absent", "", false},
 			{"source exists", "file", true},
 			{"source is a dangling link", "link", true},
+			{"source link lookup fails", "badlink", true},
 		} {
 			t.Run(fmt.Sprintf("delete-dst: %s, resume %v", c.name, resume), func(t *testing.T) {
 				_, _, _, config := setup("retry-delete-dst", 5, 0)
@@ -759,6 +834,9 @@ func TestRetryUnfinished(t *testing.T) {
 					err = src.Put(ctx, "lost", strings.NewReader("newdata"))
 				case "link":
 					err = os.Symlink("nowhere", srcDir+"lost")
+				case "badlink":
+					err = os.Symlink("nowhere", srcDir+"lost")
+					src = badLinkStore{src}
 				}
 				if err != nil {
 					t.Fatal(err)

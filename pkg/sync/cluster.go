@@ -437,7 +437,7 @@ func settleUnrunTask(ctx context.Context, dst object.ObjectStorage, key string, 
 		logger.Debugf("Source of %s is gone, skip it", key)
 		skipped.Increment()
 		if id := checkpointMgr.recordedUploadID(key); id != "" {
-			dst.AbortUpload(ctx, key, id)
+			dst.AbortUpload(context.WithoutCancel(ctx), key, id)
 		}
 		checkpointMgr.MarkCompleted(key)
 		incrHandled(1)

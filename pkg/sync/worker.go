@@ -296,23 +296,29 @@ func sameMtime(cur, old time.Time) bool {
 
 var errSourceGone = errors.New("source is gone")
 
-func readLink(src object.ObjectStorage, key string) (string, bool) {
+func readLink(src object.ObjectStorage, key string) (string, bool, error) {
 	sl, ok := object.As[object.SupportSymlink](src)
 	if !ok {
-		return "", false
+		return "", false, nil
 	}
 	target, err := sl.Readlink(key)
-	return target, err == nil
+	if errors.Is(err, os.ErrNotExist) {
+		return "", false, nil
+	} else if err != nil {
+		return "", false, fmt.Errorf("readlink %s in %s: %w", key, src, err)
+	}
+	return target, true, nil
 }
 
 func checkSourceAbsent(ctx context.Context, src object.ObjectStorage, key string) error {
 	exists := errors.New("source exists now, use --checkpoint-force-reset to compare it again")
-	if _, isLink := readLink(src, key); isLink {
+	_, isLink, linkErr := readLink(src, key)
+	if isLink {
 		return exists
 	}
 	_, err := src.Head(ctx, key)
 	if errors.Is(err, os.ErrNotExist) {
-		return nil
+		return linkErr
 	} else if err != nil {
 		return fmt.Errorf("head %s in %s: %w", key, src, err)
 	}
@@ -329,7 +335,7 @@ func checkRetrySource(ctx context.Context, src object.ObjectStorage, obj object.
 	if obj.Size() < 0 {
 		return errors.New("the checkpoint has no size to compare the source with, use --checkpoint-force-reset to compare it again")
 	}
-	target, isLink := readLink(src, obj.Key())
+	target, isLink, linkErr := readLink(src, obj.Key())
 	f, ok := obj.(object.File)
 	listedLink := ok && obj.IsSymlink() && f.Mode()&os.ModeSymlink != 0
 	if isLink && listedLink {
@@ -344,7 +350,12 @@ func checkRetrySource(ctx context.Context, src object.ObjectStorage, obj object.
 	}
 	start := time.Now()
 	cur, err := src.Head(ctx, obj.Key())
-	if errors.Is(err, os.ErrNotExist) || errors.Is(err, utils.ErrExtlink) {
+	if errors.Is(err, utils.ErrExtlink) && isLink && listedLink {
+		return nil
+	} else if errors.Is(err, os.ErrNotExist) {
+		if linkErr != nil {
+			return linkErr
+		}
 		if isLink && !listedLink {
 			return changed
 		}
@@ -356,6 +367,9 @@ func checkRetrySource(ctx context.Context, src object.ObjectStorage, obj object.
 		return fmt.Errorf("head %s in %s: %w", obj.Key(), src, err)
 	} else if cur == nil {
 		return fmt.Errorf("head %s in %s: no metadata returned", obj.Key(), src)
+	}
+	if linkErr != nil && cur.IsSymlink() {
+		return linkErr
 	}
 	if config.Links && cur.IsSymlink() && !obj.IsSymlink() {
 		return changed
