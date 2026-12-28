@@ -49,12 +49,12 @@ func listStalled(where string) error {
 // listStartLink reads the link's own metadata. List pages until the key
 // appears; an empty page with a moving token is not proof that it is absent.
 func listStartLink(ctx context.Context, store object.ObjectStorage, key string) (object.Object, error) {
-	obj, err := findListedKey(ctx, store, key, "/", false)
+	obj, err := findListedKey(ctx, store, key, key, "/", false, false)
 	if errors.Is(err, utils.ErrNotSUP) {
-		obj, err = findListedKey(ctx, store, key, "", false)
+		obj, err = findListedKey(ctx, store, key, key, "", false, false)
 	}
 	if err != nil {
-		return nil, fmt.Errorf("list start link %q: %v", key, err)
+		return nil, fmt.Errorf("list start link %q: %w", key, err)
 	}
 	if obj == nil || obj.Key() != key {
 		return nil, fmt.Errorf("start link %q missing from listing", key)
@@ -62,34 +62,41 @@ func listStartLink(ctx context.Context, store object.ObjectStorage, key string) 
 	return obj, nil
 }
 
-// findListedKey pages prefix=key until that object appears. Listing is exclusive
-// of its marker, but a prefix equal to the key returns that object before any
-// child when the backend includes it. An empty page whose token advances is
-// continued; a token that does not move is a stall, not a missing key.
-func findListedKey(ctx context.Context, store object.ObjectStorage, key, delimiter string, follow bool) (object.Object, error) {
-	var token string
+// Ordered probes need only the first key at or beyond the endpoint. An
+// unordered probe must search every page until it finds the exact key.
+func findListedKey(ctx context.Context, store object.ObjectStorage, prefix, key, delimiter string, follow, unordered bool) (object.Object, error) {
+	var marker, token string
+	limit := int64(1)
+	if unordered {
+		limit = maxResults
+	}
 	for {
 		if err := ctx.Err(); err != nil {
 			return nil, err
 		}
-		objs, hasMore, next, err := store.List(ctx, key, "", token, delimiter, 1, follow)
+		objs, hasMore, next, err := store.List(ctx, prefix, marker, token, delimiter, limit, follow)
 		if err != nil {
 			return nil, err
 		}
-		if len(objs) > 0 {
-			if objs[0].Key() == key {
-				return objs[0], nil
+		for _, obj := range objs {
+			if obj.Key() == key {
+				return obj, nil
 			}
-			// A different key sorts after the exact key, so the key is not in this listing.
-			return nil, os.ErrNotExist
+			if !unordered && obj.Key() > key {
+				return nil, os.ErrNotExist
+			}
 		}
 		if !hasMore {
 			return nil, os.ErrNotExist
 		}
-		if next == "" || next == token {
+		last := marker
+		if len(objs) > 0 {
+			last = objs[len(objs)-1].Key()
+		}
+		if (next == "" || next == token) && last == marker {
 			return nil, listStalled(key)
 		}
-		token = next
+		marker, token = last, next
 	}
 }
 
@@ -140,6 +147,9 @@ func findDirInParent(ctx context.Context, store object.ObjectStorage, key string
 				}
 				last = got
 			}
+			if !hasMore {
+				return nil, os.ErrNotExist
+			}
 			if last <= marker && (next == "" || next == token) {
 				return nil, listStalled(parent)
 			}
@@ -150,9 +160,6 @@ func findDirInParent(ctx context.Context, store object.ObjectStorage, key string
 				token = next
 			} else {
 				token = ""
-			}
-			if !hasMore {
-				return nil, os.ErrNotExist
 			}
 			continue
 		}
@@ -182,9 +189,9 @@ func findDirInParent(ctx context.Context, store object.ObjectStorage, key string
 
 // listedStart finds key without assuming every backend returns it from List(key).
 // Filesystem stores answer with one stat. Delimiter listings that are unsupported
-// fall back to a flat list before Head. Directory keys missing from their own
-// listing are resolved from the parent.
-func listedStart(ctx context.Context, store object.ObjectStorage, key string, followLink bool) (object.Object, error) {
+// fall back to a flat list before Head. A parent listing may synthesize a
+// common prefix, so use it only when flat listing is unavailable.
+func listedStart(ctx context.Context, store object.ObjectStorage, key string, followLink, unordered bool) (object.Object, error) {
 	if lu, ok := object.As[object.KeyLookup](store); ok {
 		obj, err := lu.Lookup(ctx, key, followLink)
 		if err == nil || errors.Is(err, os.ErrNotExist) || errors.Is(err, syscall.ENOTDIR) {
@@ -194,22 +201,59 @@ func listedStart(ctx context.Context, store object.ObjectStorage, key string, fo
 			return nil, err
 		}
 	}
-	obj, err := findListedKey(ctx, store, key, "/", followLink)
-	if errors.Is(err, utils.ErrNotSUP) {
-		obj, err = findListedKey(ctx, store, key, "", followLink)
+	obj, err := findListedKey(ctx, store, key, key, "/", followLink, unordered)
+	missingDir := errors.Is(err, os.ErrNotExist) && strings.HasSuffix(key, "/")
+	if unordered && missingDir {
+		// Avoid scanning an unordered subtree to confirm a missing marker.
+		if exact, headErr := store.Head(ctx, key); headErr == nil || errors.Is(headErr, os.ErrNotExist) {
+			return exact, headErr
+		}
 	}
-	if err == nil {
-		return obj, nil
+	if missingDir || errors.Is(err, utils.ErrNotSUP) {
+		obj, err = findListedKey(ctx, store, key, key, "", followLink, unordered)
 	}
-	if errors.Is(err, os.ErrNotExist) && strings.HasSuffix(key, "/") {
+	if missingDir && errors.Is(err, utils.ErrNotSUP) {
+		if unordered {
+			return findListedKey(ctx, store, parentPrefix(key), key, "/", followLink, true)
+		}
 		return findDirInParent(ctx, store, key, followLink)
 	}
-	return nil, err
+	if errors.Is(err, utils.ErrNotSUP) || errors.Is(err, os.ErrPermission) {
+		probeCtx, cancel := context.WithCancel(ctx)
+		defer cancel()
+		ch, streamErr := store.ListAll(probeCtx, key, "", followLink)
+		if streamErr != nil {
+			if errors.Is(streamErr, utils.ErrNotSUP) {
+				return nil, err
+			}
+			return nil, streamErr
+		}
+		defer drain(ch)
+		for {
+			o, e := nextObj(probeCtx, ch)
+			if e != nil {
+				return nil, e
+			}
+			if o == nil {
+				return nil, os.ErrNotExist
+			}
+			if o.Key() == key {
+				return o, nil
+			}
+			if !unordered {
+				return nil, os.ErrNotExist
+			}
+		}
+	}
+	return obj, err
 }
 
-func startObject(ctx context.Context, store object.ObjectStorage, key string, followLink bool) (object.Object, error) {
+func startObject(ctx context.Context, store object.ObjectStorage, key string, followLink, unordered bool) (object.Object, error) {
 	dir := strings.HasSuffix(key, "/")
-	obj, err := listedStart(ctx, store, key, followLink)
+	if unordered {
+		ctx = object.WithUnorderedList(ctx)
+	}
+	obj, err := listedStart(ctx, store, key, followLink, unordered)
 	// Permission denied on List can still be a single visible key (Head),
 	// while a list-only bucket is handled above when List succeeds.
 	if errors.Is(err, utils.ErrNotSUP) || errors.Is(err, os.ErrPermission) {
@@ -238,7 +282,7 @@ func startObject(ctx context.Context, store object.ObjectStorage, key string, fo
 			return nil, nil
 		}
 		if err != nil {
-			return nil, fmt.Errorf("look up start key %q: %v", key, err)
+			return nil, fmt.Errorf("look up start key %q: %w", key, err)
 		}
 	} else if errors.Is(err, os.ErrNotExist) || errors.Is(err, syscall.ENOTDIR) {
 		if dir && !followLink {
@@ -250,7 +294,7 @@ func startObject(ctx context.Context, store object.ObjectStorage, key string, fo
 		}
 		return nil, nil
 	} else if err != nil {
-		return nil, fmt.Errorf("look up start key %q: %v", key, err)
+		return nil, fmt.Errorf("look up start key %q: %w", key, err)
 	}
 	if obj == nil {
 		return nil, nil
@@ -307,7 +351,7 @@ func listAll(ctx context.Context, store object.ObjectStorage, prefix, start, end
 
 	// List excludes the marker, but the user-specified start is inclusive.
 	if includeStart && start != "" && (end == "" || start <= end) && strings.HasPrefix(start, prefix) {
-		obj, err := startObject(ctx, store, start, followLink)
+		obj, err := startObject(ctx, store, start, followLink, sortDir != "")
 		if err != nil {
 			return nil, err
 		}
@@ -445,6 +489,12 @@ func listAll(ctx context.Context, store object.ObjectStorage, prefix, start, end
 				// cursor already stored in lastkey; if the token also stays
 				// put, another request would return the same page.
 				if len(objs) == 1 && (nextToken == "" || nextToken == prevToken) {
+					if hasMore && (end == "" || marker < end) {
+						select {
+						case out <- nil:
+						case <-ctx.Done():
+						}
+					}
 					break END
 				}
 				objs = objs[1:]

@@ -378,7 +378,7 @@ func Sync(ctx context.Context, src, dst object.ObjectStorage, config *Config) er
 		}
 	}
 
-	syncExitFunc := func() error {
+	syncExitFunc := func(listErr error) error {
 		if config.Manager == "" {
 			val := atomic.LoadInt64(&ignoreFiles)
 			if val > 0 {
@@ -408,6 +408,10 @@ func Sync(ctx context.Context, src, dst object.ObjectStorage, config *Config) er
 			}
 			logger.Info(msg)
 
+			if listErr != nil {
+				persistCancelCheckpoint(config, checkpointMgr)
+				return listErr
+			}
 			if ctx.Err() != nil {
 				persistCancelCheckpoint(config, checkpointMgr)
 				return ctx.Err()
@@ -466,7 +470,7 @@ func Sync(ctx context.Context, src, dst object.ObjectStorage, config *Config) er
 				for {
 					if failed.Current() >= config.MaxFailure {
 						logger.Infof("the maximum error limit of %d was reached, stop now", config.MaxFailure)
-						_ = syncExitFunc()
+						_ = syncExitFunc(nil)
 						os.Exit(1)
 					}
 					time.Sleep(time.Millisecond * 100)
@@ -537,10 +541,8 @@ func Sync(ctx context.Context, src, dst object.ObjectStorage, config *Config) er
 			err = startProducer(ctx, tasks, src, dst, "", config.ListDepth, config, checkpointMgr)
 		}
 		if err != nil && ctx.Err() == nil {
-			// A later page can fail while workers are still copying earlier keys.
-			// Stop and join them before returning the listing error.
+			// Close the queue and let workers finish the keys already compared.
 			listErr = err
-			cancel()
 		}
 		close(tasks)
 	} else {
@@ -577,7 +579,7 @@ func Sync(ctx context.Context, src, dst object.ObjectStorage, config *Config) er
 	if stopManager != nil {
 		stopManager()
 	}
-	if len(config.Workers) > 0 && checkpointMgr != nil && !config.Dry && ctx.Err() == nil {
+	if listErr == nil && len(config.Workers) > 0 && checkpointMgr != nil && !config.Dry && ctx.Err() == nil {
 		retryUnfinished(ctx, src, dst, config, checkpointMgr, resumedHandled)
 	}
 
@@ -585,7 +587,7 @@ func Sync(ctx context.Context, src, dst object.ObjectStorage, config *Config) er
 		checkpointMgr.Stop()
 	}
 
-	if config.Manager == "" && ctx.Err() == nil {
+	if listErr == nil && config.Manager == "" && ctx.Err() == nil {
 		delayDelFunc := func(storage object.ObjectStorage, keys []string) {
 			if len(keys) > 0 {
 				logger.Infof("delete %d dirs from %s", len(keys), storage)
@@ -614,11 +616,7 @@ func Sync(ctx context.Context, src, dst object.ObjectStorage, config *Config) er
 		}
 		delWg.Wait()
 	}
-	err := syncExitFunc()
-	if listErr != nil {
-		return listErr
-	}
-	return err
+	return syncExitFunc(listErr)
 }
 
 // persistCancelCheckpoint saves resume state on cancel. A dry run must not

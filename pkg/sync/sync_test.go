@@ -394,6 +394,162 @@ func TestSyncKeyRangeEndDirectory(t *testing.T) {
 	}
 }
 
+type boundedEndStore struct{ object.ObjectStorage }
+
+func (s boundedEndStore) List(ctx context.Context, prefix, marker, token, delimiter string, limit int64, follow bool) ([]object.Object, bool, string, error) {
+	if delimiter != "/" || (prefix != "" && prefix != "dir/") {
+		return nil, false, "", fmt.Errorf("listed excluded children under %q", prefix)
+	}
+	return s.ObjectStorage.List(ctx, prefix, marker, token, delimiter, limit, follow)
+}
+
+func TestSyncKeyRangeUnorderedEndDirectory(t *testing.T) {
+	store := boundedEndStore{newUnorderedStore(t, []string{"dir/", "dir/a", "dir/b", "dir/c", "dir/nested/file"})}
+	ch, err := listAll(ctx, store, "dir/", "a", "dir/", true, true, t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := collectKeys(t, ch); !reflect.DeepEqual(got, []string{"dir/"}) {
+		t.Fatalf("endpoint listing = %q", got)
+	}
+	dst, _ := object.CreateStorage("mem", "destination", "", "", "")
+	putObjects(t, dst, "dir/")
+	cfg := newTestConfig()
+	cfg.Start, cfg.End = "a", "dir/"
+	cfg.Dirs, cfg.DeleteDst, cfg.EnableCheckpoint = true, true, false
+	cfg.ExternalSortDir = t.TempDir()
+	if err := Sync(ctx, store, dst, cfg); err != nil {
+		t.Fatal(err)
+	}
+	assertDstHasKeys(t, dst, "dir/")
+}
+
+func TestSyncKeyRangeSyntheticDirectory(t *testing.T) {
+	src, _ := object.CreateStorage("mem", "synthetic", "", "", "")
+	dst, _ := object.CreateStorage("mem", "marker", "", "", "")
+	putObjects(t, src, "dir/file")
+	putObjects(t, dst, "dir/")
+	cfg := newTestConfig()
+	cfg.Start, cfg.End, cfg.Dirs = "dir/", "dir/", true
+	cfg.ForceUpdate = true
+	cfg.ListThreads, cfg.EnableCheckpoint = 1, false
+	if err := Sync(ctx, src, dst, cfg); err != nil {
+		t.Fatal(err)
+	}
+	marker, err := dst.Head(ctx, "dir/")
+	if err != nil || marker.Size() != int64(len("dir/")) {
+		t.Fatalf("destination marker = %+v, %v", marker, err)
+	}
+}
+
+type finalMarkerStore struct {
+	object.ObjectStorage
+	more bool
+}
+
+func (s finalMarkerStore) List(_ context.Context, prefix, marker, token, delimiter string, limit int64, follow bool) ([]object.Object, bool, string, error) {
+	return []object.Object{&obj{key: "dir"}}, s.more, "", nil
+}
+
+func TestSyncKeyRangeMarkerEOF(t *testing.T) {
+	base, _ := object.CreateStorage("mem", "marker", "", "", "")
+	if _, err := findDirInParent(ctx, finalMarkerStore{base, false}, "dir/", true); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("parent lookup = %v, want absent", err)
+	}
+}
+
+func TestSyncKeyRangeFlatMarkerStall(t *testing.T) {
+	base, _ := object.CreateStorage("mem", "marker", "", "", "")
+	for _, end := range []string{"dir", "z", ""} {
+		ch, err := listAll(ctx, finalMarkerStore{base, true}, "", "", end, true, false, "")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if first, err := nextObj(ctx, ch); err != nil || first == nil || first.Key() != "dir" {
+			t.Fatalf("first entry = %v, %v", first, err)
+		}
+		_, err = nextObj(ctx, ch)
+		if (end == "dir" && err != nil) || (end != "dir" && !errors.Is(err, errListFailed)) {
+			t.Errorf("end %q: %v", end, err)
+		}
+	}
+	dst, _ := object.CreateStorage("mem", "dst", "", "", "")
+	putObjects(t, base, "dir")
+	putObjects(t, dst, "dir", "later")
+	cfg := newTestConfig()
+	cfg.End, cfg.ListThreads, cfg.DeleteDst, cfg.EnableCheckpoint = "z", 1, true, false
+	if err := Sync(ctx, finalMarkerStore{base, true}, dst, cfg); !errors.Is(err, errListFailed) {
+		t.Fatalf("stalled sync: %v", err)
+	}
+	assertDstHasKeys(t, dst, "later")
+}
+
+func TestSyncKeyRangePermissionChain(t *testing.T) {
+	base, _ := object.CreateStorage("mem", "denied", "", "", "")
+	store := rangeLinkStore{ObjectStorage: base, listErr: os.ErrPermission, headErr: os.ErrPermission}
+	if _, err := startObject(ctx, store, "dir/", true, false); !errors.Is(err, os.ErrPermission) {
+		t.Errorf("start lookup: %v", err)
+	}
+	if _, err := listStartLink(ctx, store, "link"); !errors.Is(err, os.ErrPermission) {
+		t.Errorf("link lookup: %v", err)
+	}
+	dst, _ := object.CreateStorage("mem", "dst", "", "", "")
+	putObjects(t, dst, "dir/file")
+	cfg := newTestConfig()
+	cfg.Start, cfg.End, cfg.ListThreads = "dir/", "z", 1
+	cfg.DeleteDst, cfg.EnableCheckpoint = true, false
+	if err := Sync(ctx, store, dst, cfg); err == nil || !skipDeleteDst.Load() {
+		t.Fatalf("source permission error did not suppress deletes: %v", err)
+	}
+	assertDstHasKeys(t, dst, "dir/file")
+}
+
+type streamStartStore struct {
+	object.ObjectStorage
+	first   object.Object
+	drained chan struct{}
+}
+
+func (s streamStartStore) List(context.Context, string, string, string, string, int64, bool) ([]object.Object, bool, string, error) {
+	return nil, false, "", utils.ErrNotSUP
+}
+
+func (s streamStartStore) Head(context.Context, string) (object.Object, error) {
+	return nil, os.ErrPermission
+}
+
+func (s streamStartStore) ListAll(ctx context.Context, prefix, marker string, follow bool) (<-chan object.Object, error) {
+	ch := make(chan object.Object, 1)
+	ch <- s.first
+	go func() {
+		defer close(s.drained)
+		defer close(ch)
+		<-ctx.Done()
+		ch <- &obj{key: prefix + "1"}
+		ch <- &obj{key: prefix + "2"}
+	}()
+	return ch, nil
+}
+
+func TestSyncKeyRangeListAllStart(t *testing.T) {
+	for _, first := range []object.Object{&obj{key: "a"}, &obj{key: "aa"}, nil} {
+		store := streamStartStore{first: first, drained: make(chan struct{})}
+		got, err := startObject(t.Context(), store, "a", true, false)
+		if first == nil {
+			if !errors.Is(err, errListFailed) {
+				t.Fatalf("listing sentinel: %v", err)
+			}
+		} else if err != nil || (first.Key() == "a" && got != first) || (first.Key() != "a" && got != nil) {
+			t.Fatalf("first %v: got %v, %v", first, got, err)
+		}
+		select {
+		case <-store.drained:
+		case <-time.After(3 * time.Second):
+			t.Fatal("probe did not cancel and drain ListAll")
+		}
+	}
+}
+
 type rangeErrorStore struct {
 	object.ObjectStorage
 	headErr, pageErr error
@@ -476,6 +632,63 @@ func TestSyncKeyRangeListWithoutHead(t *testing.T) {
 				t.Fatalf("listing called Head %d times", dst.heads.Load())
 			}
 		})
+	}
+}
+
+type slowPrefixCopyStore struct {
+	object.ObjectStorage
+	started, listingFailed chan struct{}
+}
+
+func (s slowPrefixCopyStore) List(ctx context.Context, prefix, marker, token, delimiter string, limit int64, follow bool) ([]object.Object, bool, string, error) {
+	if prefix == "bad/" && delimiter == "/" {
+		select {
+		case <-s.started:
+		case <-ctx.Done():
+			return nil, false, "", ctx.Err()
+		}
+		close(s.listingFailed)
+		return nil, false, "", errors.New("bad prefix")
+	}
+	return s.ObjectStorage.List(ctx, prefix, marker, token, delimiter, limit, follow)
+}
+
+func (s slowPrefixCopyStore) Get(ctx context.Context, key string, off, limit int64, getters ...object.AttrGetter) (io.ReadCloser, error) {
+	if key == "good/a" {
+		close(s.started)
+		<-s.listingFailed
+		// Keep the single worker busy while the producer closes the task queue.
+		time.Sleep(100 * time.Millisecond)
+	}
+	return s.ObjectStorage.Get(ctx, key, off, limit, getters...)
+}
+
+func TestSyncKeyRangeDrainAfterListingFailure(t *testing.T) {
+	src, _ := object.CreateStorage("mem", "src", "", "", "")
+	dst, _ := object.CreateStorage("mem", "dst", "", "", "")
+	putObjects(t, src, "good/a", "good/b", "good/c", "bad/x")
+	putObjects(t, dst, "extra/")
+	dstDelayDelMu.Lock()
+	saved := dstDelayDel
+	dstDelayDel = nil
+	dstDelayDelMu.Unlock()
+	t.Cleanup(func() { dstDelayDelMu.Lock(); dstDelayDel = saved; dstDelayDelMu.Unlock() })
+	store := slowPrefixCopyStore{src, make(chan struct{}), make(chan struct{})}
+	cfg := newTestConfig()
+	cfg.Threads, cfg.ListThreads, cfg.ListDepth = 1, 3, 2
+	cfg.DeleteDst, cfg.Dirs = true, true
+	listCtx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	if err := Sync(listCtx, store, dst, cfg); err == nil || !strings.Contains(err.Error(), "bad prefix") {
+		t.Fatalf("sync: %v", err)
+	}
+	assertDstHasKeys(t, dst, "good/a", "good/b", "good/c", "extra/")
+	ckpt, err := NewCheckpointManager(store, dst, cfg).Load()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !reflect.DeepEqual(ckpt.DstDelayDel, []string{"extra/"}) {
+		t.Fatalf("checkpoint pending deletes = %q", ckpt.DstDelayDel)
 	}
 }
 
@@ -615,7 +828,7 @@ func TestSyncKeyRangeLinkHead(t *testing.T) {
 		// List must not answer this probe. startObject has to consume Head,
 		// which returns the target key with the link flag still set.
 		store := rangeLinkStore{ObjectStorage: src, SupportSymlink: sl, head: target, listErr: utils.ErrNotSUP}
-		obj, err := startObject(ctx, store, "link", true)
+		obj, err := startObject(ctx, store, "link", true, false)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -631,17 +844,17 @@ func TestSyncKeyRangeLinkHead(t *testing.T) {
 			t.Fatal(err)
 		}
 		store := rangeLinkStore{ObjectStorage: src, SupportSymlink: sl, head: &obj{key: "alias/", isDir: true}}
-		if got, err := startObject(ctx, store, "alias/", false); err != nil || got != nil {
+		if got, err := startObject(ctx, store, "alias/", false, false); err != nil || got != nil {
 			t.Fatalf("no-follow listing should omit alias/, got %+v, %v", got, err)
 		}
 	})
 	t.Run("external link", func(t *testing.T) {
 		store := rangeLinkStore{ObjectStorage: src, SupportSymlink: sl, headErr: utils.ErrExtlink, listErr: utils.ErrNotSUP, listLink: true}
-		obj, err := startObject(ctx, store, "link", true)
+		obj, err := startObject(ctx, store, "link", true, false)
 		if err != nil || obj == nil || obj.Key() != "link" || !obj.IsSymlink() {
 			t.Fatalf("expected unresolved link, got %+v, %v", obj, err)
 		}
-		if _, err := startObject(ctx, store, "data", true); err == nil {
+		if _, err := startObject(ctx, store, "data", true, false); err == nil {
 			t.Fatal("expected Head error when Readlink fails")
 		}
 	})
@@ -789,21 +1002,21 @@ func TestStartKeyExactLookupSkipsDirectoryScan(t *testing.T) {
 		}
 	}
 	wrapped := &listCounter{ObjectStorage: src, unwrap: true}
-	obj, err := startObject(ctx, wrapped, "keep", true)
+	obj, err := startObject(ctx, wrapped, "keep", true, false)
 	if err != nil || obj == nil || obj.Key() != "keep" {
 		t.Fatalf("lookup keep: %+v %v", obj, err)
 	}
 	if wrapped.lists.Load() != 0 {
 		t.Fatalf("filesystem start lookup listed the directory %d times", wrapped.lists.Load())
 	}
-	if obj, err := startObject(ctx, wrapped, "missing", true); err != nil || obj != nil {
+	if obj, err := startObject(ctx, wrapped, "missing", true, false); err != nil || obj != nil {
 		t.Fatalf("missing key: %+v %v", obj, err)
 	}
 	if wrapped.lists.Load() != 0 {
 		t.Fatalf("missing filesystem key listed the directory %d times", wrapped.lists.Load())
 	}
 	plain := &listCounter{ObjectStorage: src}
-	if obj, err := startObject(ctx, plain, "keep", true); err != nil || obj == nil || obj.Key() != "keep" {
+	if obj, err := startObject(ctx, plain, "keep", true, false); err != nil || obj == nil || obj.Key() != "keep" {
 		t.Fatalf("list-only lookup: %+v %v", obj, err)
 	}
 	if plain.lists.Load() == 0 {
@@ -817,7 +1030,7 @@ func TestSyncDanglingLinkKeepsLargerDestination(t *testing.T) {
 	if err := src.(object.SupportSymlink).Symlink("missing", "link"); err != nil {
 		t.Fatal(err)
 	}
-	obj, err := startObject(ctx, src, "link", true)
+	obj, err := startObject(ctx, src, "link", true, false)
 	if err != nil || obj == nil || !obj.IsSymlink() || obj.Key() != "link" {
 		t.Fatalf("dangling link = %+v, %v", obj, err)
 	}
@@ -2762,7 +2975,7 @@ func TestB2ParentProbeAdvancesPastMarker(t *testing.T) {
 	base, _ := object.CreateStorage("mem", "b2-src", "", "", "")
 	putObjects(t, base, "dir", "dir/a")
 	src := &b2MarkerStore{ObjectStorage: base, keys: []string{"dir", "dir/a"}}
-	obj, err := startObject(ctx, src, "dir/", true)
+	obj, err := startObject(ctx, src, "dir/", true, false)
 	if err != nil {
 		t.Fatalf("lookup start dir/: %v", err)
 	}

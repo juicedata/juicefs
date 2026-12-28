@@ -123,12 +123,12 @@ func onPermissionError(ctx context.Context) func() {
 // dirContainsEnd reports whether end falls strictly inside directory e.
 // An inclusive sync end of "dir/" is passed as "dir/\x00", which is inside
 // that directory; every later sibling sorts after all of its keys.
-func dirContainsEnd(end string, e Object) bool {
+func dirContainsEnd(parent, end string, e Object) bool {
 	if e == nil || end == "" || !e.IsDir() {
 		return false
 	}
 	key := e.Key()
-	return key != "" && strings.HasSuffix(key, "/") && strings.HasPrefix(end, key) && len(end) > len(key)
+	return key != parent && strings.HasSuffix(key, "/") && strings.HasPrefix(end, key) && len(end) > len(key)
 }
 
 func ListAllWithDelimiter(ctx context.Context, store ObjectStorage, prefix, start, end string, followLink bool) (<-chan Object, error) {
@@ -260,7 +260,7 @@ func ListAllWithDelimiter(ctx context.Context, store ObjectStorage, prefix, star
 				}
 				// The last directory on this page already covers end, so the
 				// next sibling page is past the range and must not be fetched.
-				if end != "" && startAfter >= end || dirContainsEnd(end, last) {
+				if end != "" && startAfter >= end || dirContainsEnd(key, end, last) {
 					break
 				}
 				more, t.hasMore, t.nextToken, t.err = listPage(key, startAfter, t.nextToken, 1e9)
@@ -277,6 +277,10 @@ func ListAllWithDelimiter(ctx context.Context, store ObjectStorage, prefix, star
 			t.ready = false
 			t.cond.Signal()
 			children := t.entries
+			// An inclusive backend can repeat the directory already emitted above.
+			for len(children) > 0 && children[0].Key() == key {
+				children = children[1:]
+			}
 			t.reset()
 			t.Unlock()
 
@@ -299,7 +303,7 @@ func ListAllWithDelimiter(ctx context.Context, store ObjectStorage, prefix, star
 				last = entries[len(entries)-1]
 				marker = last.Key()
 			}
-			if !more || ctx.Err() != nil || end != "" && marker >= end || dirContainsEnd(end, last) {
+			if !more || ctx.Err() != nil || end != "" && marker >= end || dirContainsEnd(prefix, end, last) {
 				return
 			}
 			entries, more, token, err = listPage(prefix, marker, token, 1e9)
