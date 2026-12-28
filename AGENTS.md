@@ -1,5 +1,8 @@
 # AGENTS.md
 
+Read and follow [CONTRIBUTING.md](CONTRIBUTING.md) before working on issues
+or pull requests.
+
 JuiceFS is a POSIX-compatible distributed file system written in Go
 (`module github.com/juicedata/juicefs`). A client coordinates a **metadata engine**
 and **object storage**, exposing POSIX (FUSE) and an S3 gateway, plus Java/Hadoop
