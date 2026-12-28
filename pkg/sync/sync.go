@@ -209,8 +209,8 @@ func try(n int, f func() error) (err error) {
 
 // Sync syncs all the keys between to object storage
 func Sync(ctx context.Context, src, dst object.ObjectStorage, config *Config) error {
-	ctx, cancel := context.WithCancel(ctx)
-	defer cancel()
+	ctx, cancel := context.WithCancelCause(ctx)
+	defer cancel(nil)
 	skipDeleteDst.Store(false)
 
 	var checkpointMgr *CheckpointManager
@@ -440,12 +440,37 @@ func Sync(ctx context.Context, src, dst object.ObjectStorage, config *Config) er
 				}
 			}
 		} else {
-			sendStats(config.Manager, workerUploads)
-			if ctx.Err() != nil {
-				return ctx.Err()
+			var err error
+			if !errors.Is(context.Cause(ctx), syscall.ECONNREFUSED) {
+				err = sendStats(config.Manager, workerUploads)
 			}
-			for len(srcDelayDel) > 0 {
-				sendStats(config.Manager, workerUploads)
+			if ctx.Err() != nil {
+				return context.Cause(ctx)
+			}
+			if errors.Is(err, syscall.ECONNREFUSED) {
+				return err
+			}
+			for {
+				srcDelayDelMu.Lock()
+				remaining := len(srcDelayDel)
+				srcDelayDelMu.Unlock()
+				if remaining == 0 {
+					break
+				}
+				if err != nil {
+					select {
+					case <-time.After(statsInterval):
+					case <-ctx.Done():
+						return context.Cause(ctx)
+					}
+				}
+				err = sendStats(config.Manager, workerUploads)
+				if ctx.Err() != nil {
+					return context.Cause(ctx)
+				}
+				if errors.Is(err, syscall.ECONNREFUSED) {
+					return err
+				}
 			}
 			logger.Infof("This worker process has already completed its tasks")
 		}
@@ -501,6 +526,7 @@ func Sync(ctx context.Context, src, dst object.ObjectStorage, config *Config) er
 	}
 
 	var stopManager func()
+	var stopStats func()
 	if config.Manager == "" {
 		if len(config.Workers) > 0 {
 			addr, stop, err := startManager(ctx, config, tasks, checkpointMgr)
@@ -535,20 +561,34 @@ func Sync(ctx context.Context, src, dst object.ObjectStorage, config *Config) er
 		wg.Go(func() {
 			fetchJobs(ctx, tasks, config, uploads)
 		})
-		go func() {
-			ticker := time.NewTicker(time.Second)
+		statsStop := make(chan struct{})
+		var statsWg sync.WaitGroup
+		statsWg.Go(func() {
+			ticker := time.NewTicker(statsInterval)
 			defer ticker.Stop()
 			for {
 				select {
 				case <-ticker.C:
-					sendStats(config.Manager, workerUploads)
+					if err := sendStats(config.Manager, workerUploads); errors.Is(err, syscall.ECONNREFUSED) {
+						cancel(err)
+						return
+					}
 				case <-ctx.Done():
+					return
+				case <-statsStop:
 					return
 				}
 			}
-		}()
+		})
+		stopStats = func() {
+			close(statsStop)
+			statsWg.Wait()
+		}
 	}
 	wg.Wait()
+	if stopStats != nil {
+		stopStats()
+	}
 
 	if stopManager != nil {
 		stopManager()

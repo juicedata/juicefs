@@ -107,7 +107,11 @@ func httpRequest(ctx context.Context, url string, body []byte) (ans []byte, err 
 	return io.ReadAll(resp.Body)
 }
 
-var sendStatMu sync.Mutex
+var (
+	sendStatMu    sync.Mutex
+	statsInterval = time.Second
+	statsTimeout  = 10 * time.Second
+)
 
 func getMultipartUploads(uploads *workerMultipartUploads) map[string]*multipartUploadState {
 	if uploads == nil {
@@ -176,7 +180,7 @@ func clearSentMultipartParts(workerUploads *workerMultipartUploads, uploads map[
 	}
 }
 
-func sendStats(addr string, multipartUploads *workerMultipartUploads) {
+func sendStats(addr string, multipartUploads *workerMultipartUploads) error {
 	sendStatMu.Lock()
 	defer sendStatMu.Unlock()
 	var r Stat
@@ -206,7 +210,9 @@ func sendStats(addr string, multipartUploads *workerMultipartUploads) {
 	}
 	r.MultipartUploads = getMultipartUploads(multipartUploads)
 	d, _ := json.Marshal(r)
-	ans, err := httpRequest(ctx, fmt.Sprintf("http://%s/stats", addr), d)
+	reqCtx, cancel := context.WithTimeout(context.Background(), statsTimeout)
+	defer cancel()
+	ans, err := httpRequest(reqCtx, fmt.Sprintf("http://%s/stats", addr), d)
 	if err != nil || string(ans) != "OK" {
 		srcDelayDelMu.Lock()
 		srcDelayDel = append(srcDelayDel, r.DelayDelDir...)
@@ -217,9 +223,13 @@ func sendStats(addr string, multipartUploads *workerMultipartUploads) {
 		completionMu.Unlock()
 		if errors.Is(err, syscall.ECONNREFUSED) {
 			logger.Errorf("the management process has been stopped, so the worker process now exits")
-			os.Exit(1)
+			return err
 		}
 		logger.Errorf("update stats: %s %s", string(ans), err)
+		if err != nil {
+			return err
+		}
+		return fmt.Errorf("update stats: %s", string(ans))
 	} else {
 		skipped.IncrInt64(-r.Skipped)
 		skippedBytes.IncrInt64(-r.SkippedBytes)
@@ -237,6 +247,7 @@ func sendStats(addr string, multipartUploads *workerMultipartUploads) {
 		}
 		clearSentMultipartParts(multipartUploads, r.MultipartUploads)
 	}
+	return nil
 }
 
 func startManager(ctx context.Context, config *Config, tasks <-chan object.Object, checkpointMgr *CheckpointManager) (string, func(), error) {
