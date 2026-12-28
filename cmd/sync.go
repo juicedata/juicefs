@@ -632,9 +632,6 @@ func doSync(c *cli.Context) error {
 		}
 	}
 	signal.Ignore(syscall.SIGPIPE)
-	if config.Manager != "" {
-		return sync.Sync(c.Context, src, dst, config)
-	}
 	ctx, cancel := context.WithCancel(c.Context)
 	defer cancel()
 
