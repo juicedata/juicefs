@@ -71,8 +71,6 @@ The volume has been destroyed! You may need to delete cache directory manually.
 
 在销毁文件系统时，客户端会发出确认提示，请务必仔细核对文件系统信息，确认无误后输入 `y` 确认。
 
-如果在删除过程中因错误而中断了对象列举，`destroy` 会报错退出并保留文件系统的元数据。保留元数据不会恢复已删除的对象。解决列举对象时遇到的问题后，使用相同的元数据引擎 URL 和 UUID 再次运行 `destroy`，即可继续清理。
-
 ## 常见错误
 
 ```shell
