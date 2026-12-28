@@ -569,12 +569,15 @@ func Sync(ctx context.Context, src, dst object.ObjectStorage, config *Config) er
 			for {
 				select {
 				case <-ticker.C:
+					select {
+					case <-statsStop:
+						return
+					default:
+					}
 					if err := sendStats(config.Manager, workerUploads); errors.Is(err, syscall.ECONNREFUSED) {
 						cancel(err)
 						return
 					}
-				case <-ctx.Done():
-					return
 				case <-statsStop:
 					return
 				}
