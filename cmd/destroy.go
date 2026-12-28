@@ -220,7 +220,10 @@ func destroy(ctx *cli.Context) error {
 			logger.Errorf("%d objects are failed to delete, please do it manually.", failed)
 		}
 		if listFailed {
-			return fmt.Errorf("failed to list all objects in %s, cleanup is incomplete and volume metadata was preserved", blob)
+			if !ctx.Bool("force") {
+				return fmt.Errorf("failed to list all objects in %s, cleanup is incomplete and volume metadata was preserved; retry with \"--force\" to force destroy", blob)
+			}
+			logger.Warnf("failed to list all objects in %s, cleanup is incomplete; continuing with --force", blob)
 		}
 	}
 
