@@ -1812,7 +1812,7 @@ func TestSyncCancel(t *testing.T) {
 		t.Cleanup(func() { concurrent = oldConcurrent })
 
 		mem, _ := object.CreateStorage("mem", "", "", "", "")
-		putObjects(t, mem, "k")
+		putObjects(t, mem, "k", "k0")
 		src := &zeroStore{mem}
 		dstBase, _ := object.CreateStorage("mem", "", "", "", "")
 		dst := &multipartHookStore{ObjectStorage: dstBase}
@@ -1834,6 +1834,17 @@ func TestSyncCancel(t *testing.T) {
 			if uploads.FindMultipartUpload("k", size, mtime) == nil {
 				t.Fatalf("round %d: expected multipart upload kept for resume", round)
 			}
+		}
+
+		// cancelled before any part completes: abort and don't keep an empty upload
+		cancelledCtx, cancel := context.WithCancel(context.Background())
+		cancel()
+		dst0 := &multipartHookStore{ObjectStorage: dstBase}
+		if _, err := copyData(cancelledCtx, src, dst0, "k0", size, mtime, false, uploads); !errors.Is(err, context.Canceled) {
+			t.Fatalf("expected context.Canceled, got %v", err)
+		}
+		if dst0.aborts.Load() != 1 || uploads.FindMultipartUpload("k0", size, mtime) != nil {
+			t.Fatalf("expected zero-part upload aborted and cleared, aborts=%d", dst0.aborts.Load())
 		}
 	})
 

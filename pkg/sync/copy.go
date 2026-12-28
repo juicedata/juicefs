@@ -24,6 +24,7 @@ import (
 	"hash/crc32"
 	"io"
 	"os"
+	"slices"
 	"strings"
 	"time"
 
@@ -332,6 +333,9 @@ func doCopyMultiple(stopCtx context.Context, src, dst object.ObjectStorage, key 
 	if err != nil {
 		if uploads == nil {
 			dst.AbortUpload(ctx, key, upload.UploadID)
+		} else if !slices.ContainsFunc(parts, func(p *object.Part) bool { return p != nil }) {
+			dst.AbortUpload(ctx, key, upload.UploadID)
+			uploads.FinishMultipartUpload(key)
 		} else if _, e := src.Head(ctx, key); os.IsNotExist(e) {
 			dst.AbortUpload(ctx, key, upload.UploadID)
 			uploads.FinishMultipartUpload(key)
