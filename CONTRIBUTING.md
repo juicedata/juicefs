@@ -26,7 +26,10 @@
 - Use `go fmt` to format your code before committing. You can find information in editor support for Go tools in ["IDEs and Plugins for Go"](https://github.com/golang/go/wiki/IDEsAndTextEditorPlugins).
 - Write self-explanatory code. Use concise comments to explain non-obvious decisions.
 - Every new source file must begin with a license header. For Go files, use the Apache 2.0 header in [`main.go`](main.go).
-- Install [pre-commit](https://pre-commit.com) and use it to set up a pre-commit hook for static analysis. Just run `pre-commit install` in the root of the repo.
+- Install [pre-commit](https://pre-commit.com) and run `pre-commit install`
+  in the repository root.
+- We use [golangci-lint](https://golangci-lint.run) for static analysis.
+  See [`.golangci.yml`](.golangci.yml) for configuration.
 
 ## Sign the CLA
 

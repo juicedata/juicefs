@@ -68,11 +68,6 @@ make test.fdb                # FoundationDB tests (-tags fdb)
 | `cmd/**`           | `make test.cmd`                                                   |
 | any other `pkg/**` | `make test.pkg`                                                   |
 
-## Lint
-
-`golangci-lint` is configured in `.golangci.yml`. The pre-commit hook uses
-v1.52.2 (`.pre-commit-config.yaml`) and CI uses v2.6 (`.github/workflows/verify.yml`).
-
 ## Version compatibility
 
 - Keep metadata and dump/load formats backward compatible and, if mixing client
