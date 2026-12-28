@@ -149,6 +149,13 @@ func ListAllWithDelimiter(ctx context.Context, store ObjectStorage, prefix, star
 		}
 		return objs, more, next, err
 	}
+	// A continuation can include the last entry of the previous page.
+	dropMarker := func(entries []Object, marker string) []Object {
+		if len(entries) > 0 && entries[0].Key() == marker {
+			return entries[1:]
+		}
+		return entries
+	}
 	entries, more, token, err := listPage(prefix, marker, "", 1e9)
 	if err != nil {
 		if !errors.Is(err, os.ErrPermission) {
@@ -272,7 +279,7 @@ func ListAllWithDelimiter(ctx context.Context, store ObjectStorage, prefix, star
 					}
 					return err
 				}
-				t.entries = append(t.entries, more...)
+				t.entries = append(t.entries, dropMarker(more, startAfter)...)
 			}
 			t.ready = false
 			t.cond.Signal()
@@ -294,11 +301,11 @@ func ListAllWithDelimiter(ctx context.Context, store ObjectStorage, prefix, star
 
 	go func() {
 		defer close(listed)
+		var last Object
 		for err == nil {
 			if err = walk(prefix, entries); err != nil {
 				break
 			}
-			var last Object
 			if len(entries) > 0 {
 				last = entries[len(entries)-1]
 				marker = last.Key()
@@ -307,6 +314,9 @@ func ListAllWithDelimiter(ctx context.Context, store ObjectStorage, prefix, star
 				return
 			}
 			entries, more, token, err = listPage(prefix, marker, token, 1e9)
+			if last != nil {
+				entries = dropMarker(entries, marker)
+			}
 		}
 		select {
 		case listed <- nil:

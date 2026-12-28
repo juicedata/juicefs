@@ -484,6 +484,68 @@ func TestSyncKeyRangeFlatMarkerStall(t *testing.T) {
 	assertDstHasKeys(t, dst, "later")
 }
 
+type flatListPage struct {
+	keys []string
+	more bool
+	next string
+}
+
+type flatPageStore struct {
+	object.ObjectStorage
+	pages []flatListPage
+}
+
+func (s *flatPageStore) List(_ context.Context, prefix, marker, token, delimiter string, limit int64, follow bool) ([]object.Object, bool, string, error) {
+	if len(s.pages) == 0 {
+		// EOF makes an unexpected retry observable without hanging the test.
+		return nil, false, "", nil
+	}
+	page := s.pages[0]
+	s.pages = s.pages[1:]
+	var objs []object.Object
+	for _, key := range page.keys {
+		// Azure applies the marker to the contents of each service page.
+		if key > marker {
+			objs = append(objs, &obj{key: key})
+		}
+	}
+	return objs, page.more, page.next, nil
+}
+
+func TestSyncKeyRangeFlatEmptyPageBound(t *testing.T) {
+	base, _ := object.CreateStorage("mem", "flat", "", "", "")
+	store := &flatPageStore{base, []flatListPage{
+		{[]string{"a"}, true, "next"},
+		{[]string{"b", "z"}, false, ""},
+	}}
+	ch, err := listAll(t.Context(), store, "", "m", "z", false, false, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := collectKeys(t, ch); !reflect.DeepEqual(got, []string{"z"}) {
+		t.Fatalf("keys after m = %q, want [z]", got)
+	}
+}
+
+func TestSyncKeyRangeFlatEmptyPageStall(t *testing.T) {
+	base, _ := object.CreateStorage("mem", "flat", "", "", "")
+	for name, pages := range map[string][]flatListPage{
+		"first":     {{more: true}},
+		"unchanged": {{more: true, next: "next"}, {more: true, next: "next"}},
+		"empty":     {{more: true, next: "next"}, {more: true}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			ch, err := listAll(t.Context(), &flatPageStore{base, pages}, "", "m", "z", false, false, "")
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, err := nextObj(t.Context(), ch); !errors.Is(err, errListFailed) {
+				t.Fatalf("empty stalled page = %v, want listing failure", err)
+			}
+		})
+	}
+}
+
 func TestSyncKeyRangePermissionChain(t *testing.T) {
 	base, _ := object.CreateStorage("mem", "denied", "", "", "")
 	store := rangeLinkStore{ObjectStorage: base, listErr: os.ErrPermission, headErr: os.ErrPermission}

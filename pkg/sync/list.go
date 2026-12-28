@@ -188,7 +188,7 @@ func findDirInParent(ctx context.Context, store object.ObjectStorage, key string
 }
 
 // listedStart finds key without assuming every backend returns it from List(key).
-// Filesystem stores answer with one stat. Delimiter listings that are unsupported
+// Filesystem stores can stat the path directly. Delimiter listings that are unsupported
 // fall back to a flat list before Head. A parent listing may synthesize a
 // common prefix, so use it only when flat listing is unavailable.
 func listedStart(ctx context.Context, store object.ObjectStorage, key string, followLink, unordered bool) (object.Object, error) {
@@ -418,6 +418,7 @@ func listAll(ctx context.Context, store object.ObjectStorage, prefix, start, end
 	go func() {
 		defer close(out)
 		lastkey := ""
+		var requestToken string
 		first := true
 	END:
 		for {
@@ -451,22 +452,31 @@ func listAll(ctx context.Context, store object.ObjectStorage, prefix, start, end
 				}
 				first = false
 			}
-			if !hasMore || ctx.Err() != nil {
+			if !hasMore || ctx.Err() != nil || !first && end != "" && lastkey >= end {
+				break
+			}
+			if len(objs) == 0 && (nextToken == "" || nextToken == requestToken) {
+				logger.Errorf("Listing %s at marker %q did not advance", store, marker)
+				select {
+				case out <- nil:
+				case <-ctx.Done():
+				}
 				break
 			}
 
-			marker = lastkey
+			// A filtered page can advance only the token. Keep its lower bound.
+			marker = max(marker, lastkey)
+			requestToken = nextToken
 			startTime = time.Now()
 			logger.Debugf("Continue listing objects from %s marker %q", store, marker)
-			var nextToken2 string
-			objs, hasMore, nextToken2, err = store.List(ctx, prefix, marker, nextToken, "", maxResults, followLink)
+			objs, hasMore, nextToken, err = store.List(ctx, prefix, marker, requestToken, "", maxResults, followLink)
 			count := 0
 			for err != nil && count < 3 && ctx.Err() == nil {
 				logger.Warnf("Fail to list: %s, retry again", err.Error())
 				// slow down
 				time.Sleep(time.Millisecond * 100)
 
-				objs, hasMore, nextToken2, err = store.List(ctx, prefix, marker, nextToken, "", maxResults, followLink)
+				objs, hasMore, nextToken, err = store.List(ctx, prefix, marker, requestToken, "", maxResults, followLink)
 				count++
 			}
 			logger.Debugf("Found %d object from %s in %s", len(objs), store, time.Since(startTime))
@@ -482,21 +492,7 @@ func listAll(ctx context.Context, store object.ObjectStorage, prefix, start, end
 				logger.Errorf("Fail to list after %s: %s", marker, err.Error())
 				break
 			}
-			prevToken := nextToken
-			nextToken = nextToken2
-			if len(objs) > 0 && objs[0].Key() == marker {
-				// Drop a repeated marker. A page of only that key keeps the
-				// cursor already stored in lastkey; if the token also stays
-				// put, another request would return the same page.
-				if len(objs) == 1 && (nextToken == "" || nextToken == prevToken) {
-					if hasMore && (end == "" || marker < end) {
-						select {
-						case out <- nil:
-						case <-ctx.Done():
-						}
-					}
-					break END
-				}
+			if !first && len(objs) > 0 && objs[0].Key() == marker {
 				objs = objs[1:]
 			}
 		}

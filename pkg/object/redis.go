@@ -73,6 +73,8 @@ func (r *redisStore) Delete(ctx context.Context, key string, getters ...AttrGett
 	return r.rdb.Del(ctx, key).Err()
 }
 
+var redisGlobEscaper = strings.NewReplacer(`\`, `\\`, `*`, `\*`, `?`, `\?`, `[`, `\[`)
+
 func (t *redisStore) ListAll(ctx context.Context, prefix, marker string, followLink bool) (<-chan Object, error) {
 	var scanCli []redis.UniversalClient
 	var m sync.Mutex
@@ -93,10 +95,11 @@ func (t *redisStore) ListAll(ctx context.Context, prefix, marker string, followL
 	var objs = make(chan Object, batch)
 	var keyList []string
 	var cursor uint64
+	pattern := redisGlobEscaper.Replace(prefix) + "*"
 	for _, mCli := range scanCli {
 		for {
 			// FIXME: this will be really slow for many objects
-			keys, c, err := mCli.Scan(ctx, cursor, prefix+"*", int64(batch)).Result()
+			keys, c, err := mCli.Scan(ctx, cursor, pattern, int64(batch)).Result()
 			if err != nil {
 				logger.Warnf("redis scan error, coursor %d: %s", cursor, err)
 				return nil, err

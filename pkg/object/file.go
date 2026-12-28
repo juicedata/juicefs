@@ -135,6 +135,26 @@ func (d *filestore) Lookup(_ context.Context, key string, follow bool) (Object, 
 	if err != nil {
 		return nil, err
 	}
+	if !follow {
+		// Lstat only preserves the final link. Check each directory below
+		// the configured root (or its parent for a filename prefix) first.
+		dir := filepath.Dir(d.root)
+		rel, err := filepath.Rel(dir, p)
+		if err != nil {
+			return nil, err
+		}
+		parts := strings.Split(filepath.ToSlash(rel), "/")
+		for _, part := range parts[:len(parts)-1] {
+			dir = filepath.Join(dir, part)
+			info, err := os.Lstat(dir)
+			if err != nil {
+				return nil, err
+			}
+			if info.Mode()&os.ModeSymlink != 0 {
+				return nil, os.ErrNotExist
+			}
+		}
+	}
 	fi, err := os.Lstat(p)
 	if err != nil {
 		return nil, err
