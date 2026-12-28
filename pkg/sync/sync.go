@@ -260,7 +260,6 @@ func Sync(ctx context.Context, src, dst object.ObjectStorage, config *Config) er
 					logger.Infof("No checkpoint found, starting fresh")
 				}
 			}
-			checkpointMgr.StartPeriodicSave(config.CheckpointInterval)
 		} else {
 			workerUploads = newWorkerMultipartUploads()
 			uploads = workerUploads
@@ -348,9 +347,9 @@ func Sync(ctx context.Context, src, dst object.ObjectStorage, config *Config) er
 		}
 		skipped.SetCurrent(checkpoint.Stats.Skipped)
 		skippedBytes.SetCurrent(checkpoint.Stats.SkippedBytes)
-		// Restore handled bar: total = current = checkpoint value (scanned = handled)
-		handled.SetTotal(checkpoint.Stats.Handled)
-		handled.SetCurrent(checkpoint.Stats.Handled)
+		// Delayed directories bypass the producer on resume and are handled at the end.
+		handled.SetTotal(resumedHandled + int64(len(checkpoint.SrcDelayDel)+len(checkpoint.DstDelayDel)))
+		handled.SetCurrent(resumedHandled)
 	}
 
 	if checkpointMgr != nil {
@@ -376,6 +375,7 @@ func Sync(ctx context.Context, src, dst object.ObjectStorage, config *Config) er
 			}
 			checkpointMgr.checkpoint.RUnlock()
 		}
+		checkpointMgr.StartPeriodicSave(config.CheckpointInterval)
 	}
 
 	syncExitFunc := func() error {
@@ -585,6 +585,14 @@ func Sync(ctx context.Context, src, dst object.ObjectStorage, config *Config) er
 
 	if checkpointMgr != nil {
 		checkpointMgr.Stop()
+		if len(srcDelayDel)+len(dstDelayDel) > 0 {
+			// A checkpoint saved after a failure replays the entire delayed delete list.
+			// Keep the counters from before those deletions.
+			checkpointMgr.saveMu.Lock()
+			checkpointMgr.statsUpdater(&checkpointMgr.checkpoint.Stats)
+			checkpointMgr.statsUpdater = nil
+			checkpointMgr.saveMu.Unlock()
+		}
 	}
 
 	if config.Manager == "" && ctx.Err() == nil {

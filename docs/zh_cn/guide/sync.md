@@ -267,6 +267,8 @@ juicefs sync --enable-checkpoint --checkpoint-force-reset SRC DST
 
 默认情况下，sync 命令只同步文件对象以及包含文件对象的目录，空目录不会被同步。如需同步空目录，可以使用 `--dirs` 选项。
 
+使用 `--dirs` 时，sync 会等文件处理完毕后再删除目录。`Found` 统计的对象数量包含待删除的目录，也包括从 checkpoint 恢复的待删除目录。
+
 另外，在 local、SFTP、HDFS 等文件系统之间同步时，如需保持文件权限，可以使用 `--perms` 选项。
 
 ### 拷贝符号链接 {#copy-symbolic-links}

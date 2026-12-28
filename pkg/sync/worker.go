@@ -135,6 +135,7 @@ func worker(ctx context.Context, tasks chan object.Object, src, dst object.Objec
 		}
 		key := obj.Key()
 		var taskErr error
+		var delayDelete bool
 
 		switch obj.Size() {
 		case markDeleteSrc:
@@ -162,9 +163,7 @@ func worker(ctx context.Context, tasks chan object.Object, src, dst object.Objec
 			} else if equal {
 				if config.DeleteSrc {
 					if obj.IsDir() {
-						srcDelayDelMu.Lock()
-						srcDelayDel = append(srcDelayDel, key)
-						srcDelayDelMu.Unlock()
+						delayDelete = true
 					} else {
 						taskErr = deleteObj(src, key, false)
 					}
@@ -246,17 +245,22 @@ func worker(ctx context.Context, tasks chan object.Object, src, dst object.Objec
 			}
 			if taskErr == nil && config.DeleteSrcAfter {
 				if obj.IsDir() {
-					srcDelayDelMu.Lock()
-					srcDelayDel = append(srcDelayDel, key)
-					srcDelayDelMu.Unlock()
+					delayDelete = true
 				} else {
 					taskErr = deleteObj(src, key, false)
 				}
 			}
 		}
 
+		if delayDelete {
+			srcDelayDelMu.Lock()
+			srcDelayDel = append(srcDelayDel, key)
+			srcDelayDelMu.Unlock()
+		}
 		trackCheckpointCompletion(key, taskErr, checkpointMgr, config)
-		incrHandled(1)
+		if !delayDelete {
+			incrHandled(1)
+		}
 		done()
 	}
 }

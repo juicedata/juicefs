@@ -191,6 +191,46 @@ func TestSync(t *testing.T) {
 	}
 }
 
+func TestSyncDelayedSourceDelete(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		checkAll bool
+	}{
+		{"delete-src-after", false},
+		{"check-all-delete-src", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Cleanup(func() { srcDelayDel = nil })
+			src, _ := object.CreateStorage("mem", "src", "", "", "")
+			dst, _ := object.CreateStorage("mem", "dst", "", "", "")
+			putObjects(t, src, "dir/", "dir/file")
+			if tc.checkAll {
+				putObjects(t, dst, "dir/", "dir/file")
+			}
+			config := &Config{
+				Threads:        1,
+				ListThreads:    1,
+				Limit:          -1,
+				MaxSize:        math.MaxInt64,
+				Quiet:          true,
+				Dirs:           true,
+				CheckAll:       tc.checkAll,
+				DeleteSrc:      tc.checkAll,
+				DeleteSrcAfter: !tc.checkAll,
+			}
+			if err := Sync(ctx, src, dst, config); err != nil {
+				t.Fatal(err)
+			}
+			if handled.GetTotal() != 2 || handled.Current() != 2 {
+				t.Fatalf("handled %d of %d objects, want 2 of 2", handled.Current(), handled.GetTotal())
+			}
+			if deleted.Current() != 2 {
+				t.Fatalf("deleted %d objects, want 2", deleted.Current())
+			}
+		})
+	}
+}
+
 // Regression test for https://github.com/juicedata/juicefs/issues/7216.
 // --force-update may skip listing the destination only when --delete-dst does
 // not need that listing to find extraneous objects.
