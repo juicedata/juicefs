@@ -71,6 +71,8 @@ The volume has been destroyed! You may need to delete cache directory manually.
 
 When destroying a file system, the client will issue a confirmation prompt. Please make sure to check the file system information carefully and enter `y` after confirming it is correct.
 
+If object listing stops with an error partway through deletion, `destroy` exits with an error and keeps the volume metadata. This does not restore objects already deleted. After resolving the listing error, run `destroy` again with the same metadata URL and UUID to finish cleanup.
+
 ## FAQ
 
 ```shell

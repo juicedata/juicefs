@@ -172,6 +172,7 @@ func destroy(ctx *cli.Context) error {
 		progress := utils.NewProgress(false)
 		spin := progress.AddCountSpinner("Deleted objects")
 		var failed int
+		var listFailed bool
 		var dirs []string
 		var mu sync.Mutex
 		var wg sync.WaitGroup
@@ -181,7 +182,10 @@ func destroy(ctx *cli.Context) error {
 				defer wg.Done()
 				for obj := range objs {
 					if obj == nil {
-						break // failed listing
+						mu.Lock()
+						listFailed = true
+						mu.Unlock()
+						break
 					}
 					if obj.IsDir() {
 						mu.Lock()
@@ -214,6 +218,9 @@ func destroy(ctx *cli.Context) error {
 		}
 		if failed > 0 {
 			logger.Errorf("%d objects are failed to delete, please do it manually.", failed)
+		}
+		if listFailed {
+			return fmt.Errorf("failed to list all objects in %s, cleanup is incomplete and volume metadata was preserved", blob)
 		}
 	}
 
