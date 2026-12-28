@@ -18,6 +18,7 @@ type restoreMetaStub struct {
 	readdirErr syscall.Errno
 	renameErr  syscall.Errno
 	entries    []*meta.Entry
+	renamed    []string
 }
 
 func (m *restoreMetaStub) NewSession(bool) error { return nil }
@@ -29,7 +30,8 @@ func (m *restoreMetaStub) Readdir(_ meta.Context, _ meta.Ino, _ uint8, entries *
 	*entries = m.entries
 	return m.readdirErr
 }
-func (m *restoreMetaStub) Rename(meta.Context, meta.Ino, string, meta.Ino, string, uint32, *meta.Ino, *meta.Attr) syscall.Errno {
+func (m *restoreMetaStub) Rename(_ meta.Context, _ meta.Ino, oldName string, _ meta.Ino, _ string, _ uint32, _ *meta.Ino, _ *meta.Attr) syscall.Errno {
+	m.renamed = append(m.renamed, oldName)
 	return m.renameErr
 }
 
@@ -66,6 +68,31 @@ func TestDoRestoreReturnsEntryFailuresButIgnoresConflicts(t *testing.T) {
 	})
 }
 
+func TestDoRestoreReturnsMalformedEntryErrorsAndContinues(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		bad  string
+	}{
+		{name: "missing separators", bad: "bad-entry"},
+		{name: "nonnumeric parent", bad: "not-a-number-3-file"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			m := &restoreMetaStub{entries: []*meta.Entry{
+				{}, {},
+				{Name: []byte(tc.bad)},
+				{Name: []byte("2-3-file")},
+			}}
+
+			if err := doRestore(m, "2026-01-01-00", true, 1); err == nil {
+				t.Fatal("doRestore returned nil for a malformed entry")
+			}
+			if len(m.renamed) != 1 || m.renamed[0] != "2-3-file" {
+				t.Fatalf("Rename calls = %v, want [2-3-file]", m.renamed)
+			}
+		})
+	}
+}
+
 func TestRestore(t *testing.T) {
 	mountTemp(t, nil, nil, nil)
 	defer umountTemp(t)
@@ -88,7 +115,7 @@ func TestRestore(t *testing.T) {
 	}
 
 	hour := time.Now().UTC().Format("2006-01-02-15")
-	restoreArgs := []string{"", "restore", testMeta, hour, "1999-01-01-00"}
+	restoreArgs := []string{"", "restore", testMeta, "1999-01-01-00", hour}
 	if err := Main(restoreArgs); err == nil {
 		t.Fatal("restore should report the missing hour")
 	}
