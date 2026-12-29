@@ -166,23 +166,21 @@ func cleanupBackups(blob object.ObjectStorage, now time.Time) {
 // Cleanup policy, where days, weeks and months are calendar periods in UTC:
 // 1. keep all backups within 2 days
 // 2. keep the earliest backup of each day within 2 weeks
-// 3. keep the earliest backup of each week within 2 months
+// 3. keep the earliest backup of each week within 2 months (60 days)
 // 4. keep the earliest backup of each month within 2 years
 // 5. delete backups older than 2 years
 //
 // The periods must not be relative to now, or a backup kept by one cleanup could fall
-// into the period of an older one in the next cleanup and be deleted.
+// into the period of an older one in the next cleanup and be deleted. For the same reason
+// a week that crosses two months is split, and 2 months are 60 days: AddDate(0, -2, 0)
+// goes back from March 2 to March 1 between April 30 and May 1.
 func rotate(objs []string, now time.Time) []string {
 	now = now.UTC()
 	var toDel []string
 	var last string // period of the previous backup
 	sort.Strings(objs)
 	for _, o := range objs {
-		if len(o) != 30 { // len("dump-2006-01-02-150405.json.gz")
-			logger.Warnf("bad object for metadata backup %s: length %d", o, len(o))
-			continue
-		}
-		ts, err := time.Parse("2006-01-02-150405", o[5:22])
+		ts, err := time.Parse("dump-2006-01-02-150405.json.gz", o)
 		if err != nil {
 			logger.Warnf("bad object for metadata backup %s: %s", o, err)
 			continue
@@ -193,11 +191,11 @@ func rotate(objs []string, now time.Time) []string {
 		case ts.Before(now.AddDate(-2, 0, 0)):
 			toDel = append(toDel, o)
 			continue
-		case ts.Before(now.AddDate(0, -2, 0)):
+		case ts.Before(now.AddDate(0, 0, -60)):
 			period = ts.Format("2006-01")
 		case ts.Before(now.AddDate(0, 0, -14)):
-			year, week := ts.ISOWeek()
-			period = fmt.Sprintf("%d-W%d", year, week)
+			_, week := ts.ISOWeek()
+			period = fmt.Sprintf("%s-W%d", ts.Format("2006-01"), week)
 		case ts.Before(now.AddDate(0, 0, -2)):
 			period = ts.Format("2006-01-02")
 		default:

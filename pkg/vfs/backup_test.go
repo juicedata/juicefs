@@ -43,7 +43,7 @@ func TestRotate(t *testing.T) {
 			}
 			return
 		}
-		for now := start; now.Before(start.AddDate(2, 3, 0)); now = now.Add(interval) {
+		for now := start; now.Before(start.AddDate(2, 5, 0)); now = now.Add(interval) {
 			objs = append(objs, format(now))
 			deleted := make(map[string]bool)
 			for _, d := range rotate(objs, now) {
@@ -72,15 +72,22 @@ func TestRotate(t *testing.T) {
 				}
 			}
 			monday := today.AddDate(0, 0, -21-int(today.Weekday()+6)%7)
-			for ; !monday.Before(now.AddDate(0, -2, 0)); monday = monday.AddDate(0, 0, -7) {
-				if n := count(monday, monday.AddDate(0, 0, 7)); n != 1 {
-					t.Fatalf("%s: %d backups in the week of %s", now, n, monday)
+			for ; !monday.Before(now.AddDate(0, 0, -60)); monday = monday.AddDate(0, 0, -7) {
+				expect := 1
+				if monday.AddDate(0, 0, 6).Month() != monday.Month() {
+					expect = 2 // one for each month
+				}
+				if n := count(monday, monday.AddDate(0, 0, 7)); n != expect {
+					t.Fatalf("%s: %d backups in the week of %s, expect %d", now, n, monday, expect)
 				}
 			}
 			for i := 3; i < 24; i++ {
 				month := time.Date(now.Year(), now.Month()-time.Month(i), 1, 0, 0, 0, 0, time.UTC)
 				if n := count(month, month.AddDate(0, 1, 0)); n != 1 {
 					t.Fatalf("%s: %d backups in the month of %s", now, n, month)
+				}
+				if count(month, month.Add(interval)) != 1 {
+					t.Fatalf("%s: the earliest backup in the month of %s is deleted", now, month)
 				}
 			}
 			if n := count(start, now.AddDate(-2, 0, 0)); n != 0 {
@@ -90,7 +97,7 @@ func TestRotate(t *testing.T) {
 	}
 
 	// unknown objects are kept
-	if d := rotate([]string{"backup", format(start)}, start.AddDate(3, 0, 0)); len(d) != 1 || d[0] != format(start) {
+	if d := rotate([]string{"backup", "dump-2024-01-01-000000.bak.foo", format(start)}, start.AddDate(3, 0, 0)); len(d) != 1 || d[0] != format(start) {
 		t.Fatalf("delete %v, expect %s", d, format(start))
 	}
 }
