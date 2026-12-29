@@ -1,0 +1,8 @@
+blank_issues_enabled: false
+contact_links:
+  - name: Questions & Support
+    url: https://github.com/juicedata/juicefs/discussions
+    about: Setup, usage and troubleshooting questions.
+  - name: Discord
+    url: https://go.juicefs.com/discord
+    about: Chat with the JuiceFS community.
