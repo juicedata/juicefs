@@ -200,6 +200,15 @@ jobs:
           ./juicefs.exe summary Z:\summary
           ./juicefs.exe info Z:\summary\1.txt
           ./juicefs.exe stats Z: -c 5
+
+      - name: Send Slack Notification
+        if: failure() && github.event_name != 'workflow_dispatch'
+        uses: juicedata/slack-notify-action@main
+        with:
+          channel-id: "${{ secrets.SLACK_CHANNEL_ID_FOR_JUICEFS_CE_CI_NOTIFY }}"
+          slack_bot_token: "${{ secrets.SLACK_BOT_TOKEN }}"
+          workflow_name: ${{ github.workflow }}
+
       - name: Setup tmate session
         if: ${{ failure() && github.event_name == 'workflow_dispatch' && inputs.debug_enabled }}
         uses: mxschmitt/action-tmate@v3

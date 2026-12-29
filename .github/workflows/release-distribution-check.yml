@@ -345,3 +345,18 @@ jobs:
             --command-status "${{ steps.resolve.outputs.command_status }}" \
             --published-at "${{ needs.metadata.outputs.published_at }}" \
             --grace-hours 24
+
+  notify:
+    needs: [latest-release, metadata, cdn-installer, homebrew, ubuntu-ppa, scoop, docker, maven-central]
+    if: failure() && github.event_name != 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Mark job as failed for Slack
+        run: exit 1
+      - name: Send Slack Notification
+        if: failure()
+        uses: juicedata/slack-notify-action@main
+        with:
+          channel-id: "${{ secrets.SLACK_CHANNEL_ID_FOR_JUICEFS_CE_CI_NOTIFY }}"
+          slack_bot_token: "${{ secrets.SLACK_BOT_TOKEN }}"
+          workflow_name: ${{ github.workflow }}
