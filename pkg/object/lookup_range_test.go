@@ -41,6 +41,30 @@ func TestFileLookupPathAliases(t *testing.T) {
 	}
 }
 
+func TestFileLookupStorageRoot(t *testing.T) {
+	dir := t.TempDir()
+	for _, suffix := range []string{"//", "/./", "/name-"} {
+		store, err := newDisk(dir+suffix, "", "", "")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := store.Put(t.Context(), "key", strings.NewReader("data")); err != nil {
+			t.Fatal(err)
+		}
+		o, err := store.(KeyLookup).Lookup(t.Context(), "key", false)
+		if err != nil || o.Key() != "key" || o.Size() != 4 {
+			t.Errorf("root %q: lookup = %v, %v", suffix, o, err)
+		}
+		objs, _, _, err := store.List(t.Context(), "key", "", "", "/", 2, false)
+		if err != nil || len(objs) != 1 || objs[0].Key() != "key" {
+			t.Errorf("root %q: list = %v, %v", suffix, objs, err)
+		}
+	}
+	if _, err := os.Stat(dir + "/name-key"); err != nil {
+		t.Fatal(err)
+	}
+}
+
 func TestFileLookupSymlinkAncestor(t *testing.T) {
 	store := &filestore{root: t.TempDir() + "/"}
 	if err := store.Put(t.Context(), "dir/real/sub/file", strings.NewReader("data")); err != nil {
@@ -58,6 +82,32 @@ func TestFileLookupSymlinkAncestor(t *testing.T) {
 	}
 	if obj, err := store.Lookup(t.Context(), "dir/alias", false); err != nil || !obj.IsSymlink() {
 		t.Errorf("lookup of link itself = %v, %v", obj, err)
+	}
+}
+
+func TestPrefixKeyLookup(t *testing.T) {
+	base := &filestore{root: t.TempDir() + "/"}
+	if err := base.Put(t.Context(), "one/two/file", strings.NewReader("data")); err != nil {
+		t.Fatal(err)
+	}
+	store := WithPrefix(WithPrefix(base, "one/"), "two/")
+	lookup, ok := As[KeyLookup](store)
+	if !ok {
+		t.Fatal("prefix hides KeyLookup")
+	}
+	o, err := lookup.Lookup(t.Context(), "file", false)
+	if err != nil || o.Key() != "file" || o.Size() != 4 {
+		t.Fatalf("prefixed lookup = %v, %v", o, err)
+	}
+	if err := base.Symlink("two", "one/link"); err != nil {
+		t.Fatal(err)
+	}
+	lookup, ok = As[KeyLookup](WithPrefix(base, "one/link/"))
+	if !ok {
+		t.Fatal("prefix hides KeyLookup")
+	}
+	if o, err := lookup.Lookup(t.Context(), "file", false); o != nil || !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("no-follow lookup through prefix link = %v, %v", o, err)
 	}
 }
 

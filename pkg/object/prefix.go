@@ -100,12 +100,12 @@ type withObj struct {
 
 func (o *withObj) Key() string { return o.key }
 
-func (p *withPrefix) updateKey(o Object) Object {
+func updateKey(o Object, prefix string) Object {
 	key := o.Key()
-	if len(key) < len(p.prefix) {
+	if len(key) < len(prefix) {
 		return o
 	}
-	key = key[len(p.prefix):]
+	key = key[len(prefix):]
 	switch po := o.(type) {
 	case *obj:
 		po.key = key
@@ -124,7 +124,7 @@ func (p *withPrefix) Head(ctx context.Context, key string) (Object, error) {
 	if err != nil {
 		return nil, err
 	}
-	return p.updateKey(o), nil
+	return updateKey(o, p.prefix), nil
 }
 
 func (p *withPrefix) Get(ctx context.Context, key string, off, limit int64, getters ...AttrGetter) (io.ReadCloser, error) {
@@ -152,7 +152,7 @@ func (p *withPrefix) List(ctx context.Context, prefix, start, token, delimiter s
 	}
 	objs, hasMore, nextMarker, err := p.os.List(ctx, p.prefix+prefix, start, token, delimiter, limit, followLink)
 	for i, o := range objs {
-		objs[i] = p.updateKey(o)
+		objs[i] = updateKey(o, p.prefix)
 	}
 	return objs, hasMore, nextMarker, err
 }
@@ -169,7 +169,7 @@ func (p *withPrefix) ListAll(ctx context.Context, prefix, marker string, followL
 	go func() {
 		for o := range r {
 			if o != nil && o.Key() != "" {
-				o = p.updateKey(o)
+				o = updateKey(o, p.prefix)
 			}
 			r2 <- o
 		}

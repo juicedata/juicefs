@@ -743,6 +743,12 @@ func (s slowPrefixCopyStore) Get(ctx context.Context, key string, off, limit int
 }
 
 func TestSyncKeyRangeDrainAfterListingFailure(t *testing.T) {
+	for _, remote := range []bool{false, true} {
+		t.Run(fmt.Sprintf("remote=%t", remote), func(t *testing.T) { testDrainAfterListingFailure(t, remote) })
+	}
+}
+
+func testDrainAfterListingFailure(t *testing.T, remote bool) {
 	src, _ := object.CreateStorage("mem", "src", "", "", "")
 	dst, _ := object.CreateStorage("mem", "dst", "", "", "")
 	putObjects(t, src, "good/a", "good/b", "good/c", "bad/x")
@@ -756,10 +762,24 @@ func TestSyncKeyRangeDrainAfterListingFailure(t *testing.T) {
 	cfg := newTestConfig()
 	cfg.Threads, cfg.ListThreads, cfg.ListDepth = 1, 3, 2
 	cfg.DeleteDst, cfg.Dirs = true, true
+	if remote {
+		if runtime.GOOS == "windows" {
+			t.Skip("requires a POSIX shell")
+		}
+		dir := t.TempDir()
+		if err := os.WriteFile(dir+"/rsync", []byte("#!/bin/sh\nexec /bin/sleep 30\n"), 0755); err != nil {
+			t.Fatal(err)
+		}
+		t.Setenv("PATH", dir)
+		cfg.Workers, cfg.ManagerAddr = []string{"worker"}, "127.0.0.1:0"
+	}
 	listCtx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 	defer cancel()
 	if err := Sync(listCtx, store, dst, cfg); err == nil || !strings.Contains(err.Error(), "bad prefix") {
 		t.Fatalf("sync: %v", err)
+	}
+	if listCtx.Err() != nil {
+		t.Fatal("listing failure waited for the caller to cancel")
 	}
 	assertDstHasKeys(t, dst, "good/a", "good/b", "good/c", "extra/")
 	ckpt, err := NewCheckpointManager(store, dst, cfg).Load()
@@ -811,6 +831,46 @@ func TestSyncKeyRangeStalledChild(t *testing.T) {
 			if !cfg.Dry && failed.Current() != 1 {
 				t.Fatalf("counted %d failures for one stalled child", failed.Current())
 			}
+		})
+	}
+}
+
+// Expose the same capabilities as SFTP and reject any listing through the link.
+// Checking the requested prefix also catches probes that return an empty page.
+type noFollowListStore struct {
+	object.ObjectStorage
+	object.SupportSymlink
+}
+
+func (s noFollowListStore) List(ctx context.Context, prefix, marker, token, delimiter string, limit int64, follow bool) ([]object.Object, bool, string, error) {
+	if !follow && strings.HasPrefix(prefix, "alias/") {
+		return nil, false, "", fmt.Errorf("unexpected listing through link: %q", prefix)
+	}
+	return s.ObjectStorage.List(ctx, prefix, marker, token, delimiter, limit, follow)
+}
+
+func TestSyncKeyRangeNoFollowAncestor(t *testing.T) {
+	base, _ := object.CreateStorage("file", t.TempDir()+"/", "", "", "")
+	putObjects(t, base, "real/sub/file")
+	src := noFollowListStore{base, base.(object.SupportSymlink)}
+	if err := src.Symlink("real", "alias"); err != nil {
+		t.Fatal(err)
+	}
+	for _, threads := range []int{1, 3} {
+		t.Run(fmt.Sprintf("listThreads=%d", threads), func(t *testing.T) {
+			dst, _ := object.CreateStorage("file", t.TempDir()+"/", "", "", "")
+			putObjects(t, dst, "alias/sub/outside")
+			cfg := newTestConfig()
+			cfg.Start, cfg.End = "alias/sub/file", "alias/sub/file"
+			cfg.Links, cfg.DeleteDst = true, true
+			cfg.ListThreads, cfg.ListDepth = threads, 3
+			if err := Sync(t.Context(), src, dst, cfg); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := dst.Head(t.Context(), cfg.Start); !errors.Is(err, os.ErrNotExist) {
+				t.Fatalf("unexpected destination endpoint: %v", err)
+			}
+			assertDstHasKeys(t, dst, "alias/sub/outside")
 		})
 	}
 }

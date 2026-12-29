@@ -515,13 +515,15 @@ func Sync(ctx context.Context, src, dst object.ObjectStorage, config *Config) er
 	var stopManager func()
 	var stopStats func()
 	if config.Manager == "" {
+		transportCtx, stopTransport := context.WithCancel(ctx)
+		defer stopTransport()
 		if len(config.Workers) > 0 {
-			addr, stop, err := startManager(ctx, config, tasks, checkpointMgr)
+			addr, stop, err := startManager(transportCtx, config, tasks, checkpointMgr)
 			if err != nil {
 				return err
 			}
 			stopManager = stop
-			launchWorker(ctx, addr, config, &wg)
+			launchWorker(transportCtx, addr, config, &wg)
 		}
 		logger.Infof("Syncing from %q to %q", src, dst)
 		if config.Start != "" {
@@ -541,7 +543,8 @@ func Sync(ctx context.Context, src, dst object.ObjectStorage, config *Config) er
 			err = startProducer(ctx, tasks, src, dst, "", config.ListDepth, config, checkpointMgr)
 		}
 		if err != nil && ctx.Err() == nil {
-			// Close the queue and let workers finish the keys already compared.
+			// Stop remote fetches and bound SSH shutdown while local workers drain tasks.
+			stopTransport()
 			listErr = err
 		}
 		close(tasks)

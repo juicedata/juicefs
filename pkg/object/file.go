@@ -129,6 +129,19 @@ func (d *filestore) Head(ctx context.Context, key string) (Object, error) {
 	return toFile(key, fi, isSymlink, getOwnerGroup), nil
 }
 
+// listedPathPrefix is the storage root as it appears in paths built from
+// directory entries. A root without a trailing slash is a filename prefix.
+func (d *filestore) listedPathPrefix() string {
+	if !strings.HasSuffix(d.root, dirSuffix) {
+		return filepath.ToSlash(d.root)
+	}
+	root := filepath.ToSlash(filepath.Clean(d.root))
+	if root == "." {
+		return ""
+	}
+	return strings.TrimSuffix(root, dirSuffix) + dirSuffix
+}
+
 // Lookup stats key itself. It does not read or sort the parent directory.
 func (d *filestore) Lookup(_ context.Context, key string, follow bool) (Object, error) {
 	p, err := d.path(key)
@@ -137,8 +150,8 @@ func (d *filestore) Lookup(_ context.Context, key string, follow bool) (Object, 
 	}
 	// List builds keys from directory entries. A path cleaned by d.path
 	// can name the same file without ever appearing under that spelling.
-	requestedPath := strings.TrimSuffix(filepath.ToSlash(d.root)+key, dirSuffix)
-	if key != "" && requestedPath != strings.TrimSuffix(filepath.ToSlash(p), dirSuffix) {
+	requestedPath := strings.TrimSuffix(d.listedPathPrefix()+key, dirSuffix)
+	if key != "" && (requestedPath == "." || requestedPath != strings.TrimSuffix(filepath.ToSlash(p), dirSuffix)) {
 		return nil, os.ErrNotExist
 	}
 	if !follow {
@@ -423,15 +436,16 @@ func (d *filestore) List(ctx context.Context, prefix, marker, token, delimiter s
 		}
 		return nil, false, "", err
 	}
+	root := d.listedPathPrefix()
 	for _, e := range entries {
 		p := path.Join(dir, e.Name())
 		if e.IsDir() {
 			p = p + "/"
 		}
-		if !strings.HasPrefix(p, d.root) {
+		key, ok := strings.CutPrefix(p, root)
+		if !ok {
 			continue
 		}
-		key := p[len(d.root):]
 		if !strings.HasPrefix(key, prefix) || (marker != "" && key <= marker) {
 			continue
 		}

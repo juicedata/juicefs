@@ -17,6 +17,7 @@
 package object
 
 import (
+	"context"
 	"io"
 	"os"
 	"time"
@@ -37,6 +38,9 @@ type capRule struct {
 
 func ruleOf[T any]() capRule {
 	switch any((*T)(nil)).(type) {
+	case *KeyLookup:
+		return capRule{acrossPrefix: true,
+			withPrefix: func(v any, p string) any { return &prefixedLookup{v.(KeyLookup), p} }}
 	case *FileSystem:
 		return capRule{acrossPrefix: true, acrossChunkedEncrypted: true,
 			withPrefix: func(v any, p string) any { return &prefixedFS{fs: v.(FileSystem), prefix: p} }}
@@ -89,6 +93,19 @@ func As[T any](o ObjectStorage) (T, bool) {
 	}
 	var zero T
 	return zero, false
+}
+
+type prefixedLookup struct {
+	lookup KeyLookup
+	prefix string
+}
+
+func (p *prefixedLookup) Lookup(ctx context.Context, key string, follow bool) (Object, error) {
+	o, err := p.lookup.Lookup(ctx, p.prefix+key, follow)
+	if err != nil || o == nil {
+		return nil, err
+	}
+	return updateKey(o, p.prefix), nil
 }
 
 type prefixedFS struct {

@@ -248,7 +248,51 @@ func listedStart(ctx context.Context, store object.ObjectStorage, key string, fo
 	return obj, err
 }
 
+// A slash enters a directory, including the final slash of a listing prefix.
+// Probe components from the root so no probe itself crosses a directory link.
+func blockedByLink(ctx context.Context, store object.ObjectStorage, key string, follow bool) (bool, error) {
+	if follow || !strings.Contains(key, "/") {
+		return false, nil
+	}
+	sl, ok := object.As[object.SupportSymlink](store)
+	if !ok {
+		return false, nil
+	}
+	for i := range key {
+		if key[i] != '/' || i == 0 {
+			continue
+		}
+		dir := key[:i]
+		if _, err := sl.Readlink(dir); err == nil {
+			return true, nil
+		} else if errors.Is(err, syscall.EINVAL) {
+			continue // ordinary directory on POSIX
+		}
+		// SFTP may return a generic failure for Readlink on a directory.
+		o, err := store.Head(ctx, dir)
+		if errors.Is(err, os.ErrNotExist) || errors.Is(err, syscall.ENOTDIR) {
+			return true, nil
+		}
+		if err != nil {
+			return false, err
+		}
+		if o.IsSymlink() || !o.IsDir() {
+			return true, nil
+		}
+	}
+	return false, nil
+}
+
+func emptyListing() <-chan object.Object {
+	ch := make(chan object.Object)
+	close(ch)
+	return ch
+}
+
 func startObject(ctx context.Context, store object.ObjectStorage, key string, followLink, unordered bool) (object.Object, error) {
+	if blocked, err := blockedByLink(ctx, store, key, followLink); blocked || err != nil {
+		return nil, err
+	}
 	dir := strings.HasSuffix(key, "/")
 	if unordered {
 		ctx = object.WithUnorderedList(ctx)
@@ -337,6 +381,9 @@ func startObject(ctx context.Context, store object.ObjectStorage, key string, fo
 var errStartLookup = errors.New("inclusive start lookup failed")
 
 func listAll(ctx context.Context, store object.ObjectStorage, prefix, start, end string, followLink, includeStart bool, sortDir string) (<-chan object.Object, error) {
+	if blocked, err := blockedByLink(ctx, store, prefix, followLink); blocked || err != nil {
+		return emptyListing(), err
+	}
 	// A parallel walk can reach the end directory as a separate prefix.
 	// Only the directory itself can match, even if the start is earlier.
 	onlyPrefix := prefix != "" && prefix == end
@@ -537,6 +584,9 @@ func listPrefixPage(ctx context.Context, store object.ObjectStorage, prefix, mar
 }
 
 func listCommonPrefix(ctx context.Context, store object.ObjectStorage, prefix string, cp chan object.Object, startAfter string, onChildPrefix func(string), config *Config) (<-chan object.Object, error) {
+	if blocked, err := blockedByLink(ctx, store, prefix, !config.Links); blocked || err != nil {
+		return emptyListing(), err
+	}
 	if config.ExternalSortDir != "" {
 		return listCommonPrefixWithExternalSort(ctx, store, prefix, cp, startAfter, onChildPrefix, config)
 	}
