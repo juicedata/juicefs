@@ -663,24 +663,24 @@ func newGraphitePusher(graphite string, pushInterval time.Duration, registry *pr
 
 //export jfs_init
 func jfs_init(credentialPtr uintptr, count int32, cname, cjsonConf, cuser, group, superuser, supergroup *C.char) int64 {
-	name := C.GoString(cname)
-	user := C.GoString(cuser)
+	return initFileSystem(credentialPtr, count, C.GoString(cname), C.GoString(cjsonConf),
+		C.GoString(cuser), C.GoString(group), C.GoString(superuser), C.GoString(supergroup))
+}
+
+func initFileSystem(credentialPtr uintptr, count int32, name, jsonConf, user, group, superuser, supergroup string) int64 {
 	debug.SetGCPercent(50)
 	object.UserAgent = "JuiceFS-SDK " + version.Version()
 	var jConf javaConf
-	err := json.Unmarshal([]byte(C.GoString(cjsonConf)), &jConf)
+	err := json.Unmarshal([]byte(jsonConf), &jConf)
 	if err != nil {
-		if os.Getenv("JUICEFS_DEBUG") != "" {
-			logger.Fatalf("invalid json: %s", C.GoString(cjsonConf))
-		} else {
-			logger.Fatalf("invalid json")
-		}
+		logger.Errorf("invalid json: %s", err)
+		return 0
 	}
 	if _, err = guidMask(jConf.GuidMask, ""); err != nil {
 		logger.Errorf("invalid configuration: %s", err)
 		return 0
 	}
-	return getOrCreate(name, user, C.GoString(group), C.GoString(superuser), C.GoString(supergroup), jConf, func() (*fs.FileSystem, []*metricsPusher) {
+	return getOrCreate(name, user, group, superuser, supergroup, jConf, func() (*fs.FileSystem, []*metricsPusher) {
 		if jConf.Debug || os.Getenv("JUICEFS_DEBUG") != "" {
 			utils.SetLogLevel(logrus.DebugLevel)
 			go func() {
@@ -716,10 +716,15 @@ func jfs_init(credentialPtr uintptr, count int32, cname, cjsonConf, cuser, group
 		metaConf.OpenCache = utils.Duration(jConf.OpenCache)
 		metaConf.Heartbeat = utils.Duration(jConf.Heartbeat)
 		metaConf.SessionTimeout = utils.Duration(jConf.SessionTimeout)
-		m := meta.NewClient(jConf.MetaURL, metaConf)
+		m, err := meta.NewClientWithError(jConf.MetaURL, metaConf)
+		if err != nil {
+			logger.Errorf("initialize metadata: %s", err)
+			return nil, nil
+		}
 		format, err := m.Load(true)
 		if err != nil {
 			logger.Errorf("load setting: %s", err)
+			_ = m.Shutdown()
 			return nil, nil
 		}
 		formats[name] = format
@@ -738,6 +743,7 @@ func jfs_init(credentialPtr uintptr, count int32, cname, cjsonConf, cuser, group
 					var splited = strings.Split(kv, ":")
 					if len(splited) != 2 {
 						logger.Errorf("invalid label format: %s", kv)
+						_ = m.Shutdown()
 						return nil, nil
 					}
 					if utils.StringContains([]string{"mp", "vol_name", "instance"}, splited[0]) {
@@ -787,6 +793,7 @@ func jfs_init(credentialPtr uintptr, count int32, cname, cjsonConf, cuser, group
 		})
 		if err != nil {
 			logger.Errorf("object storage: %s", err)
+			_ = m.Shutdown()
 			return nil, nil
 		}
 		logger.Infof("Data use %s", blob)
@@ -847,6 +854,8 @@ func jfs_init(credentialPtr uintptr, count int32, cname, cjsonConf, cuser, group
 		err = m.NewSession(!jConf.NoSession)
 		if err != nil {
 			logger.Errorf("new session: %s", err)
+			_ = m.CloseSession()
+			_ = m.Shutdown()
 			return nil, nil
 		}
 		m.OnReload(func(format *meta.Format) error {
@@ -883,6 +892,8 @@ func jfs_init(credentialPtr uintptr, count int32, cname, cjsonConf, cuser, group
 		jfs, err := fs.NewFileSystem(conf, m, store, registry)
 		if err != nil {
 			logger.Errorf("Initialize failed: %s", err)
+			_ = m.CloseSession()
+			_ = m.Shutdown()
 			return nil, nil
 		}
 		jfs.InitMetrics(registerer)
@@ -905,7 +916,7 @@ func jfs_init(credentialPtr uintptr, count int32, cname, cjsonConf, cuser, group
 			}
 			var eno syscall.Errno
 			if jConf.AuthMethod == "kerberos" {
-				eno = kerb.auth(name, user, jConf.RealUser, C.GoString(group), ip, hostname, credential)
+				eno = kerb.auth(name, user, jConf.RealUser, group, ip, hostname, credential)
 			} else {
 				tbuf := utils.FromBuffer(credential)
 				id := tbuf.Get32()

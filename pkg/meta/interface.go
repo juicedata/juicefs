@@ -673,35 +673,42 @@ func setPasswordFromEnv(uri string) (string, error) {
 	return injectPasswordIntoURI(uri, password)
 }
 
-// NewClient creates a Meta client for given uri.
+// NewClient creates a Meta client for given uri, terminating the process on failure.
 func NewClient(uri string, conf *Config) Meta {
-	var err error
-	if !strings.Contains(uri, "://") {
+	m, err := NewClientWithError(uri, conf)
+	if err != nil {
+		logger.Fatal(err)
+	}
+	return m
+}
+
+// NewClientWithError creates a Meta client for given uri and returns initialization failures.
+func NewClientWithError(uri string, conf *Config) (Meta, error) {
+	driver, addr, ok := strings.Cut(uri, "://")
+	if !ok {
+		driver, addr = "redis", uri
 		uri = "redis://" + uri
 	}
-	p := strings.Index(uri, "://")
-	if p < 0 {
-		logger.Fatalf("invalid uri: %s", uri)
-	}
-	driver := uri[:p]
+	var err error
 	if driver == "mysql" || driver == "postgres" {
 		if uri, err = setPasswordFromEnv(uri); err != nil {
-			logger.Fatal(err.Error())
+			return nil, err
 		}
+		_, addr, _ = strings.Cut(uri, "://")
 	}
-	logger.Infof("Meta address: %s", utils.RemovePassword(uri))
+	logger.Infof("Meta driver: %s", driver)
 	f, ok := metaDrivers[driver]
 	if !ok {
-		logger.Fatalf("Invalid meta driver: %s", driver)
+		return nil, fmt.Errorf("invalid meta driver: %s", driver)
 	}
 	if conf == nil {
 		conf = DefaultConf()
 	} else {
 		conf.SelfCheck()
 	}
-	m, err := f(driver, uri[p+3:], conf)
+	m, err := f(driver, addr, conf)
 	if err != nil {
-		logger.Fatalf("Meta %s is not available: %s", utils.RemovePassword(uri), err)
+		return nil, fmt.Errorf("meta %s is not available: %w", utils.RemovePassword(uri), err)
 	}
-	return m
+	return m, nil
 }
