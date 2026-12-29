@@ -20,6 +20,7 @@ import (
 	"context"
 	"errors"
 	"os"
+	"path/filepath"
 	"reflect"
 	"strings"
 	"testing"
@@ -62,6 +63,40 @@ func TestFileLookupStorageRoot(t *testing.T) {
 	}
 	if _, err := os.Stat(dir + "/name-key"); err != nil {
 		t.Fatal(err)
+	}
+}
+
+func TestFileListNativeRoot(t *testing.T) {
+	dir := t.TempDir()
+	name := "name-a"
+	if os.PathSeparator != '\\' {
+		name = `name-back\slash`
+	}
+	if err := os.WriteFile(filepath.Join(dir, name), nil, 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Mkdir(filepath.Join(dir, "name-dir"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		root, prefix string
+		want         []string
+	}{
+		{dir + "/", "name-", []string{name, "name-dir/"}},
+		{filepath.Join(dir, "name-"), "", []string{strings.TrimPrefix(name, "name-"), "dir/"}},
+	} {
+		store := &filestore{root: tc.root}
+		objs, _, _, err := store.List(t.Context(), tc.prefix, "", "", "/", 10, false)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var keys []string
+		for _, obj := range objs {
+			keys = append(keys, obj.Key())
+		}
+		if !reflect.DeepEqual(keys, tc.want) {
+			t.Errorf("List from %q = %q, want %q", tc.root, keys, tc.want)
+		}
 	}
 }
 

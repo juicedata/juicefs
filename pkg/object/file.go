@@ -24,7 +24,6 @@ import (
 	"io/fs"
 	"math/rand"
 	"os"
-	"path"
 	"path/filepath"
 	"runtime"
 	"sort"
@@ -411,7 +410,7 @@ func (d *filestore) List(ctx context.Context, prefix, marker, token, delimiter s
 	var dir string = d.root + prefix
 	var objs []Object
 	if !strings.HasSuffix(dir, dirSuffix) {
-		dir = path.Dir(dir)
+		dir = filepath.ToSlash(filepath.Dir(dir))
 		if !strings.HasSuffix(dir, dirSuffix) {
 			dir += dirSuffix
 		}
@@ -438,7 +437,7 @@ func (d *filestore) List(ctx context.Context, prefix, marker, token, delimiter s
 	}
 	root := d.listedPathPrefix()
 	for _, e := range entries {
-		p := path.Join(dir, e.Name())
+		p := filepath.ToSlash(filepath.Join(dir, e.Name()))
 		if e.IsDir() {
 			p = p + "/"
 		}
