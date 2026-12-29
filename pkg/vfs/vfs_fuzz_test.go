@@ -19,6 +19,7 @@ type noopSecReader struct{ DataReader }
 func (noopSecReader) Open(Ino, uint64) FileReader    { return nil }
 func (noopSecReader) Truncate(Ino, uint64)           {}
 func (noopSecReader) Invalidate(Ino, uint64, uint64) {}
+func (noopSecReader) Close()                         {}
 
 type noopSecWriter struct{ DataWriter }
 

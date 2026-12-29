@@ -720,6 +720,9 @@ type dataReader struct {
 	readAheadTotal uint64
 	maxRequests    int
 	maxRetries     uint32
+	stopCh         chan struct{}
+	doneCh         chan struct{}
+	closeOnce      sync.Once
 }
 
 func NewDataReader(conf *Config, m meta.Meta, store chunk.ChunkStore) DataReader {
@@ -738,6 +741,8 @@ func NewDataReader(conf *Config, m meta.Meta, store chunk.ChunkStore) DataReader
 		readAheadMax:   uint64(readAheadMax),
 		maxRequests:    readAheadMax/conf.Chunk.BlockSize*readSessions + 1,
 		maxRetries:     uint32(conf.Meta.Retries),
+		stopCh:         make(chan struct{}),
+		doneCh:         make(chan struct{}),
 	}
 	go r.checkReadBuffer()
 	return r
@@ -749,19 +754,101 @@ func (r *dataReader) readBufferUsed() int64 {
 }
 
 func (r *dataReader) checkReadBuffer() {
+	defer close(r.doneCh)
+	ticker := time.NewTicker(time.Second)
+	defer ticker.Stop()
 	for {
-		r.Lock()
-		for _, f := range r.files {
-			for f != nil {
-				r.Unlock()
-				f.releaseIdleBuffer()
-				r.Lock()
-				f = f.next
+		select {
+		case <-r.stopCh:
+			return
+		case <-ticker.C:
+			r.releaseIdleBuffers()
+		}
+	}
+}
+
+// snapshotReaders returns the current reader list. The caller must not hold
+// r.Lock while using the returned readers, because reader methods may lock r.
+func (r *dataReader) snapshotReaders() []*fileReader {
+	r.Lock()
+	defer r.Unlock()
+	readers := make([]*fileReader, 0, len(r.files))
+	for _, f := range r.files {
+		for f != nil {
+			readers = append(readers, f)
+			f = f.next
+		}
+	}
+	return readers
+}
+
+// releaseIdleBuffers snapshots the reader list under the lock and releases
+// idle buffers after unlocking, so concurrent Open/Close cannot mutate the
+// map while it is being iterated.
+func (r *dataReader) releaseIdleBuffers() {
+	for _, f := range r.snapshotReaders() {
+		f.releaseIdleBuffer()
+	}
+}
+
+// drainBuffers marks all readers as closing and drops their cached slices.
+// Slices held by active reads are marked for removal and deleted when the
+// read releases its reference.
+func (r *dataReader) drainBuffers() {
+	for _, f := range r.snapshotReaders() {
+		f.drainBuffers()
+	}
+}
+
+// waitSlicesDrained waits until all readers have released their slices, or
+// until the timeout expires. Reads are aborted by drainBuffers via closing.
+func (r *dataReader) waitSlicesDrained(timeout time.Duration) {
+	deadline := time.Now().Add(timeout)
+	for {
+		pending := false
+		for _, f := range r.snapshotReaders() {
+			if f.hasSlices() {
+				pending = true
+				break
 			}
 		}
-		r.Unlock()
-		time.Sleep(time.Second)
+		if !pending || time.Now().After(deadline) {
+			return
+		}
+		time.Sleep(10 * time.Millisecond)
 	}
+}
+
+// drainBuffers drops cached slices and marks the reader as closing so that
+// active reads stop instead of starting new slices.
+func (f *fileReader) drainBuffers() {
+	f.Lock()
+	f.closing = true
+	f.visit(func(s *sliceReader) bool {
+		s.drop()
+		return true
+	})
+	f.Unlock()
+}
+
+func (f *fileReader) hasSlices() bool {
+	f.Lock()
+	defer f.Unlock()
+	return f.slices != nil
+}
+
+// Close drains cached buffers, stops the background buffer reclaimer, and
+// waits for it to exit. It is safe to call multiple times.
+func (r *dataReader) Close() {
+	r.closeOnce.Do(func() {
+		r.drainBuffers()
+		r.waitSlicesDrained(5 * time.Second)
+		close(r.stopCh)
+		select {
+		case <-r.doneCh:
+		case <-time.After(5 * time.Second):
+		}
+	})
 }
 
 func (r *dataReader) Open(inode Ino, length uint64) FileReader {

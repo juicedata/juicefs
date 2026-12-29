@@ -649,6 +649,7 @@ func mount(c *cli.Context) error {
 		return nil
 	})
 	v := vfs.NewVFS(vfsConf, metaCli, store, registerer, registry)
+	defer v.Close()
 	installHandler(metaCli, mp, v, blob)
 	v.UpdateFormat = updateFormat(c)
 	initBackgroundTasks(c, vfsConf, metaConf, metaCli, blob, registerer, registry)

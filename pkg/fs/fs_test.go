@@ -1326,7 +1326,7 @@ func TestCloseStopsGoroutines(t *testing.T) {
 			buf = make([]byte, len(buf)*2)
 		}
 		var cnt int
-		for _, fn := range []string{"cleanupAttrCache(", "cleanupEntryCache(", "flushLog("} {
+		for _, fn := range []string{"cleanupAttrCache(", "cleanupEntryCache(", "flushLog(", "checkReadBuffer("} {
 			cnt += strings.Count(string(buf), fn)
 		}
 		return cnt
