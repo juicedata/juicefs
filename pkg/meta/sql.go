@@ -3288,12 +3288,12 @@ func (m *dbMeta) doBatchUnlink(ctx Context, parent Ino, entries []*Entry, delta 
 
 			// execute SQL statements in batches
 			if len(sustainedIns) > 0 {
-				if err := mustInsert(s, sustainedIns...); err != nil {
+				if err := m.mustInsertBatch(s, sustainedIns); err != nil {
 					return err
 				}
 			}
 			if len(delfilesIns) > 0 {
-				if err := mustInsert(s, delfilesIns...); err != nil {
+				if err := m.mustInsertBatch(s, delfilesIns); err != nil {
 					return err
 				}
 			}
@@ -3313,7 +3313,7 @@ func (m *dbMeta) doBatchUnlink(ctx Context, parent Ino, entries []*Entry, delta 
 				}
 			}
 			if len(edgesIns) > 0 {
-				if err := mustInsert(s, edgesIns...); err != nil {
+				if err := m.mustInsertBatch(s, edgesIns); err != nil {
 					return err
 				}
 			}
