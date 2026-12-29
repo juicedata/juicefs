@@ -635,7 +635,17 @@ func mount(c *cli.Context) error {
 	// Wrap the default registry, all prometheus.MustRegister() calls should be afterwards
 	registerer, registry := wrapRegister(c, mp, format.Name)
 
+	cacheDirs := []string{}
+	if chunkConf.Writeback {
+		chunkConf.ResolvedCacheDirs = &cacheDirs
+	}
 	store := chunk.NewCachedStore(blob, *chunkConf, registerer)
+	for i, dir := range cacheDirs {
+		cacheDirs[i], err = filepath.Abs(strings.TrimSpace(dir))
+		if err != nil {
+			return fmt.Errorf("resolve cache directory %q: %w", dir, err)
+		}
+	}
 	registerMetaMsg(metaCli, store, chunkConf)
 
 	err = metaCli.NewSession(true)

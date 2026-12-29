@@ -19,10 +19,8 @@ package cmd
 import (
 	"encoding/json"
 	"fmt"
-	"io/fs"
 	"os"
 	"os/exec"
-	"path"
 	"path/filepath"
 	"runtime"
 	"time"
@@ -97,57 +95,62 @@ func doUmount(mp string, force bool) error {
 	return err
 }
 
+func readStagingDirs(mp string) ([]string, error) {
+	raw, err := readConfig(mp)
+	if os.IsNotExist(err) {
+		return nil, errors.New("not a JuiceFS mount point")
+	}
+	if err != nil {
+		return nil, errors.Wrap(err, "failed to read config")
+	}
+	var conf vfs.Config
+	if err := json.Unmarshal(raw, &conf); err != nil {
+		return nil, errors.Wrap(err, "failed to parse config")
+	}
+	if conf.Chunk == nil {
+		return nil, errors.New("missing chunk config")
+	}
+	if !conf.Chunk.Writeback {
+		return nil, nil
+	}
+	return conf.Chunk.StagingDirs()
+}
+
 func umount(ctx *cli.Context) error {
 	setup(ctx, 1)
 	mp := ctx.Args().Get(0)
+	var dirs []string
 	if ctx.Bool("flush") {
-		raw, err := readConfig(mp)
+		var err error
+		dirs, err = readStagingDirs(mp)
 		if err != nil {
-			if os.IsNotExist(err) {
-				return fmt.Errorf("not a JuiceFS mount point")
-			}
-			return errors.Wrap(err, "failed to read config")
+			return err
 		}
-
-		var conf vfs.Config
-		if err = json.Unmarshal(raw, &conf); err != nil {
-			return errors.Wrap(err, "failed to parse config")
-		}
-		if conf.Chunk.Writeback {
-			stagingDir := path.Join(conf.Chunk.CacheDir, "rawstaging")
-			if err := waitWritebackComplete(stagingDir); err != nil {
-				return err
-			}
-			defer func() {
-				size, _ := fileSizeInDir(stagingDir)
-				clearLastLine()
-				if size == 0 {
-					fmt.Println("\rAll staging chunks are flushed")
-				} else {
-					fmt.Printf("\r%s staging chunks are not flushed\n", humanize.IBytes(size))
-				}
-			}()
+		if err := waitWritebackComplete(dirs); err != nil {
+			return err
 		}
 	}
-	return doUmount(mp, ctx.Bool("force"))
+	if err := doUmount(mp, ctx.Bool("force")); err != nil || len(dirs) == 0 {
+		return err
+	}
+	clearLastLine()
+	size, err := stagingSize(dirs)
+	if err != nil {
+		logger.Warnf("failed to check staging directories: %s", err)
+	} else if size == 0 {
+		fmt.Println("\rAll staging chunks are flushed")
+	} else {
+		fmt.Printf("\r%s staging chunks are not flushed\n", humanize.IBytes(size))
+	}
+	return nil
 }
 
-func waitWritebackComplete(stagingDir string) error {
+func waitWritebackComplete(dirs []string) error {
 	lastLeft := uint64(0)
 	for {
-		_, err := os.Stat(stagingDir)
-		if err != nil {
-			if os.IsNotExist(err) {
-				return nil
-			}
-			return errors.Wrap(err, "failed to read staging directory")
-		}
 		start := time.Now()
-		size, err := fileSizeInDir(stagingDir)
+		size, err := stagingSize(dirs)
 		if err != nil {
-			if os.IsNotExist(err) {
-				continue
-			}
 			return errors.Wrap(err, "failed to read staging directory")
 		}
 		if lastLeft == 0 {
@@ -174,18 +177,23 @@ func waitWritebackComplete(stagingDir string) error {
 	}
 }
 
-func fileSizeInDir(dir string) (uint64, error) {
+func stagingSize(dirs []string) (uint64, error) {
 	var size uint64
-	err := filepath.WalkDir(dir, func(name string, d fs.DirEntry, err error) error {
-		if d != nil && !d.IsDir() {
-			fi, _ := d.Info()
-			if fi != nil {
-				size += uint64(fi.Size())
+	for _, dir := range dirs {
+		err := filepath.Walk(dir, func(_ string, info os.FileInfo, err error) error {
+			if os.IsNotExist(err) {
+				return nil
 			}
+			if err == nil && !info.IsDir() {
+				size += uint64(info.Size())
+			}
+			return err
+		})
+		if err != nil {
+			return 0, err
 		}
-		return nil
-	})
-	return size, err
+	}
+	return size, nil
 }
 
 func clearLastLine() {

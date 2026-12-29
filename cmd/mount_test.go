@@ -24,6 +24,7 @@ import (
 	"net/http"
 	"net/url"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"reflect"
 	"runtime"
@@ -31,6 +32,7 @@ import (
 	"sync"
 	"syscall"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/juicedata/juicefs/pkg/version"
@@ -323,6 +325,57 @@ func TestUmount(t *testing.T) {
 	if inode == 1 {
 		t.Fatalf("umount failed: inode of %s is 1", testMountPoint)
 	}
+}
+
+func TestStagingSize(t *testing.T) {
+	first, second := t.TempDir(), t.TempDir()
+	block := filepath.Join(first, "block")
+	require.NoError(t, os.WriteFile(block, []byte("ab"), 0600))
+	require.NoError(t, os.WriteFile(filepath.Join(second, "block"), []byte("cde"), 0600))
+	size, err := stagingSize([]string{first, second})
+	require.NoError(t, err)
+	require.Equal(t, uint64(5), size)
+
+	_, err = stagingSize([]string{filepath.Join(block, "rawstaging")})
+	require.Error(t, err)
+}
+
+func TestReadStagingDirsUsesMountedDisks(t *testing.T) {
+	mp := t.TempDir()
+	first := filepath.Join(mp, "disk1")
+	require.NoError(t, os.Mkdir(first, 0755))
+	conf := fmt.Sprintf(`{"Chunk":{"Writeback":true,"CacheDir":%q,"ResolvedCacheDirs":[%q]}}`, filepath.Join(mp, "disk*"), first)
+	require.NoError(t, os.WriteFile(filepath.Join(mp, ".config"), []byte(conf), 0600))
+	require.NoError(t, os.Mkdir(filepath.Join(mp, "disk2"), 0755))
+	dirs, err := readStagingDirs(mp)
+	require.NoError(t, err)
+	require.Equal(t, []string{filepath.Join(first, "rawstaging")}, dirs)
+}
+
+func TestUmountFlushMultipleCacheDirs(t *testing.T) {
+	if runtime.GOOS != "linux" && runtime.GOOS != "darwin" {
+		t.Skip("requires an external unmount command")
+	}
+	mp := t.TempDir()
+	t.Setenv("PATH", t.TempDir())
+	first, second := t.TempDir(), t.TempDir()
+	block := filepath.Join(second, "rawstaging", "block")
+	require.NoError(t, os.Mkdir(filepath.Dir(block), 0755))
+	require.NoError(t, os.WriteFile(block, []byte("data"), 0600))
+
+	dirs := first + string(os.PathListSeparator) + second
+	conf := fmt.Sprintf(`{"Chunk":{"CacheDir":%q,"Writeback":true}}`, dirs)
+	require.NoError(t, os.WriteFile(filepath.Join(mp, ".config"), []byte(conf), 0600))
+
+	synctest.Test(t, func(t *testing.T) {
+		app := &cli.App{Flags: globalFlags(), Commands: []*cli.Command{cmdUmount()}}
+		done := make(chan error, 1)
+		go func() { done <- app.Run([]string{"juicefs", "--no-agent", "umount", "--flush", mp}) }()
+		synctest.Wait()
+		assert.Empty(t, done, "umount returned while a staged block was still present")
+		require.NoError(t, os.Remove(block))
+		require.ErrorIs(t, <-done, exec.ErrNotFound)
+	})
 }
 
 func tryMountTemp(t *testing.T, bucket *string, extraFormatOpts []string, extraMountOpts []string) error {

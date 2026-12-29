@@ -731,7 +731,7 @@ juicefs umount /mnt/jfs
 |项 | 说明|
 |-|-|
 |`-f, --force`|强制卸载一个忙碌的文件系统 (默认：false)|
-|`--flush` <VersionAdd>1.1</VersionAdd>|等待所有暂存块被刷新 (默认值：false)|
+|`--flush` <VersionAdd>1.1</VersionAdd>|等待挂载时选定的所有缓存目录中的暂存块上传完成后再卸载。对于旧版客户端创建的挂载，命令会重新展开缓存目录通配符。如果某个模式没有匹配项或因读取错误无法完整展开，命令将报错并取消卸载 (默认值：false)|
 
 ### `juicefs gateway` {#gateway}
 
