@@ -88,7 +88,7 @@ func logit(ctx Context, method string, err syscall.Errno, format string, args ..
 	t := utils.Now()
 	ts := t.Format("2006.01.02 15:04:05.000000")
 	cmd += fmt.Sprintf(" - %s <%.6f>", strerr(err), used.Seconds())
-	if ctx.Pid() != 0 && used >= time.Second*10 {
+	if used >= time.Second*10 {
 		logger.Infof("slow operation: %s", cmd)
 	}
 	line := fmt.Appendf(nil, "%s [uid:%d,gid:%d,pid:%d] %s\n", ts, ctx.Uid(), ctx.Gid(), ctx.Pid(), cmd)

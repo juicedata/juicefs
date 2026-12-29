@@ -16,6 +16,8 @@ Different JuiceFS clients print logs in different ways, which are described as f
 
 ### Mount point
 
+The client logs file system operations that take 10 seconds or longer at INFO level, even when the caller PID is unavailable (for example, when the application and the CSI mount pod use different PID namespaces).
+
 When a JuiceFS file system is mounted with the [`-d` option](../reference/command_reference.mdx#mount) (indicating running in the background), it will print logs to the system log file and local log file simultaneously. Depending on which user is running when mounting the file system, the paths of the local log files are slightly different. For root, the local log file locates at `/var/log/juicefs.log`, while it locates at `$HOME/.juicefs/juicefs.log` for non-root users. Please refer to [`--log` option](../reference/command_reference.mdx#mount) for details.
 
 Depending on the operating system, there are different commands to retrieve system logs or read local log files directly.
