@@ -25,6 +25,22 @@ import (
 	"testing"
 )
 
+func TestFileLookupPathAliases(t *testing.T) {
+	store := &filestore{root: t.TempDir() + "/"}
+	for _, key := range []string{"a", "dir/a"} {
+		if err := store.Put(t.Context(), key, strings.NewReader(key)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, key := range []string{"./a", "dir//a", "dir//"} {
+		for _, follow := range []bool{false, true} {
+			if obj, err := store.Lookup(t.Context(), key, follow); obj != nil || !errors.Is(err, os.ErrNotExist) {
+				t.Errorf("Lookup(%q, follow=%t) = %v, %v; want absent", key, follow, obj, err)
+			}
+		}
+	}
+}
+
 func TestFileLookupSymlinkAncestor(t *testing.T) {
 	store := &filestore{root: t.TempDir() + "/"}
 	if err := store.Put(t.Context(), "dir/real/sub/file", strings.NewReader("data")); err != nil {

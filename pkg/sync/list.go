@@ -334,6 +334,8 @@ func startObject(ctx context.Context, store object.ObjectStorage, key string, fo
 	return obj, nil
 }
 
+var errStartLookup = errors.New("inclusive start lookup failed")
+
 func listAll(ctx context.Context, store object.ObjectStorage, prefix, start, end string, followLink, includeStart bool, sortDir string) (<-chan object.Object, error) {
 	// A parallel walk can reach the end directory as a separate prefix.
 	// Only the directory itself can match, even if the start is earlier.
@@ -353,7 +355,7 @@ func listAll(ctx context.Context, store object.ObjectStorage, prefix, start, end
 	if includeStart && start != "" && (end == "" || start <= end) && strings.HasPrefix(start, prefix) {
 		obj, err := startObject(ctx, store, start, followLink, sortDir != "")
 		if err != nil {
-			return nil, err
+			return nil, fmt.Errorf("%w: %w", errStartLookup, err)
 		}
 		if obj != nil {
 			logger.Debugf("Found start key: %s from %s in %s", start, store, time.Since(startTime))

@@ -92,16 +92,19 @@ func startSingleProducer(ctx context.Context, tasks chan<- object.Object, src, d
 	srckeys, err := listAll(srcCtx, src, prefix, startAfter, end, !config.Links, includeStart, config.ExternalSortDir)
 	if err != nil {
 		if errors.Is(err, os.ErrPermission) {
-			logger.Warnf("skip %s%s: %s", src, prefix, err)
 			if config.DeleteDst {
 				markSkipDeleteDst()
 			}
+			if errors.Is(err, errStartLookup) {
+				return fmt.Errorf("list %s: %w", src, err)
+			}
+			logger.Warnf("skip %s%s: %s", src, prefix, err)
 			if checkpointMgr != nil {
 				checkpointMgr.MarkListDone(prefix)
 			}
 			return nil
 		}
-		return fmt.Errorf("list %s: %s", src, err)
+		return fmt.Errorf("list %s: %w", src, err)
 	}
 
 	var dstkeys <-chan object.Object
@@ -112,7 +115,7 @@ func startSingleProducer(ctx context.Context, tasks chan<- object.Object, src, d
 	} else {
 		dstkeys, err = listAll(listCtx, dst, prefix, startAfter, end, !config.Links, includeStart, config.ExternalSortDir)
 		if err != nil {
-			return fmt.Errorf("list %s: %s", dst, err)
+			return fmt.Errorf("list %s: %w", dst, err)
 		}
 	}
 	return produce(ctx, tasks, srckeys, dstkeys, config, checkpointMgr, prefix)
@@ -516,7 +519,7 @@ func startProducer(ctx context.Context, tasks chan<- object.Object, src, dst obj
 			return err
 		}
 	}
-	if config.ListThreads <= 1 || listDepth <= 0 || prefix != "" && prefix == config.End {
+	if config.ListThreads <= 1 || listDepth <= 0 || prefix != "" && (prefix == config.Start || prefix == config.End) {
 		return startSingleProducer(ctx, tasks, src, dst, prefix, config, checkpointMgr)
 	}
 

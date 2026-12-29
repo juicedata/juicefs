@@ -349,6 +349,23 @@ func TestSyncKeyRange(t *testing.T) {
 	}
 }
 
+func TestSyncKeyRangePathAliases(t *testing.T) {
+	src, _ := object.CreateStorage("file", t.TempDir()+"/", "", "", "")
+	for alias, key := range map[string]string{"./a": "a", "dir//a": "dir/a"} {
+		t.Run(alias, func(t *testing.T) {
+			dst, _ := object.CreateStorage("file", t.TempDir()+"/", "", "", "")
+			putObjects(t, dst, key)
+			cfg := newTestConfig()
+			cfg.Start, cfg.End, cfg.ListThreads = alias, alias, 1
+			cfg.DeleteDst, cfg.EnableCheckpoint = true, false
+			if err := Sync(ctx, src, dst, cfg); err != nil {
+				t.Fatal(err)
+			}
+			assertDstHasKeys(t, dst, key)
+		})
+	}
+}
+
 func TestListRangeResume(t *testing.T) {
 	src, _ := object.CreateStorage("file", t.TempDir()+"/", "", "", "")
 	putObjects(t, src, "dir/a", "dir/b", "dir/c")
@@ -955,6 +972,21 @@ func TestSyncWebDAVDirectoryStart(t *testing.T) {
 			assertDstHasKeys(t, dst, "dir/")
 		})
 	}
+}
+
+func TestSyncKeyRangeWebDAVStartDirectory(t *testing.T) {
+	base, _ := object.CreateStorage("file", t.TempDir()+"/", "", "", "")
+	src := omitDirObjectStore{base}
+	dst, _ := object.CreateStorage("file", t.TempDir()+"/", "", "", "")
+	putObjects(t, src, "dir/")
+	putObjects(t, dst, "dir/")
+	cfg := newTestConfig()
+	cfg.Start, cfg.ListThreads, cfg.ListDepth = "dir/", 2, 2
+	cfg.Dirs, cfg.DeleteDst, cfg.EnableCheckpoint = true, true, false
+	if err := Sync(ctx, src, dst, cfg); err != nil {
+		t.Fatal(err)
+	}
+	assertDstHasKeys(t, dst, "dir/")
 }
 
 type continueKeyStore struct {
@@ -2692,7 +2724,15 @@ func TestSyncCancel(t *testing.T) {
 
 type permDenyListStore struct {
 	object.ObjectStorage
-	deny map[string]error
+	deny     map[string]error
+	denyHead map[string]error
+}
+
+func (s *permDenyListStore) Head(ctx context.Context, key string) (object.Object, error) {
+	if err := s.denyHead[key]; err != nil {
+		return nil, err
+	}
+	return s.ObjectStorage.Head(ctx, key)
 }
 
 func (s *permDenyListStore) List(ctx context.Context, prefix, startAfter, token, delimiter string, limit int64, followLink bool) ([]object.Object, bool, string, error) {
@@ -2707,6 +2747,29 @@ func (s *permDenyListStore) List(ctx context.Context, prefix, startAfter, token,
 
 func (s *permDenyListStore) ListAll(ctx context.Context, prefix, marker string, followLink bool) (<-chan object.Object, error) {
 	return nil, utils.ErrNotSUP
+}
+
+func TestSyncKeyRangeStartPermission(t *testing.T) {
+	base, _ := object.CreateStorage("file", t.TempDir()+"/", "", "", "")
+	dst, _ := object.CreateStorage("file", t.TempDir()+"/", "", "", "")
+	putObjects(t, base, "secret/file", "z")
+	src := &permDenyListStore{
+		ObjectStorage: base,
+		deny:          map[string]error{"secret/file": os.ErrPermission, "secret/": os.ErrPermission},
+		denyHead:      map[string]error{"secret/file": os.ErrPermission},
+	}
+	cfg := newTestConfig()
+	cfg.Start, cfg.ListThreads = "secret/file", 1
+	if err := Sync(ctx, src, dst, cfg); !errors.Is(err, os.ErrPermission) {
+		t.Fatalf("Sync returned %v, want start key permission error", err)
+	}
+	ckpt, err := NewCheckpointManager(src, dst, cfg).Load()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if root := ckpt.PrefixState[""]; root == nil || root.ListDone {
+		t.Fatal("expected an unfinished root prefix in the saved checkpoint")
+	}
 }
 
 func TestSyncPermissionDeniedDir(t *testing.T) {

@@ -135,6 +135,12 @@ func (d *filestore) Lookup(_ context.Context, key string, follow bool) (Object, 
 	if err != nil {
 		return nil, err
 	}
+	// List builds keys from directory entries. A path cleaned by d.path
+	// can name the same file without ever appearing under that spelling.
+	requestedPath := strings.TrimSuffix(filepath.ToSlash(d.root)+key, dirSuffix)
+	if key != "" && requestedPath != strings.TrimSuffix(filepath.ToSlash(p), dirSuffix) {
+		return nil, os.ErrNotExist
+	}
 	if !follow {
 		// Lstat only preserves the final link. Check each directory below
 		// the configured root (or its parent for a filename prefix) first.
