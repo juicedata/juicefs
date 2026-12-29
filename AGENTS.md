@@ -1,6 +1,8 @@
 # AGENTS.md
 
 Read and follow [CONTRIBUTING.md](CONTRIBUTING.md) before starting work.
+Follow the relevant [issue template](.github/ISSUE_TEMPLATE) or
+[PR template](.github/PULL_REQUEST_TEMPLATE.md).
 
 JuiceFS is a POSIX-compatible distributed file system written in Go
 (`module github.com/juicedata/juicefs`). A client coordinates a **metadata engine**
@@ -26,20 +28,14 @@ and **object storage**, exposing POSIX (FUSE) and an S3 gateway, plus Java/Hadoo
 
 ## Build
 
-```sh
-make juicefs                 # standard build -> ./juicefs
-STATIC=1 make juicefs        # static binary (needs musl-gcc)
-make BUILD=debug all         # debug build (-N -l)
-make juicefs.lite            # minimal build, most backends disabled
-make juicefs.ceph            # -tags ceph
-make juicefs.fdb             # -tags fdb (FoundationDB)
-```
+Run `make juicefs` to build `./juicefs`. See the [Makefile](Makefile)
+for other build targets.
 
-Local volume for manual testing (SQLite metadata):
+For local testing with SQLite metadata:
 
 ```sh
-./juicefs format sqlite3://test.db myjfs    # create a volume
-./juicefs mount  sqlite3://test.db /tmp/jfs # mount it
+./juicefs format sqlite3://test.db myjfs
+./juicefs mount sqlite3://test.db /tmp/jfs
 ```
 
 ## Test
@@ -55,11 +51,9 @@ See [CI](.github/workflows/unittests.yml) for setup.
 
 ## Agent boundaries
 
-- Prioritize correctness and data integrity. Verify APIs, defaults and behavior
-  against the code. Never bypass safety checks.
+- Prioritize correctness and data integrity. Verify claims against the code. Distinguish observations from hypotheses.
+- Report only checks you actually ran and their results.
 - Do not hand-edit generated code or vendored dependencies.
 - Match existing conventions in the file you are editing.
-- Confirm before destructive or hard-to-reverse actions (deleting files, force pushes,
-  schema/data changes).
 - Keep single-use logic inline unless a helper isolates a complex operation
   or gives it a name that makes the caller easier to read.
