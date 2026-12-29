@@ -2007,16 +2007,42 @@ func testSQLExactEdgeCAS(t *testing.T, m *dbMeta) {
 		insert(&replacement)
 		defer remove(replacement.Id)
 
-		_, err := m.db.Transaction(func(session *xorm.Session) (interface{}, error) {
-			return nil, deleteEdges(session, stale)
+		current := slices.Clone(stale)
+		current[0] = replacement
+		ids := make([]int64, len(current))
+		for index := range current {
+			ids[index] = current[index].Id
+		}
+		checkDelete := func(test *testing.T, batch []edge, wantErr error, wantRemaining int64) {
+			test.Helper()
+			_, err := m.db.Transaction(func(session *xorm.Session) (interface{}, error) {
+				return nil, deleteEdges(session, batch)
+			})
+			require.ErrorIs(test, err, wantErr)
+			remaining, err := m.db.In("id", ids).Count(&edge{})
+			require.NoError(test, err)
+			require.Equal(test, wantRemaining, remaining)
+		}
+
+		checkDelete(t, stale, errEdgeChanged, int64(len(current)))
+		for _, tc := range []struct {
+			name   string
+			change func(*edge)
+		}{
+			{"parent", func(item *edge) { item.Parent++ }},
+			{"name", func(item *edge) { item.Name = []byte("batch-\xfe-0") }},
+			{"inode", func(item *edge) { item.Inode++ }},
+			{"type", func(item *edge) { item.Type = TypeSymlink }},
+		} {
+			t.Run(tc.name, func(test *testing.T) {
+				mismatch := slices.Clone(current)
+				tc.change(&mismatch[0])
+				checkDelete(test, mismatch, errEdgeChanged, int64(len(current)))
+			})
+		}
+		t.Run("refreshed", func(test *testing.T) {
+			checkDelete(test, current, nil, 0)
 		})
-		if !errors.Is(err, errEdgeChanged) {
-			t.Fatalf("delete stale batch: got %v, want %v", err, errEdgeChanged)
-		}
-		get(replacement.Id)
-		for _, item := range stale[1:] {
-			get(item.Id)
-		}
 	})
 
 	t.Run("BatchAffectedRowsRollback", func(t *testing.T) {
