@@ -2127,6 +2127,10 @@ func deleteEdges(s *xorm.Session, edges []edge) error {
 	if len(edges) == 0 {
 		return nil
 	}
+	if len(edges) >= 32 && s.Engine().DriverName() == "pgx" &&
+		!slices.ContainsFunc(edges, func(item edge) bool { return item.Id <= 0 }) {
+		return deleteEdgesPostgres(s, edges)
+	}
 	q := s.Table(&edge{})
 	for i := range edges {
 		e := &edges[i]
@@ -2147,6 +2151,38 @@ func deleteEdges(s *xorm.Session, edges []edge) error {
 		return err
 	}
 	if n != int64(len(edges)) {
+		return errEdgeChanged
+	}
+	return nil
+}
+
+func deleteEdgesPostgres(s *xorm.Session, edges []edge) error {
+	ids := make([]int64, len(edges))
+	parents := make([]int64, len(edges))
+	names := make([][]byte, len(edges))
+	inodes := make([]int64, len(edges))
+	types := make([]int16, len(edges))
+	for index, item := range edges {
+		ids[index] = item.Id
+		parents[index] = int64(item.Parent)
+		names[index] = item.Name
+		inodes[index] = int64(item.Inode)
+		types[index] = int16(item.Type)
+	}
+	engine := s.Engine()
+	table := engine.Quote(engine.TableName(&edge{}, true))
+	result, err := s.Exec("DELETE FROM "+table+` AS target
+		USING unnest(?::bigint[], ?::bigint[], ?::bytea[], ?::bigint[], ?::smallint[]) AS expected(id, parent, name, inode, type)
+		WHERE (target.id, target.parent, target.name, target.inode, target.type)
+		    = (expected.id, expected.parent, expected.name, expected.inode, expected.type)`, ids, parents, names, inodes, types)
+	if err != nil {
+		return err
+	}
+	affected, err := result.RowsAffected()
+	if err != nil {
+		return err
+	}
+	if affected != int64(len(edges)) {
 		return errEdgeChanged
 	}
 	return nil

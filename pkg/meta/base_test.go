@@ -1992,6 +1992,33 @@ func testSQLExactEdgeCAS(t *testing.T, m *dbMeta) {
 		}
 	})
 
+	t.Run("BatchDeleteRejectsABA", func(t *testing.T) {
+		stale := make([]edge, 32)
+		for index := range stale {
+			stale[index] = edge{Parent: RootInode, Name: []byte(fmt.Sprintf("batch-\xff-%d", index)), Inode: 401, Type: TypeFile}
+			insert(&stale[index])
+			if index != 0 {
+				defer remove(stale[index].Id)
+			}
+		}
+		remove(stale[0].Id)
+		replacement := stale[0]
+		replacement.Id = 0
+		insert(&replacement)
+		defer remove(replacement.Id)
+
+		_, err := m.db.Transaction(func(session *xorm.Session) (interface{}, error) {
+			return nil, deleteEdges(session, stale)
+		})
+		if !errors.Is(err, errEdgeChanged) {
+			t.Fatalf("delete stale batch: got %v, want %v", err, errEdgeChanged)
+		}
+		get(replacement.Id)
+		for _, item := range stale[1:] {
+			get(item.Id)
+		}
+	})
+
 	t.Run("BatchAffectedRowsRollback", func(t *testing.T) {
 		first := edge{Parent: RootInode, Name: []byte("sql-c05-batch-first"), Inode: 301, Type: TypeFile}
 		second := edge{Parent: RootInode, Name: []byte("sql-c05-batch-second"), Inode: 302, Type: TypeFile}
