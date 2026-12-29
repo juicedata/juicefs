@@ -23,6 +23,7 @@ import (
 	"os"
 	"runtime"
 	"sort"
+	"strings"
 	"sync"
 	"syscall"
 	"time"
@@ -1096,6 +1097,13 @@ const (
 	_SECURITY_ACL_DEFAULT = "system.posix_acl_default"
 )
 
+func (v *VFS) checkUserXattrPermission(ctx Context, ino Ino, name string, mask uint8) syscall.Errno {
+	if !strings.HasPrefix(name, "user.") {
+		return 0
+	}
+	return v.Meta.Access(ctx, ino, mask, nil)
+}
+
 func isXattrEnabled(conf *Config, name string) bool {
 	switch name {
 	case _SECURITY_CAPABILITY:
@@ -1139,6 +1147,9 @@ func (v *VFS) SetXattr(ctx Context, ino Ino, name string, value []byte, flags ui
 		err = syscall.ENOTSUP
 		return
 	}
+	if err = v.checkUserXattrPermission(ctx, ino, name, MODE_MASK_W); err != 0 {
+		return
+	}
 
 	if typ, ok := aclTypes[name]; ok {
 		var rule *acl.Rule
@@ -1180,6 +1191,9 @@ func (v *VFS) GetXattr(ctx Context, ino Ino, name string, size uint32) (value []
 	if len(name) == 0 {
 		err = syscall.EINVAL
 		return
+	}
+	if err = v.checkUserXattrPermission(ctx, ino, name, MODE_MASK_R); err != 0 {
+		return nil, err
 	}
 
 	if typ, ok := aclTypes[name]; ok {
@@ -1231,6 +1245,9 @@ func (v *VFS) RemoveXattr(ctx Context, ino Ino, name string) (err syscall.Errno)
 
 	if !isXattrEnabled(v.Conf, name) {
 		err = syscall.ENOTSUP
+		return
+	}
+	if err = v.checkUserXattrPermission(ctx, ino, name, MODE_MASK_W); err != 0 {
 		return
 	}
 
