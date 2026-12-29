@@ -31,6 +31,12 @@
 - We use [golangci-lint](https://golangci-lint.run) for static analysis.
   See [`.golangci.yml`](.golangci.yml) for configuration.
 
+## Compatibility Requirements
+
+- Keep metadata and dump/load formats backward compatible. Older clients must not silently drop new fields when rewriting records.
+- If mixed client versions are unsafe, raise `MinClientVersion` and wait for older clients to exit before enabling the change.
+- Preserve [FUSE option names and defaults](pkg/fuse/fuse.go). Check how [graceful restarts](cmd/mount_unix.go) normalize older configurations and compare [`FuseOptions` using `StripOptions`](pkg/vfs/vfs.go).
+
 ## Sign the CLA
 
 Before you can contribute to JuiceFS, you will need to sign the [Contributor License Agreement](https://cla-assistant.io/juicedata/juicefs). There're a CLA assistant to guide you when you first time submit a pull request.
@@ -41,7 +47,8 @@ Before you can contribute to JuiceFS, you will need to sign the [Contributor Lic
 - Keep PRs small and focused. Submit unrelated features, refactoring and formatting changes separately. Explain the benefit of style-only changes.
 - Cover behavior changes with focused regression tests, reusing existing coverage where it already verifies the behavior. Record the commands and results, and identify checks you could not run. Documentation-only changes do not need code tests.
 - Keep related test cases together by extending existing tests where practical.
-- Follow the [version compatibility requirements](AGENTS.md#version-compatibility) and explain any impact on compatibility or failure recovery.
+- For behavior changes in `pkg/meta/`, use shared tests to verify identical behavior across Redis, SQL and KV.
+- Explain any impact on [compatibility](#compatibility-requirements) or failure recovery.
 - Update the relevant English and Chinese documentation for user-facing behavior changes.
 - Review your own diff, follow the coding style, and use explanatory commit messages.
 
