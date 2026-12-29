@@ -292,8 +292,13 @@ func (m *cacheManager) exist(key string) (string, bool) {
 
 func (m *cacheManager) remove(key string, staging bool) {
 	store := m.getStore(key)
-	if store != nil {
-		store.remove(key, staging)
+	if store == nil {
+		return
+	}
+	store.remove(key, staging)
+	// load and exist fall back to the pre-consistent-hashing store.
+	if legacy := m.getStoreLegacy(key); legacy != nil && legacy != store {
+		legacy.remove(key, staging)
 	}
 }
 
