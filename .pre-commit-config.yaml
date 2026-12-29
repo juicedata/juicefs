@@ -10,3 +10,11 @@ repos:
     rev: v1.52.2
     hooks:
       - id: golangci-lint
+  - repo: local
+    hooks:
+      - id: gh-aw-compile
+        name: gh aw compile
+        entry: gh aw compile
+        language: system
+        files: ^\.github/(workflows/.*\.md|aw/)
+        pass_filenames: false
