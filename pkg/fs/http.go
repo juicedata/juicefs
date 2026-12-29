@@ -49,7 +49,9 @@ type gzipHandler struct {
 }
 
 func (g *gzipHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
-	if !strings.Contains(r.Header.Get("Accept-Encoding"), "gzip") {
+	// Content-Length and Content-Range of ranged and HEAD responses describe the uncompressed file.
+	if r.Method == http.MethodHead || r.Header.Get("Range") != "" ||
+		!strings.Contains(r.Header.Get("Accept-Encoding"), "gzip") {
 		g.handler.ServeHTTP(w, r)
 		return
 	}

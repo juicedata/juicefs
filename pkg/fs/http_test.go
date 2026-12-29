@@ -17,6 +17,7 @@
 package fs
 
 import (
+	"compress/gzip"
 	"context"
 	"errors"
 	"io"
@@ -554,6 +555,74 @@ func TestWebdavDisallowList(t *testing.T) {
 	}
 	if _, errno := jfs.Stat(ctx, "/shallow-dir/secret.txt"); errno != syscall.ENOENT {
 		t.Fatalf("COPY /dir (Depth=0) copied child: stat=%s", errno)
+	}
+}
+
+func TestWebdavGzip(t *testing.T) {
+	jfs := createTestFS(t)
+	ctx := meta.NewContext(uint32(os.Getpid()), uint32(utils.GetCurrentUID()), []uint32{uint32(utils.GetCurrentGID())})
+	content := strings.Repeat("0123456789", 1000)
+	f, errno := jfs.Create(ctx, "/f.txt", 0644, 022)
+	if errno != 0 {
+		t.Fatalf("create /f.txt: %s", errno)
+	}
+	if _, errno := f.Write(ctx, []byte(content)); errno != 0 {
+		t.Fatalf("write /f.txt: %s", errno)
+	}
+	if errno := f.Close(ctx); errno != 0 {
+		t.Fatalf("close /f.txt: %s", errno)
+	}
+
+	ts := httptest.NewServer(newWebdavHandler(jfs, WebdavConfig{EnableGzip: true}))
+	defer ts.Close()
+	for _, tc := range []struct {
+		name, method, rng string
+		wantCode          int
+		wantEncoding      string
+		wantLength        int64
+		wantBody          string
+	}{
+		{"full", "GET", "", http.StatusOK, "gzip", -1, content},
+		{"short range", "GET", "bytes=5-14", http.StatusPartialContent, "", 10, content[5:15]},
+		{"long range", "GET", "bytes=5000-", http.StatusPartialContent, "", 5000, content[5000:]},
+		{"head", "HEAD", "", http.StatusOK, "", int64(len(content)), ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			req, err := http.NewRequest(tc.method, ts.URL+"/f.txt", nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			// set explicitly, so that the client does not decompress the body itself
+			req.Header.Set("Accept-Encoding", "gzip")
+			if tc.rng != "" {
+				req.Header.Set("Range", tc.rng)
+			}
+			resp, err := http.DefaultClient.Do(req)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer resp.Body.Close()
+			encoding := resp.Header.Get("Content-Encoding")
+			if resp.StatusCode != tc.wantCode || encoding != tc.wantEncoding {
+				t.Errorf("status=%d encoding=%q, want %d %q", resp.StatusCode, encoding, tc.wantCode, tc.wantEncoding)
+			}
+			if tc.wantLength >= 0 && resp.ContentLength != tc.wantLength {
+				t.Errorf("Content-Length=%d, want %d", resp.ContentLength, tc.wantLength)
+			}
+			var body io.Reader = resp.Body
+			if encoding == "gzip" && tc.method != "HEAD" {
+				if body, err = gzip.NewReader(resp.Body); err != nil {
+					t.Fatalf("gzip header: %s", err)
+				}
+			}
+			data, err := io.ReadAll(body)
+			if err != nil {
+				t.Fatalf("read body: %s", err)
+			}
+			if string(data) != tc.wantBody {
+				t.Fatalf("got %d bytes, want %d", len(data), len(tc.wantBody))
+			}
+		})
 	}
 }
 
