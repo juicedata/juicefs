@@ -181,7 +181,9 @@ jobs:
         id: install
         run: |
           set +e
-          sudo add-apt-repository -y ppa:juicefs/ppa && \
+          # The JuiceFS PPA has an empty amd64v3 index on Ubuntu 26.04.
+          sudo add-apt-repository -y -n ppa:juicefs/ppa && \
+            sudo sed -i '/^Types: deb$/a Architectures: amd64' /etc/apt/sources.list.d/juicefs-ubuntu-ppa-*.sources && \
             sudo apt-get update && \
             sudo apt-get install -y juicefs
           command_status=$?
