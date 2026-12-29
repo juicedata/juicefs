@@ -124,3 +124,18 @@ jobs:
         # if: failure()
         timeout-minutes: 60
         uses: lhotari/action-upterm@v1
+
+  notify:
+    needs: [lint, build]
+    if: failure() && github.event_name != 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Mark job as failed for Slack
+        run: exit 1
+      - name: Send Slack Notification
+        if: failure()
+        uses: juicedata/slack-notify-action@main
+        with:
+          channel-id: "${{ secrets.SLACK_CHANNEL_ID_FOR_JUICEFS_CE_CI_NOTIFY }}"
+          slack_bot_token: "${{ secrets.SLACK_BOT_TOKEN }}"
+          workflow_name: ${{ github.workflow }}
