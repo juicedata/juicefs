@@ -18,14 +18,17 @@ package chunk
 
 import (
 	"errors"
+	"fmt"
 	"hash/fnv"
 	"io"
 	"os"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
 
 	"github.com/davies/groupcache/consistenthash"
@@ -62,31 +65,52 @@ func hasMeta(path string) bool {
 
 var osPathSeparator = string([]byte{os.PathSeparator})
 
-func expandDir(pattern string) []string {
+func expandDir(pattern string) (dirs []string, err error) {
 	pattern = strings.TrimRight(pattern, "/")
 	if runtime.GOOS == "windows" {
 		pattern = strings.TrimRight(pattern, osPathSeparator)
 	}
 	if pattern == "" {
-		return []string{"/"}
+		return []string{"/"}, nil
 	}
 	if !hasMeta(pattern) {
-		return []string{pattern}
+		return []string{pattern}, nil
 	}
-	dir, f := filepath.Split(pattern)
-	if hasMeta(f) {
-		matched, err := filepath.Glob(pattern)
-		if err != nil {
-			logger.Errorf("glob %s: %s", pattern, err)
-			return []string{pattern}
+	dir, name := filepath.Split(pattern)
+	parents := []string{filepath.Dir(pattern)}
+	if hasMeta(dir) {
+		parents, err = expandDir(dir)
+		if err == filepath.ErrBadPattern {
+			return nil, err
 		}
-		return matched
 	}
-	var rs []string
-	for _, p := range expandDir(dir) {
-		rs = append(rs, filepath.Join(p, f))
+	if !hasMeta(name) {
+		for i := range parents {
+			parents[i] = filepath.Join(parents[i], name)
+		}
+		return parents, err
 	}
-	return rs
+	if _, err := filepath.Match(pattern, ""); err != nil {
+		return nil, err
+	}
+
+	// filepath.Glob silently drops unreadable branches, which can hide staged writes.
+	for _, parent := range parents {
+		entries, readErr := os.ReadDir(parent)
+		if readErr != nil && !os.IsNotExist(readErr) && !errors.Is(readErr, syscall.ENOTDIR) {
+			err = errors.Join(err, readErr)
+		}
+		for _, entry := range entries {
+			ok, matchErr := filepath.Match(name, entry.Name())
+			if matchErr != nil {
+				return nil, matchErr
+			}
+			if ok && (entry.IsDir() || entry.Type()&os.ModeSymlink != 0) {
+				dirs = append(dirs, filepath.Join(parent, entry.Name()))
+			}
+		}
+	}
+	return dirs, err
 }
 
 type CacheManager interface {
@@ -103,24 +127,54 @@ type CacheManager interface {
 	getMetrics() *cacheManagerMetrics
 }
 
+func (c *Config) cacheDirs() (dirs []string, err error) {
+	for _, pattern := range utils.SplitDir(c.CacheDir) {
+		matches, expandErr := expandDir(pattern)
+		if expandErr == filepath.ErrBadPattern {
+			logger.Errorf("glob %s: %s", pattern, expandErr)
+			dirs = append(dirs, pattern)
+			continue
+		}
+		if expandErr == nil && len(matches) == 0 {
+			expandErr = fmt.Errorf("no cache directories matched %q", pattern)
+		}
+		if expandErr != nil {
+			err = errors.Join(err, expandErr)
+		}
+		dirs = append(dirs, matches...)
+	}
+	return dirs, err
+}
+
+func (c *Config) StagingDirs() ([]string, error) {
+	var dirs []string
+	if c.ResolvedCacheDirs != nil {
+		dirs = slices.Clone(*c.ResolvedCacheDirs)
+	} else {
+		var err error
+		dirs, err = c.cacheDirs()
+		if err != nil {
+			return nil, err
+		}
+	}
+	for i, d := range dirs {
+		dirs[i] = filepath.Join(strings.TrimSpace(d), stagingDir)
+	}
+	return dirs, nil
+}
+
 func newCacheManager(config *Config, reg prometheus.Registerer, uploader func(key, path string, force bool) bool) CacheManager {
 	getEnvs()
 	metrics := newCacheManagerMetrics(reg)
 	if config.CacheDir == "memory" || !config.CacheEnabled() {
 		return newMemStore(config, metrics)
 	}
-	var dirs []string
-	for _, d := range utils.SplitDir(config.CacheDir) {
-		dd := expandDir(d)
-		if config.AutoCreate {
-			dirs = append(dirs, dd...)
-		} else {
-			for _, d := range dd {
-				if fi, err := os.Stat(d); err == nil && fi.IsDir() {
-					dirs = append(dirs, d)
-				}
-			}
-		}
+	dirs, _ := config.cacheDirs()
+	if !config.AutoCreate {
+		dirs = slices.DeleteFunc(dirs, func(d string) bool {
+			fi, err := os.Stat(d)
+			return err != nil || !fi.IsDir()
+		})
 	}
 	if len(dirs) == 0 {
 		config.CacheSize = 100 << 20
@@ -128,6 +182,9 @@ func newCacheManager(config *Config, reg prometheus.Registerer, uploader func(ke
 		return newMemStore(config, metrics)
 	}
 	sort.Strings(dirs)
+	if config.ResolvedCacheDirs != nil {
+		*config.ResolvedCacheDirs = dirs
+	}
 	dirCacheSize := int64(config.CacheSize) / int64(len(dirs))
 	dirCacheItems := config.CacheItems / int64(len(dirs))
 	m := &cacheManager{

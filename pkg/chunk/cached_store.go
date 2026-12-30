@@ -526,6 +526,7 @@ func (s *wSlice) Abort() {
 // Config contains options for cachedStore
 type Config struct {
 	CacheDir               string
+	ResolvedCacheDirs      *[]string `json:",omitempty"`
 	CacheMode              os.FileMode
 	CacheSize              uint64
 	CacheItems             int64

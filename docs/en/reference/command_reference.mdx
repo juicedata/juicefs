@@ -735,7 +735,7 @@ juicefs umount /mnt/jfs
 |Items|Description|
 |-|-|
 |`-f, --force`|force unmount a busy mount point (default: false)|
-|`--flush` <VersionAdd>1.1</VersionAdd> |wait for all staging chunks to be flushed (default: false)|
+|`--flush` <VersionAdd>1.1</VersionAdd> |wait for staged chunks in all cache directories selected at mount time to be uploaded before unmounting. For older mounts, the command expands cache directory patterns again and fails if a pattern has no matches or cannot be read in full (default: false)|
 
 ### `juicefs gateway` {#gateway}
 

@@ -126,11 +126,9 @@ func TestMetrics(t *testing.T) {
 }
 
 func TestExpand(t *testing.T) {
-	rs := expandDir("/not/exists/jfsCache")
-	if len(rs) != 1 || rs[0] != "/not/exists/jfsCache" {
-		t.Errorf("expand: %v", rs)
-		t.FailNow()
-	}
+	rs, err := expandDir("/not/exists/jfsCache")
+	require.NoError(t, err)
+	require.Equal(t, []string{"/not/exists/jfsCache"}, rs)
 
 	dir := t.TempDir()
 	_ = os.Mkdir(filepath.Join(dir, "aaa1"), 0755)
@@ -139,11 +137,36 @@ func TestExpand(t *testing.T) {
 	_ = os.Mkdir(filepath.Join(dir, "aaa3", "jfscache"), 0755)
 	_ = os.Mkdir(filepath.Join(dir, "aaa3", "jfscache", "jfs"), 0755)
 
-	rs = expandDir(filepath.Join(dir, "aaa*", "jfscache", "jfs"))
-	if len(rs) != 3 || rs[0] != filepath.Join(dir, "aaa1", "jfscache", "jfs") {
-		t.Errorf("expand: %v", rs)
-		t.FailNow()
+	for _, pattern := range []string{"aaa*[", "aaa*[/cache*"} {
+		c := Config{CacheDir: filepath.Join(dir, pattern, "jfs")}
+		dirs, err := c.StagingDirs()
+		require.NoError(t, err)
+		require.Equal(t, []string{filepath.Join(c.CacheDir, "rawstaging")}, dirs)
 	}
+	require.NoError(t, os.WriteFile(filepath.Join(dir, "aaa.log"), nil, 0600))
+
+	conf := Config{CacheDir: filepath.Join(dir, "aaa*", "jfscache", "jfs")}
+	dirs, err := conf.StagingDirs()
+	require.NoError(t, err)
+	require.Equal(t, []string{
+		filepath.Join(dir, "aaa1", "jfscache", "jfs", "rawstaging"),
+		filepath.Join(dir, "aaa2", "jfscache", "jfs", "rawstaging"),
+		filepath.Join(dir, "aaa3", "jfscache", "jfs", "rawstaging"),
+	}, dirs)
+
+	conf.CacheDir = dir + string(os.PathListSeparator) + filepath.Join(dir, "missing*", "jfs")
+	_, err = conf.StagingDirs()
+	require.ErrorContains(t, err, "missing*")
+
+	if err := os.Symlink("aaa4", filepath.Join(dir, "aaa4")); err != nil {
+		t.Skipf("symlinks unavailable: %v", err)
+	}
+	conf.CacheDir = filepath.Join(dir, "aaa*", "jfs*", "jfs")
+	dirs, err = conf.cacheDirs()
+	require.ErrorContains(t, err, "aaa4")
+	require.Equal(t, []string{filepath.Join(dir, "aaa3", "jfscache", "jfs")}, dirs)
+	_, err = conf.StagingDirs()
+	require.ErrorContains(t, err, "aaa4")
 }
 
 func shutdownStore(s *diskCache) {
@@ -179,7 +202,9 @@ func TestCacheManager(t *testing.T) {
 	dir0, dir1, dir2 := t.TempDir(), t.TempDir(), t.TempDir()
 	conf.CacheDir = dir0 + ":" + dir1 + ":" + dir2
 	conf.AutoCreate = true
+	conf.ResolvedCacheDirs = &[]string{}
 	manager := newCacheManager(&conf, nil, nil)
+	require.ElementsMatch(t, []string{dir0, dir1, dir2}, *conf.ResolvedCacheDirs)
 	require.True(t, !manager.isEmpty())
 
 	m, ok := manager.(*cacheManager)
