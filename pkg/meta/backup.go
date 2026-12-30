@@ -24,6 +24,8 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"slices"
+	"syscall"
 
 	"github.com/juicedata/juicefs/pkg/meta/pb"
 	"google.golang.org/protobuf/encoding/protojson"
@@ -708,6 +710,261 @@ func (c *DumpedCounters) toBatch(counters []*pb.Counter) *pb.Batch {
 		&pb.Counter{Key: "nextSession", Value: c.NextSession},
 		&pb.Counter{Key: "nextTrash", Value: c.NextTrash},
 	)}
+}
+
+// Usage records can precede the nodes, edges, format and source footer.
+// Keep only these records until all workers have committed the namespace.
+type backupUsage struct {
+	format    []byte
+	segments  []*BakSegment
+	sustained map[Ino]struct{}
+}
+
+func (u *backupUsage) collect(seg *BakSegment) bool {
+	switch seg.typ {
+	case segTypeFormat:
+		u.format = seg.val.(*pb.Format).Data
+	case segTypeSustained:
+		for _, s := range seg.val.(*pb.Batch).Sustained {
+			if u.sustained == nil {
+				u.sustained = make(map[Ino]struct{})
+			}
+			for _, ino := range s.Inodes {
+				u.sustained[Ino(ino)] = struct{}{}
+			}
+		}
+	case segTypeStat, segTypeQuota:
+		if seg.num() > 0 {
+			u.segments = append(u.segments, seg)
+		}
+		return true
+	}
+	return false
+}
+
+func (u *backupUsage) restore(ctx Context, en engine, opt *LoadOption, source pb.Footer_Engine) error {
+	if source != pb.Footer_REDIS {
+		if err := u.rebuild(ctx, en); err != nil {
+			return err
+		}
+	}
+	for _, seg := range u.segments {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		if err := en.load(ctx, int(seg.typ), opt, seg.val); err != nil {
+			return err
+		}
+		if opt.Progress != nil {
+			opt.Progress(seg.Name(), int(seg.num()))
+		}
+	}
+	return ctx.Err()
+}
+
+func (u *backupUsage) rebuild(ctx Context, en engine) error {
+	var format Format
+	if len(u.format) != 0 {
+		if err := json.Unmarshal(u.format, &format); err != nil {
+			return err
+		}
+	}
+	if !format.DirStats && !format.UserGroupQuota && len(u.segments) == 0 {
+		return nil
+	}
+
+	stats := make(map[Ino]*pb.Stat)
+	quotas := map[uint32]map[uint64]*pb.Quota{
+		DirQuotaType: {}, UserQuotaType: {}, GroupQuotaType: {},
+	}
+	for _, seg := range u.segments {
+		b := seg.val.(*pb.Batch)
+		for _, s := range b.Dirstats {
+			s.DataLength, s.UsedSpace, s.UsedInodes = 0, 0, 0
+			stats[Ino(s.Inode)] = s
+		}
+		for typ, list := range [][]*pb.Quota{
+			DirQuotaType: b.Quotas, UserQuotaType: b.UserQuotas, GroupQuotaType: b.GroupQuotas,
+		} {
+			for _, q := range list {
+				kind := uint32(typ)
+				if kind == DirQuotaType {
+					kind = q.Type // older dumps mixed all three kinds in Quotas
+				}
+				if quotas[kind] != nil {
+					q.UsedSpace, q.UsedInodes = 0, 0
+					quotas[kind][q.Key] = q
+				}
+			}
+		}
+	}
+
+	// A client's first update for a directory or owner may still be buffered,
+	// so a dump can be missing the entire row.
+	var extra pb.Batch
+	charge := func(typ uint32, key uint64, space int64) {
+		q := quotas[typ][key]
+		if q == nil && format.UserGroupQuota {
+			q = &pb.Quota{Type: typ, Key: key, MaxSpace: -1, MaxInodes: -1}
+			quotas[typ][key] = q
+			extra.Quotas = append(extra.Quotas, q)
+		}
+		if q != nil {
+			q.UsedSpace += space
+			q.UsedInodes++
+		}
+	}
+	chargeOwner := func(uid, gid uint32, length uint64) error {
+		space := align4K(length)
+		charge(UserQuotaType, uint64(uid), space)
+		charge(GroupQuotaType, uint64(gid), space)
+		return ctx.Err()
+	}
+
+	// Walk each directory once. In reverse order every child total is ready
+	// before its parent, even for deeply nested quotas.
+	type directory struct {
+		ino           Ino
+		parent        int
+		space, inodes int64
+	}
+	dirs := []directory{{ino: RootInode, parent: -1}}
+	hasTrash := format.TrashDays > 0 || stats[TrashInode] != nil || quotas[DirQuotaType][uint64(TrashInode)] != nil
+	if !hasTrash {
+		var trashAttr Attr
+		switch st := en.doGetAttr(ctx, TrashInode, &trashAttr); st {
+		case 0:
+			hasTrash = true
+		case syscall.ENOENT:
+			h := en.newDirHandler(TrashInode, false, nil)
+			entries, st := h.List(ctx, 0)
+			h.Close()
+			if st != 0 {
+				return fmt.Errorf("list trash directory: %w", st)
+			}
+			hasTrash = len(entries) > 0
+		default:
+			return fmt.Errorf("get trash attribute: %w", st)
+		}
+	}
+	if hasTrash {
+		dirs = append(dirs, directory{ino: TrashInode, parent: -1})
+	}
+	seen := map[Ino]bool{RootInode: true, TrashInode: true}
+	owners := format.UserGroupQuota || len(quotas[UserQuotaType])+len(quotas[GroupQuotaType]) != 0
+	for i := 0; i < len(dirs); i++ {
+		ino := dirs[i].ino
+		s := stats[ino]
+		if s == nil && format.DirStats {
+			s = &pb.Stat{Inode: uint64(ino)}
+			extra.Dirstats = append(extra.Dirstats, s)
+		}
+		err := scanBackupDir(ctx, en, ino, func(e *Entry) error {
+			a := e.Attr
+			if !a.Full {
+				return nil // SQL omits edges without a node, other engines return them
+			}
+			delete(u.sustained, e.Inode)
+			var length uint64
+			if a.Typ == TypeFile {
+				length = a.Length
+			}
+			if s != nil {
+				s.DataLength += int64(length)
+				s.UsedSpace += align4K(length)
+				s.UsedInodes++
+			}
+			dirs[i].space += align4K(a.Length)
+			dirs[i].inodes++
+
+			// Charge owners once per inode. As in Mknod, symlinks
+			// and special nodes cost align4K(0) and one inode.
+			switch a.Typ {
+			case TypeDirectory:
+				if seen[e.Inode] {
+					// A multi-threaded dump can capture both edges of a rename.
+					logger.Warnf("Skip revisited directory inode %d under %d", e.Inode, ino)
+					return nil
+				}
+				seen[e.Inode] = true
+				dirs = append(dirs, directory{ino: e.Inode, parent: i})
+			default:
+				if owners && a.Nlink > 1 {
+					if seen[e.Inode] {
+						return nil
+					}
+					seen[e.Inode] = true
+				}
+			}
+			if owners {
+				return chargeOwner(a.Uid, a.Gid, length)
+			}
+			return nil
+		})
+		if err != nil {
+			return err
+		}
+	}
+	for i := len(dirs) - 1; i >= 0; i-- {
+		d := dirs[i]
+		if q := quotas[DirQuotaType][uint64(d.ino)]; q != nil {
+			q.UsedSpace, q.UsedInodes = d.space, d.inodes
+		}
+		if d.parent >= 0 {
+			dirs[d.parent].space += d.space
+			dirs[d.parent].inodes += d.inodes
+		}
+	}
+	if owners {
+		// Only inodes without a visited entry are left. Their Nlink can still be
+		// positive if they were unlinked while an online dump was running.
+		var attr Attr
+		for ino := range u.sustained {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+			st := en.doGetAttr(ctx, ino, &attr)
+			if st == syscall.ENOENT {
+				continue
+			}
+			if st != 0 {
+				return fmt.Errorf("get sustained inode %d: %w", ino, st)
+			}
+			if err := chargeOwner(attr.Uid, attr.Gid, attr.Length); err != nil {
+				return err
+			}
+		}
+	}
+	for batch := range slices.Chunk(extra.Dirstats, 10000) {
+		u.segments = append(u.segments, newBakSegment(&pb.Batch{Dirstats: batch}))
+	}
+	for batch := range slices.Chunk(extra.Quotas, 10000) {
+		u.segments = append(u.segments, newBakSegment(&pb.Batch{Quotas: batch}))
+	}
+	return nil
+}
+
+func scanBackupDir(ctx Context, en engine, ino Ino, visit func(*Entry) error) error {
+	h := en.newDirHandler(ino, true, nil)
+	defer h.Close()
+	for offset := 0; ; {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		entries, st := h.List(ctx, offset)
+		if st != 0 {
+			return fmt.Errorf("read directory %d: %w", ino, st)
+		}
+		if len(entries) == 0 {
+			return nil
+		}
+		offset += len(entries)
+		for _, e := range entries {
+			if err := visit(e); err != nil {
+				return err
+			}
+		}
+	}
 }
 
 // transaction

@@ -4254,6 +4254,11 @@ func (m *baseMeta) DumpMetaV2(ctx Context, w io.Writer, opt *DumpOption) error {
 	return bak.writeFooter(w)
 }
 
+type loadTask struct {
+	typ int
+	msg proto.Message
+}
+
 func (m *baseMeta) LoadMetaV2(ctx Context, r io.Reader, opt *LoadOption) error {
 	if opt == nil {
 		opt = &LoadOption{}
@@ -4262,17 +4267,12 @@ func (m *baseMeta) LoadMetaV2(ctx Context, r io.Reader, opt *LoadOption) error {
 		return err
 	}
 
-	type task struct {
-		typ int
-		msg proto.Message
-	}
-
 	var wg sync.WaitGroup
-	taskCh := make(chan *task, 100)
+	taskCh := make(chan *loadTask, 100)
 
-	workerFunc := func(ctx Context, taskCh <-chan *task) {
+	workerFunc := func(ctx Context, taskCh <-chan *loadTask) {
 		defer wg.Done()
-		var task *task
+		var task *loadTask
 		for {
 			select {
 			case <-ctx.Done():
@@ -4296,11 +4296,16 @@ func (m *baseMeta) LoadMetaV2(ctx Context, r io.Reader, opt *LoadOption) error {
 		go workerFunc(ctx, taskCh)
 	}
 
+	return m.loadSegments(ctx, r, opt, taskCh, &wg)
+}
+
+func (m *baseMeta) loadSegments(ctx Context, r io.Reader, opt *LoadOption, taskCh chan<- *loadTask, wg *sync.WaitGroup) error {
+	var usage backupUsage
 	loaded := DumpedCounters{NextInode: 2, NextChunk: 1}
 	var counters []*pb.Counter
 	bak := &BakFormat{}
 
-	sendTask := func(t *task, name string, num int) bool {
+	sendTask := func(t *loadTask, name string, num int) bool {
 		select {
 		case <-ctx.Done():
 			return false
@@ -4327,25 +4332,31 @@ func (m *baseMeta) LoadMetaV2(ctx Context, r io.Reader, opt *LoadOption) error {
 					batch = loaded.toBatch(counters)
 				}
 				if len(batch.Counters) > 0 {
-					sendTask(&task{segTypeCounter, batch}, SegType2Name[segTypeCounter], len(batch.Counters))
+					sendTask(&loadTask{segTypeCounter, batch}, SegType2Name[segTypeCounter], len(batch.Counters))
 				}
 				close(taskCh)
-				break
+				wg.Wait()
+				if err := ctx.Err(); err != nil {
+					return err
+				}
+				if err := usage.restore(ctx, m.en, opt, source); err != nil {
+					ctx.Cancel()
+					return err
+				}
+				return nil
 			}
 			ctx.Cancel()
 			wg.Wait()
 			return err
 		}
 
-		if loaded.updateFromSegment(seg, &counters) {
+		if usage.collect(seg) || loaded.updateFromSegment(seg, &counters) {
 			continue
 		}
 
-		if !sendTask(&task{int(seg.typ), seg.val}, seg.Name(), int(seg.num())) {
+		if !sendTask(&loadTask{int(seg.typ), seg.val}, seg.Name(), int(seg.num())) {
 			wg.Wait()
 			return ctx.Err()
 		}
 	}
-	wg.Wait()
-	return ctx.Err()
 }

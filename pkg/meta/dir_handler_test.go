@@ -19,6 +19,8 @@ package meta
 import (
 	"fmt"
 	"testing"
+
+	"github.com/stretchr/testify/require"
 )
 
 func TestKVReaddirCursorDeleted(t *testing.T) {
@@ -99,4 +101,47 @@ func TestKVReaddirCursorDeleted(t *testing.T) {
 			t.Fatalf("entry %s was skipped during readdir (issue #7223)", name)
 		}
 	}
+}
+
+func TestSQLDirHandlerMissingNodes(t *testing.T) {
+	m := newBackupTestMeta(t, "sqlite3")
+	if err := m.Init(testFormat(), true); err != nil {
+		t.Fatalf("init: %s", err)
+	}
+	old := DirBatchNum["db"] // set by the client above
+	DirBatchNum["db"] = 3
+	defer func() { DirBatchNum["db"] = old }()
+
+	// Drop the whole first page of nodes, and one node of the second page.
+	missing := map[int]bool{0: true, 1: true, 2: true, 4: true}
+	var want []string
+	for i := 0; i < 10; i++ {
+		name := fmt.Sprintf("f%02d", i)
+		var ino Ino
+		if st := m.Mknod(Background(), RootInode, name, TypeFile, 0644, 022, 0, "", &ino, nil); st != 0 {
+			t.Fatalf("mknod %s: %s", name, st)
+		}
+		if !missing[i] {
+			want = append(want, name)
+		} else if _, err := m.(*dbMeta).db.Delete(&node{Inode: ino}); err != nil {
+			t.Fatalf("delete node %s: %s", name, err)
+		}
+	}
+
+	h := m.getBase().en.newDirHandler(RootInode, true, nil)
+	defer h.Close()
+	var got []string
+	for {
+		entries, st := h.List(Background(), len(got))
+		if st != 0 {
+			t.Fatalf("list at offset %d: %s", len(got), st)
+		}
+		if len(entries) == 0 {
+			break
+		}
+		for _, e := range entries {
+			got = append(got, string(e.Name))
+		}
+	}
+	require.Equal(t, want, got)
 }
