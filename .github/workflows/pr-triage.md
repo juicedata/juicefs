@@ -42,11 +42,13 @@ steps:
       [ -n "$query" ] || { echo "::error::skip-if-no-match query not found"; exit 1; }
       numbers=$(gh api -X GET search/issues -f q="repo:$GITHUB_REPOSITORY $query" \
         -f sort=created -f order=asc -f per_page=5 --jq '.items[].number')
+      ok=0
       for n in $numbers; do
-        gh pr view "$n" --repo "$GITHUB_REPOSITORY" --json number,title,author,url,body,comments > "$RUNNER_TEMP/pr.json"
-        gh api "repos/$GITHUB_REPOSITORY/pulls/$n/files" --paginate > "$RUNNER_TEMP/files.json"
+        # Skip a PR that fails to prefetch so it cannot block the others.
         # Include the diff of non-generated files only if it is at most 300 lines.
-        jq -rs '
+        if gh pr view "$n" --repo "$GITHUB_REPOSITORY" --json number,title,author,url,body,comments,changedFiles > "$RUNNER_TEMP/pr.json" &&
+          gh api "repos/$GITHUB_REPOSITORY/pulls/$n/files" --paginate > "$RUNNER_TEMP/files.json" &&
+          jq -rs '
           .[0] as $pr |
           [.[1:][][] | . + {generated: (.filename | test("\\.lock\\.yml$|\\.pb\\.go$|(^|/)go\\.sum$|(^|/)vendor/"))}] as $files |
           ([$files[] | select(.generated | not) | .additions + .deletions] | add // 0) as $lines |
@@ -82,11 +84,18 @@ steps:
           "",
           "## Diff of non-generated files",
           "",
-          if $lines > 300 then "Omitted because it exceeds 300 lines."
+          if ($files | length) < $pr.changedFiles then "Omitted because GitHub listed only \($files | length) of \($pr.changedFiles) files."
+          elif $lines > 300 then "Omitted because it exceeds 300 lines."
           else ($files[] | select(.generated | not) | "diff --git a/\(.filename) b/\(.filename)\n\(.patch // "(no textual diff)")")
           end
-        ' "$RUNNER_TEMP/pr.json" "$RUNNER_TEMP/files.json" > "$dir/$n.md"
+        ' "$RUNNER_TEMP/pr.json" "$RUNNER_TEMP/files.json" > "$RUNNER_TEMP/$n.md"; then
+          mv "$RUNNER_TEMP/$n.md" "$dir/$n.md"
+          ok=$((ok + 1))
+        else
+          echo "::warning::Failed to prefetch PR #$n; skipping it"
+        fi
       done
+      [ -z "$numbers" ] || [ "$ok" -gt 0 ] || { echo "::error::Failed to prefetch any PR"; exit 1; }
 safe-outputs:
   threat-detection:
     retries: 1
