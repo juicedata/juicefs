@@ -78,6 +78,7 @@ type diskCache struct {
 	pending       chan pendingFile
 	pages         map[string]*Page
 	m             *cacheManagerMetrics
+	staged        sync.Map // keys of the staging blocks counted in m.stageBlocks
 
 	used      int64
 	keys      KeyIndex
@@ -420,16 +421,15 @@ func (cache *diskCache) refreshCacheKeys() {
 }
 
 func (cache *diskCache) removeStage(key string) error {
-	var err error
-	if err = cache.removeFile(cache.stagePath(key)); err == nil {
+	// ignore ENOENT error, as another client sharing the cache dir may have removed it
+	if err := cache.removeFile(cache.stagePath(key)); err != nil && !os.IsNotExist(err) {
+		return err
+	}
+	if _, counted := cache.staged.LoadAndDelete(key); counted {
 		cache.m.stageBlocks.Sub(1)
 		cache.m.stageBlockBytes.Sub(float64(parseObjOrigSize(key)))
 	}
-	// ignore ENOENT error
-	if err != nil && os.IsNotExist(err) {
-		return nil
-	}
-	return err
+	return nil
 }
 
 func (cache *diskCache) cache(key string, p *Page, force, dropCache bool) {
@@ -783,8 +783,10 @@ func (cache *diskCache) stage(key string, data []byte, tierID uint8) (string, er
 	defer stagingBlocks.Add(-1)
 	err := cache.flushPage(stagingPath, data, false, tierID)
 	if err == nil {
-		cache.m.stageBlocks.Add(1)
-		cache.m.stageBlockBytes.Add(float64(len(data)))
+		if _, counted := cache.staged.LoadOrStore(key, struct{}{}); !counted {
+			cache.m.stageBlocks.Add(1)
+			cache.m.stageBlockBytes.Add(float64(len(data)))
+		}
 		cache.m.stageWriteBytes.Add(float64(len(data)))
 		if cache.enabled() {
 			path := cache.cachePath(key)
@@ -793,6 +795,9 @@ func (cache *diskCache) stage(key string, data []byte, tierID uint8) (string, er
 				cache.add(key, -int32(len(data)), uint32(time.Now().Add(-cache.stagedBlockCooldown).Unix()))
 			} else {
 				logger.Warnf("link %s to %s failed: %s", stagingPath, path, err)
+				// staging fails without the link, as the block can't be read until it's uploaded,
+				// and the caller uploads the block itself
+				_ = cache.removeStage(key)
 			}
 		}
 	}
@@ -1044,9 +1049,16 @@ func (cache *diskCache) scanStaging() {
 				return nil
 			}
 			logger.Debugf("Found staging block: %s", path)
-			cache.m.stageBlocks.Add(1)
-			cache.m.stageBlockBytes.Add(float64(origSize))
-			cache.uploader(key, path, false)
+			if _, counted := cache.staged.LoadOrStore(key, struct{}{}); !counted {
+				cache.m.stageBlocks.Add(1)
+				cache.m.stageBlockBytes.Add(float64(origSize))
+			}
+			if !cache.uploader(key, path, false) {
+				// the uploader skips a block whose file is gone, e.g. removed by another client after the walk
+				if err := cache.statFile(path); err != nil && os.IsNotExist(err) {
+					_ = cache.removeStage(key)
+				}
+			}
 			atomic.AddUint64(&count, 1)
 			atomic.AddUint64(&usage, uint64(origSize))
 		}
