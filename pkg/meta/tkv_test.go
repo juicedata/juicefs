@@ -709,3 +709,51 @@ func TestBadgerDeleteTxnTooBig(t *testing.T) {
 		t.Fatalf("expected ErrTxnTooBig, got %v", err)
 	}
 }
+
+// chunkReadClient calls fn after each scan that begins at key.
+type chunkReadClient struct {
+	tkvClient
+	key []byte
+	fn  func()
+}
+
+type chunkReadTxn struct {
+	kvtxn
+	c *chunkReadClient
+}
+
+func (c *chunkReadClient) txn(ctx context.Context, f func(*kvTxn) error, retry int) error {
+	return c.tkvClient.txn(ctx, func(tx *kvTxn) error {
+		return f(&kvTxn{kvtxn: &chunkReadTxn{tx.kvtxn, c}, retry: tx.retry})
+	}, retry)
+}
+
+func (tx *chunkReadTxn) scan(begin, end []byte, keysOnly bool, handler func(k, v []byte) bool) {
+	tx.kvtxn.scan(begin, end, keysOnly, handler)
+	if bytes.Equal(begin, tx.c.key) {
+		tx.c.fn()
+	}
+}
+
+func TestKVCloneCompactionRace(t *testing.T) {
+	for _, driver := range []string{"memkv", "badger"} {
+		t.Run(driver, func(t *testing.T) {
+			_ = os.Remove(settingPath)
+			raw, err := newKVMeta(driver, t.TempDir(), testConfig())
+			if err != nil {
+				t.Fatalf("create meta: %s", err)
+			}
+			t.Cleanup(func() { _ = raw.Shutdown() })
+			peer, err := newKVMeta("memkv", "", testConfig())
+			if err != nil {
+				t.Fatalf("create meta: %s", err)
+			}
+			m, other := raw.(*kvMeta), peer.(*kvMeta)
+			client := m.client
+			other.client = client // both use the same store
+			testCloneCompactionRace(t, m, other, func(src Ino, fn func()) {
+				m.client = &chunkReadClient{tkvClient: client, key: m.chunkKey(src, 0), fn: fn}
+			})
+		})
+	}
+}
