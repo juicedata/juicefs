@@ -11,7 +11,7 @@ on:
     - write
     - triage
 if: github.event.issue.user.type != 'Bot'
-timeout-minutes: 15
+timeout-minutes: 30
 permissions:
   contents: read
   issues: read

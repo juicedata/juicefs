@@ -13,7 +13,7 @@ on:
     - write
     - triage
 if: github.event.issue.state == 'open' && github.event.sender.type != 'Bot' && github.event.sender.login == github.event.issue.user.login && (github.event_name == 'issue_comment' || github.event.changes.body) && contains(github.event.issue.labels.*.name, 'triage/needs-info')
-timeout-minutes: 10
+timeout-minutes: 30
 permissions:
   contents: read
   issues: read
