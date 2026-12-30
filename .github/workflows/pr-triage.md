@@ -5,6 +5,7 @@ on:
   schedule: every 4h
   workflow_dispatch:
   skip-if-no-match: "is:pr is:open -is:draft -label:triage/needs-info -label:triage/wontfix -label:P0 -label:P1 -label:P2 -label:P3 -author:app/dependabot -author:app/renovate -author:jiefenghuang -author:zxh326 -author:myangitzh -linked:issue created:>=2026-12-28"
+  report-blocked-version: false
 timeout-minutes: 30
 checkout:
   pull-request: false
@@ -97,6 +98,7 @@ steps:
       done
       [ -z "$numbers" ] || [ "$ok" -gt 0 ] || { echo "::error::Failed to prefetch any PR"; exit 1; }
 safe-outputs:
+  report-issues: false
   threat-detection:
     retries: 1
     prompt: |

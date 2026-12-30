@@ -12,6 +12,7 @@ on:
     - maintainer
     - write
     - triage
+  report-blocked-version: false
 if: github.event.issue.state == 'open' && github.event.sender.type != 'Bot' && github.event.sender.login == github.event.issue.user.login && (github.event_name == 'issue_comment' || github.event.changes.body) && contains(github.event.issue.labels.*.name, 'triage/needs-info')
 timeout-minutes: 30
 checkout:
@@ -35,6 +36,7 @@ tools:
     min-integrity: none
 engine: copilot
 safe-outputs:
+  report-issues: false
   threat-detection:
     retries: 1
     prompt: |

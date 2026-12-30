@@ -10,6 +10,7 @@ on:
     - maintainer
     - write
     - triage
+  report-blocked-version: false
 if: github.event.issue.user.type != 'Bot'
 timeout-minutes: 30
 permissions:
@@ -30,6 +31,7 @@ tools:
     min-integrity: none
 engine: copilot
 safe-outputs:
+  report-issues: false
   threat-detection:
     retries: 1
     prompt: |
