@@ -238,6 +238,8 @@ func (d *dragonfly) Head(ctx context.Context, key string) (Object, error) {
 	if resp.StatusCode/100 != 2 {
 		if resp.StatusCode == http.StatusNotFound {
 			err = os.ErrNotExist
+		} else {
+			err = fmt.Errorf("head %s: unexpected status %s", key, resp.Status)
 		}
 
 		return nil, err

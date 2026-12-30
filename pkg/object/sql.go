@@ -90,7 +90,7 @@ func (s *sqlStore) Put(ctx context.Context, key string, in io.Reader, getters ..
 	if name := s.db.DriverName(); name == "postgres" || name == "pgx" {
 		var r sql.Result
 		r, err = s.db.Context(ctx).Exec("INSERT INTO jfs_blob(key, size,modified, data) VALUES(?, ?, ?,? ) "+
-			"ON CONFLICT (key) DO UPDATE SET size=?,data=?", []byte(key), b.Size, now, d, b.Size, d)
+			"ON CONFLICT (key) DO UPDATE SET size=?,modified=?,data=?", []byte(key), b.Size, now, d, b.Size, now, d)
 		if err == nil {
 			n, err = r.RowsAffected()
 		}

@@ -203,8 +203,8 @@ func (q *qiniu) listPage(ctx context.Context, prefix, startAfter, token, delimit
 		if entry.Key <= startAfter {
 			continue
 		}
-		mtime := entry.PutTime / 10000000
-		objs = append(objs, &obj{entry.Key, entry.Fsize, time.Unix(mtime, 0), strings.HasSuffix(entry.Key, "/"), "", ""})
+		mtime := time.Unix(0, entry.PutTime*100)
+		objs = append(objs, &obj{entry.Key, entry.Fsize, mtime, strings.HasSuffix(entry.Key, "/"), "", ""})
 	}
 	if delimiter != "" {
 		for _, p := range prefixes {

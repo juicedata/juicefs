@@ -270,12 +270,7 @@ func checkChange(src, dst object.ObjectStorage, obj object.Object, key string, c
 			checked.Increment()
 			checkedBytes.IncrInt64(obj.Size())
 		}
-		equal := cur.Size() == obj.Size()
-		if equal && !cur.Mtime().Equal(obj.Mtime()) {
-			// Head of an object may not return the millisecond part of mtime as List
-			equal = cur.Mtime().Unix() == obj.Mtime().Unix() && cur.Mtime().UnixMilli()%1000 == 0
-		}
-		if !equal {
+		if cur.Size() != obj.Size() || !sameMtime(cur.Mtime(), obj.Mtime()) {
 			return fmt.Errorf("%s changed during sync. Original: size=%d, mtime=%s; Current: size=%d, mtime=%s",
 				cur.Key(), obj.Size(), obj.Mtime(), cur.Size(), cur.Mtime())
 		}
@@ -292,6 +287,118 @@ func checkChange(src, dst object.ObjectStorage, obj object.Object, key string, c
 	} else {
 		return fmt.Errorf("check %s in %s: %s", key, src, err)
 	}
+}
+
+func sameMtime(cur, old time.Time) bool {
+	// Head of an object may not return the fractional part of mtime as List
+	return cur.Equal(old) || cur.Unix() == old.Unix() && cur.Nanosecond() == 0
+}
+
+var errSourceGone = errors.New("source is gone")
+
+func readLink(src object.ObjectStorage, key string) (string, bool, error) {
+	sl, ok := object.As[object.SupportSymlink](src)
+	if !ok {
+		return "", false, nil
+	}
+	target, err := sl.Readlink(key)
+	if errors.Is(err, os.ErrNotExist) {
+		return "", false, nil
+	} else if err != nil {
+		return "", false, fmt.Errorf("readlink %s in %s: %w", key, src, err)
+	}
+	return target, true, nil
+}
+
+func checkSourceAbsent(ctx context.Context, src object.ObjectStorage, key string) error {
+	exists := errors.New("source exists now, use --checkpoint-force-reset to compare it again")
+	_, isLink, linkErr := readLink(src, key)
+	if isLink {
+		return exists
+	}
+	_, err := src.Head(ctx, key)
+	if errors.Is(err, os.ErrNotExist) {
+		return linkErr
+	} else if err != nil {
+		return fmt.Errorf("head %s in %s: %w", key, src, err)
+	}
+	return exists
+}
+
+func checkRetrySource(ctx context.Context, src object.ObjectStorage, obj object.Object, config *Config) error {
+	size := obj.Size()
+	if size == markDeleteDst {
+		return checkSourceAbsent(ctx, src, obj.Key())
+	}
+	changed := errors.New("source changed since the task was created, use --checkpoint-force-reset to compare it again")
+	obj = withoutSize(obj)
+	if obj.Size() < 0 {
+		return errors.New("the checkpoint has no size to compare the source with, use --checkpoint-force-reset to compare it again")
+	}
+	target, isLink, linkErr := readLink(src, obj.Key())
+	f, ok := obj.(object.File)
+	listedLink := ok && obj.IsSymlink() && f.Mode()&os.ModeSymlink != 0
+	if isLink && listedLink {
+		if obj.Size() != 0 && obj.Size() != int64(len(target)) {
+			return changed
+		}
+		if config.Links {
+			return nil
+		}
+	} else if isLink && config.Links && !obj.IsSymlink() {
+		return changed
+	}
+	start := time.Now()
+	cur, err := src.Head(ctx, obj.Key())
+	if errors.Is(err, utils.ErrExtlink) && isLink && listedLink {
+		return nil
+	} else if errors.Is(err, os.ErrNotExist) {
+		if linkErr != nil {
+			return linkErr
+		}
+		if isLink && !listedLink {
+			return changed
+		}
+		if !isLink && (size == markDeleteSrc || !obj.IsDir()) {
+			return errSourceGone
+		}
+		return nil
+	} else if err != nil {
+		return fmt.Errorf("head %s in %s: %w", obj.Key(), src, err)
+	} else if cur == nil {
+		return fmt.Errorf("head %s in %s: no metadata returned", obj.Key(), src)
+	}
+	if linkErr != nil && cur.IsSymlink() {
+		return linkErr
+	}
+	if config.Links && cur.IsSymlink() && !obj.IsSymlink() {
+		return changed
+	}
+	if cur.IsDir() != obj.IsDir() || obj.IsSymlink() && !isLink && (config.Links || listedLink) {
+		return changed
+	}
+	if obj.IsDir() {
+		return nil
+	}
+	if cur.Size() != obj.Size() {
+		return changed
+	}
+	if !sameMtime(cur.Mtime(), obj.Mtime()) {
+		if cur.Mtime().Equal(obj.Mtime().Add(time.Second-1).Truncate(time.Second)) && listedUnchanged(ctx, src, obj) {
+			return nil
+		}
+		// Some storages return the current time instead of a stored mtime
+		again, err := src.Head(ctx, obj.Key())
+		if cur.Mtime().Before(start) || err != nil || again == nil || again.Size() != obj.Size() || again.Mtime().Equal(cur.Mtime()) {
+			return changed
+		}
+	}
+	return nil
+}
+
+func listedUnchanged(ctx context.Context, src object.ObjectStorage, obj object.Object) bool {
+	objs, _, _, err := src.List(ctx, obj.Key(), "", "", "", 1, true)
+	return err == nil && len(objs) == 1 && objs[0].Key() == obj.Key() && objs[0].Size() == obj.Size() && objs[0].Mtime().Equal(obj.Mtime())
 }
 
 func copyLink(src object.ObjectStorage, dst object.ObjectStorage, key string) error {
