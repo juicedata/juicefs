@@ -1863,6 +1863,41 @@ func TestSyncCancel(t *testing.T) {
 		assertDstHasKeys(t, dstBase, keys...)
 	})
 
+	t.Run("single-thread cancel resume with more list threads", func(t *testing.T) {
+		src, _ := object.CreateStorage("file", t.TempDir()+"/", "", "", "")
+		dst, _ := object.CreateStorage("mem", "", "", "", "")
+		keys := []string{"dir/a", "dir/b", "dir/c"}
+		putObjects(t, src, keys...)
+
+		p := utils.NewProgress(true)
+		handled, skipped, skippedBytes = p.AddCountBar("", 0), p.AddCountSpinner(""), p.AddByteSpinner("")
+
+		cfg := newTestConfig()
+		cfg.ListThreads, cfg.ListDepth = 1, 1
+		cfg.concurrentList = make(chan int, 1)
+		ckptMgr := NewCheckpointManager(src, dst, cfg)
+
+		pCtx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		tasks := make(chan object.Object)
+		go func() {
+			<-tasks
+			cancel()
+		}()
+		if err := startProducer(pCtx, tasks, src, dst, "", cfg.ListDepth, cfg, ckptMgr); !errors.Is(err, context.Canceled) {
+			t.Fatalf("expected context.Canceled, got %v", err)
+		}
+		if err := ckptMgr.Save(ckptMgr.checkpoint); err != nil {
+			t.Fatalf("save checkpoint: %v", err)
+		}
+
+		cfg.ListThreads = 4
+		if err := Sync(ctx, src, dst, cfg); err != nil {
+			t.Fatalf("resume Sync: %v", err)
+		}
+		assertDstHasKeys(t, dst, keys...)
+	})
+
 	t.Run("multipart abort without checkpoint", func(t *testing.T) {
 		src, _ := object.CreateStorage("mem", "", "", "", "")
 		dstBase, _ := object.CreateStorage("mem", "", "", "", "")

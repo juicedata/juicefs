@@ -1485,6 +1485,7 @@ func handleExtraObject(sendTask func(object.Object) bool, dstobj object.Object, 
 }
 
 func startSingleProducer(ctx context.Context, tasks chan<- object.Object, src, dst object.ObjectStorage, prefix string, config *Config, checkpointMgr *CheckpointManager) error {
+	checkpointMgr.RegisterChildPrefix(prefix, 0)
 	start, end := config.Start, config.End
 	logger.Debugf("maxResults: %d, defaultPartSize: %d, maxBlock: %d", maxResults, defaultPartSize, maxBlock)
 
@@ -2193,9 +2194,6 @@ func startProducer(ctx context.Context, tasks chan<- object.Object, src, dst obj
 	defer func() {
 		<-config.concurrentList
 	}()
-	// register the prefix before listing, otherwise a checkpoint saved before its first pending key
-	// only has the discovered child prefixes, and the rest of this prefix is skipped on resume
-	checkpointMgr.RegisterChildPrefix(prefix, listDepth)
 	if config.Limit == 1 && len(config.rules) == 0 {
 		if err := produceSingleObject(ctx, tasks, src, dst, prefix, config, checkpointMgr); err == nil || ctx.Err() != nil {
 			return err
@@ -2204,6 +2202,9 @@ func startProducer(ctx context.Context, tasks chan<- object.Object, src, dst obj
 	if config.ListThreads <= 1 || listDepth <= 0 {
 		return startSingleProducer(ctx, tasks, src, dst, prefix, config, checkpointMgr)
 	}
+	// register the prefix before listing, otherwise a checkpoint saved before its first pending key
+	// only has the discovered child prefixes, and the rest of this prefix is skipped on resume
+	checkpointMgr.RegisterChildPrefix(prefix, listDepth)
 
 	commonPrefix := make(chan object.Object, 1000)
 	startAfter := checkpointMgr.GetLastListedKey(prefix)
