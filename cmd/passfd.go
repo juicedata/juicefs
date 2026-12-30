@@ -20,13 +20,16 @@
 package cmd
 
 import (
+	"errors"
 	"fmt"
 	"net"
 	"os"
+	"path/filepath"
 	"sync"
 	"syscall"
 
 	"github.com/juicedata/juicefs/pkg/utils"
+	"golang.org/x/sys/unix"
 )
 
 // Get receives file descriptors from a Unix domain socket.
@@ -66,6 +69,11 @@ func getFd(via *net.UnixConn, num int) ([]byte, []int, error) {
 	for _, msg := range msgs {
 		var rights []int
 		rights, err = syscall.ParseUnixRights(&msg)
+		if err == nil && MSG_CMSG_CLOEXEC == 0 {
+			for _, r := range rights {
+				syscall.CloseOnExec(r)
+			}
+		}
 		fds = append(fds, rights...)
 		if err != nil {
 			for i := range fds {
@@ -99,11 +107,79 @@ func putFd(via *net.UnixConn, msg []byte, fds ...int) error {
 var fuseMu sync.Mutex
 var fuseFd int = 0
 var fuseSetting = []byte("FUSE")
-var serverAddress string = fmt.Sprintf("/tmp/fuse_fd_comm.%d", os.Getpid())
+var serverAddress string
 var csiCommPath = os.Getenv("JFS_SUPER_COMM")
 
+func verifyPeerUID(conn *net.UnixConn, expectedUID uint32) error {
+	rawConn, err := conn.SyscallConn()
+	if err != nil {
+		return err
+	}
+	var peerUID uint32
+	var credErr error
+	if err := rawConn.Control(func(fd uintptr) {
+		peerUID, credErr = peerCredUID(int(fd))
+	}); err != nil {
+		return err
+	}
+	if credErr != nil {
+		return credErr
+	}
+	if peerUID != expectedUID {
+		return fmt.Errorf("peer uid %d does not match expected uid %d", peerUID, expectedUID)
+	}
+	return nil
+}
+
+func ensurePrivateDir(dir string) error {
+	if err := os.Mkdir(dir, 0o700); err != nil && !os.IsExist(err) {
+		return err
+	}
+	fd, err := unix.Open(dir, unix.O_RDONLY|unix.O_DIRECTORY|unix.O_NOFOLLOW, 0)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = unix.Close(fd) }()
+	var st unix.Stat_t
+	if err := unix.Fstat(fd, &st); err != nil {
+		return err
+	}
+	if st.Uid != uint32(os.Geteuid()) {
+		return fmt.Errorf("%s is owned by uid %d, want %d", dir, st.Uid, os.Geteuid())
+	}
+	if st.Mode&0o777 != 0o700 {
+		if err := unix.Fchmod(fd, 0o700); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func prepareFuseCommPath() (string, string, error) {
+	if csiCommPath != "" {
+		return "", fmt.Sprintf("/tmp/fuse_fd_comm.%d", os.Getpid()), nil
+	}
+	runtimeDir, err := os.MkdirTemp("/tmp", "juicefs-")
+	if err != nil {
+		return "", "", err
+	}
+	if err := ensurePrivateDir(runtimeDir); err != nil {
+		_ = os.Remove(runtimeDir)
+		return "", "", err
+	}
+	return runtimeDir, filepath.Join(runtimeDir, fmt.Sprintf("fuse_fd_comm.%d", os.Getpid())), nil
+}
+
 func handleFDRequest(conn *net.UnixConn) {
+	handleFDRequestWithUID(conn, uint32(os.Geteuid()))
+}
+
+func handleFDRequestWithUID(conn *net.UnixConn, expectedUID uint32) {
 	defer conn.Close()
+	if err := verifyPeerUID(conn, expectedUID); err != nil {
+		logger.Warnf("reject fuse fd request: %s", err)
+		return
+	}
 	var fds = []int{0}
 	fuseMu.Lock()
 	if fuseFd > 0 {
@@ -148,30 +224,56 @@ func handleFDRequest(conn *net.UnixConn) {
 	fuseMu.Unlock()
 }
 
-func serveFuseFD(path string) {
+func startFuseFDServer(path string) (net.Listener, error) {
 	if csiCommPath != "" {
 		fd, fSetting := getFuseFd(csiCommPath)
 		if fd > 0 {
+			fuseMu.Lock()
 			fuseFd, fuseSetting = fd, fSetting
+			fuseMu.Unlock()
 		}
 	}
-	_ = os.Remove(path)
+	if fi, err := os.Lstat(path); err == nil {
+		st, ok := fi.Sys().(*syscall.Stat_t)
+		if !ok || fi.Mode()&os.ModeSocket == 0 || st.Uid != uint32(os.Geteuid()) {
+			return nil, fmt.Errorf("refuse to remove non-owned or non-socket path %s", path)
+		}
+		if err := os.Remove(path); err != nil {
+			return nil, err
+		}
+	} else if !os.IsNotExist(err) {
+		return nil, err
+	}
 	sock, err := net.Listen("unix", path)
 	if err != nil {
-		logger.Error(err)
-		return
+		return nil, err
+	}
+	if err := os.Chmod(path, 0o600); err != nil {
+		_ = sock.Close()
+		_ = os.Remove(path)
+		return nil, err
 	}
 	go func() {
 		defer sock.Close()
 		for {
 			conn, err := sock.Accept()
 			if err != nil {
+				if errors.Is(err, net.ErrClosed) {
+					return
+				}
 				logger.Warnf("accept : %s", err)
 				continue
 			}
 			go handleFDRequest(conn.(*net.UnixConn))
 		}
 	}()
+	return sock, nil
+}
+
+func serveFuseFD(path string) {
+	if _, err := startFuseFDServer(path); err != nil {
+		logger.Error(err)
+	}
 }
 
 func getFuseFd(path string) (int, []byte) {
@@ -184,7 +286,12 @@ func getFuseFd(path string) (int, []byte) {
 		return -1, nil
 	}
 	defer conn.Close()
-	msg, fds, err := getFd(conn.(*net.UnixConn), 2)
+	uconn := conn.(*net.UnixConn)
+	if err := verifyPeerUID(uconn, uint32(os.Geteuid())); err != nil {
+		logger.Warnf("verify peer %s: %s", path, err)
+		return -1, nil
+	}
+	msg, fds, err := getFd(uconn, 2)
 	if err != nil {
 		logger.Warnf("recv fds: %s", err)
 		return -1, nil
@@ -192,7 +299,7 @@ func getFuseFd(path string) (int, []byte) {
 	_ = syscall.Close(fds[0])
 	if len(fds) > 1 {
 		// for old version
-		_ = putFd(conn.(*net.UnixConn), []byte("CLOSE"), 0) // close it
+		_ = putFd(uconn, []byte("CLOSE"), 0) // close it
 		logger.Debugf("recv FUSE fd: %d", fds[1])
 		return fds[1], msg
 	}
@@ -205,7 +312,11 @@ func sendFuseFd(path string, msg []byte, fd int) error {
 		return err
 	}
 	defer conn.Close()
-	_, fds, err := getFd(conn.(*net.UnixConn), 2)
+	uconn := conn.(*net.UnixConn)
+	if err := verifyPeerUID(uconn, uint32(os.Geteuid())); err != nil {
+		return err
+	}
+	_, fds, err := getFd(uconn, 2)
 	if err != nil {
 		logger.Warnf("recv fds: %s", err)
 		return err
@@ -214,5 +325,5 @@ func sendFuseFd(path string, msg []byte, fd int) error {
 		_ = syscall.Close(fd)
 	}
 	logger.Debugf("send FUSE fd: %d", fd)
-	return putFd(conn.(*net.UnixConn), msg, fd)
+	return putFd(uconn, msg, fd)
 }

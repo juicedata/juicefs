@@ -21,6 +21,7 @@ import (
 	"encoding/json"
 	"io"
 	"os"
+	"path/filepath"
 	"sync"
 	"syscall"
 	"time"
@@ -360,27 +361,45 @@ func (v *VFS) dumpAllHandles(path string) (err error) {
 	if err != nil {
 		return err
 	}
-	f, err := os.Create(path)
+	tmpFile, err := os.CreateTemp(filepath.Dir(path), filepath.Base(path)+".tmp.*")
 	if err != nil {
 		return err
 	}
-	defer f.Close()
-	_, err = f.Write(d)
-	if err != nil {
+	tmpName := tmpFile.Name()
+	defer func() {
+		if err != nil {
+			_ = os.Remove(tmpName)
+		}
+	}()
+	if err = tmpFile.Chmod(0o600); err != nil {
+		_ = tmpFile.Close()
 		return err
 	}
-	return
+	if _, err = tmpFile.Write(d); err != nil {
+		_ = tmpFile.Close()
+		return err
+	}
+	if err = tmpFile.Close(); err != nil {
+		return err
+	}
+	err = os.Rename(tmpName, path)
+	return err
 }
 
 func (v *VFS) loadAllHandles(path string) error {
-	f, err := os.Open(path)
+	return v.loadAllHandlesForUID(path, currentEUID())
+}
+
+func (v *VFS) loadAllHandlesForUID(path string, expectedUID uint32) error {
+	f, err := openStateFile(path, expectedUID)
 	if err != nil {
 		return err
 	}
-	defer f.Close()
-	d, err := io.ReadAll(f)
-	if err != nil {
-		return err
+	d, readErr := io.ReadAll(f)
+	_ = f.Close()
+	_ = os.Remove(path)
+	if readErr != nil {
+		return readErr
 	}
 	var vfsState state
 	err = json.Unmarshal(d, &vfsState)
@@ -390,12 +409,21 @@ func (v *VFS) loadAllHandles(path string) error {
 	v.hanleM.Lock()
 	defer v.hanleM.Unlock()
 	for fh, s := range vfsState.Handler {
+		ino := Ino(s.Inode)
+		if fh == 0 || ino == 0 || ino == controlInode {
+			logger.Warnf("skip invalid saved handle: fh=%d inode=%d", fh, s.Inode)
+			continue
+		}
+		if IsSpecialNode(ino) && (getInternalNode(ino) == nil || (s.Flags&O_ACCMODE) != syscall.O_RDONLY) {
+			logger.Warnf("skip invalid special handle: fh=%d inode=%d flags=%#x", fh, s.Inode, s.Flags)
+			continue
+		}
 		data, err := hex.DecodeString(s.Data)
 		if err != nil {
 			logger.Warnf("decode data for inode %d: %s", s.Inode, err)
 		}
 		h := &handle{
-			inode:      Ino(s.Inode),
+			inode:      ino,
 			fh:         fh,
 			flags:      s.Flags,
 			locks:      s.UseLocks,
@@ -406,9 +434,13 @@ func (v *VFS) loadAllHandles(path string) error {
 		h.cond = utils.NewCond(h)
 		v.handles[h.inode] = append(v.handles[h.inode], h)
 		v.handleIno[fh] = h.inode
-		if s.Inode == logInode {
-			openAccessLog(fh)
-			readers[fh].last = data
+		if IsSpecialNode(ino) {
+			if ino == logInode {
+				openAccessLog(fh)
+				readers[fh].last = data
+			} else {
+				h.data = data
+			}
 			continue
 		}
 		h.data = data
@@ -425,7 +457,8 @@ func (v *VFS) loadAllHandles(path string) error {
 	if len(v.handleIno) > 0 {
 		logger.Infof("load %d handles from %s", len(v.handleIno), path)
 	}
-	v.nextfh = vfsState.NextFh
-	// _ = os.Remove(path)
+	if vfsState.NextFh > 0 {
+		v.nextfh = vfsState.NextFh
+	}
 	return nil
 }
