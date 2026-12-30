@@ -30,6 +30,12 @@ tools:
     min-integrity: none
 engine: copilot
 safe-outputs:
+  threat-detection:
+    retries: 1
+    prompt: |
+      Run `threat_detection_result` by name as a standalone shell command
+      with the required flags. Do not look up or use its absolute path.
+      Confirm that the command returns `THREAT_DETECTION_RESULT_RECORDED`.
   add-labels:
     allowed:
       - triage/question
