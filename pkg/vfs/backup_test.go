@@ -31,41 +31,74 @@ func TestRotate(t *testing.T) {
 		return "dump-" + ts.UTC().Format("2006-01-02-150405") + ".json.gz"
 	}
 
-	now := time.Now()
-	objs := make([]string, 0, 25)
-	for cursor, i := now.AddDate(0, 0, -100), 0; i <= 200; i++ { // one backup for every half day
-		objs = append(objs, format(cursor))
-		toDel := rotate(objs, cursor)
-		for _, d := range toDel {
-			for j, k := range objs {
-				if k == d {
-					objs = append(objs[:j], objs[j+1:]...)
-					break
+	start := time.Date(2024, 1, 1, 0, 0, 0, 0, time.UTC)
+	for _, interval := range []time.Duration{66 * time.Minute, 12 * time.Hour} {
+		var objs []string
+		count := func(from, to time.Time) (n int) {
+			first, end := format(from), format(to)
+			for _, o := range objs {
+				if o >= first && o < end {
+					n++
 				}
 			}
+			return
 		}
-		cursor = cursor.Add(time.Duration(12) * time.Hour)
+		for now := start; now.Before(start.AddDate(2, 5, 0)); now = now.Add(interval) {
+			objs = append(objs, format(now))
+			deleted := make(map[string]bool)
+			for _, d := range rotate(objs, now) {
+				deleted[d] = true
+			}
+			left := objs[:0]
+			for _, o := range objs {
+				if !deleted[o] {
+					left = append(left, o)
+				}
+			}
+			objs = left
+			if now.Before(start.AddDate(2, 0, 0)) {
+				continue
+			}
+
+			// check the periods that do not cross the edge of a rule
+			today := time.Date(now.Year(), now.Month(), now.Day(), 0, 0, 0, 0, time.UTC)
+			if n, expect := count(now.AddDate(0, 0, -2), now.Add(time.Second)), int(48*time.Hour/interval)+1; n != expect {
+				t.Fatalf("%s: %d backups within 2 days, expect %d", now, n, expect)
+			}
+			for i := 3; i < 14; i++ {
+				day := today.AddDate(0, 0, -i)
+				if n := count(day, day.AddDate(0, 0, 1)); n != 1 {
+					t.Fatalf("%s: %d backups in the day %s", now, n, day)
+				}
+			}
+			monday := today.AddDate(0, 0, -21-int(today.Weekday()+6)%7)
+			for ; !monday.Before(now.AddDate(0, 0, -60)); monday = monday.AddDate(0, 0, -7) {
+				expect := 1
+				if monday.AddDate(0, 0, 6).Month() != monday.Month() {
+					expect = 2 // one for each month
+				}
+				if n := count(monday, monday.AddDate(0, 0, 7)); n != expect {
+					t.Fatalf("%s: %d backups in the week of %s, expect %d", now, n, monday, expect)
+				}
+			}
+			for i := 3; i < 24; i++ {
+				month := time.Date(now.Year(), now.Month()-time.Month(i), 1, 0, 0, 0, 0, time.UTC)
+				if n := count(month, month.AddDate(0, 1, 0)); n != 1 {
+					t.Fatalf("%s: %d backups in the month of %s", now, n, month)
+				}
+				if count(month, month.Add(interval)) != 1 {
+					t.Fatalf("%s: the earliest backup in the month of %s is deleted", now, month)
+				}
+			}
+			if n := count(start, now.AddDate(-2, 0, 0)); n != 0 {
+				t.Fatalf("%s: %d backups older than 2 years", now, n)
+			}
+		}
 	}
 
-	expect := make([]string, 0, 25)
-	expect = append(expect, format(now.AddDate(0, 0, -100)))
-	for days := 65; days > 14; days -= 7 {
-		expect = append(expect, format(now.AddDate(0, 0, -days)))
-	}
-	for days := 13; days > 2; days-- {
-		expect = append(expect, format(now.AddDate(0, 0, -days)))
-	}
-	for i := 4; i >= 0; i-- {
-		expect = append(expect, format(now.Add(time.Duration(-i*12)*time.Hour)))
-	}
-
-	if len(objs) != len(expect) {
-		t.Fatalf("length of objs %d != length of expect %d", len(objs), len(expect))
-	}
-	for i, o := range objs {
-		if o != expect[i] {
-			t.Fatalf("obj %s != expect %s", o, expect[i])
-		}
+	// unknown objects are kept
+	if d := rotate([]string{"backup", "dump-2024-01-01-000000.bak.foo", "dump-2024-01-01-000000.000.json.gz", format(start)}, start.AddDate(3, 0, 0)); len(d) != 1 || d[0] != format(start) {
+		t.Fatalf("delete %v, expect %s", d, format(start))
 	}
 }
 
