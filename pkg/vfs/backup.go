@@ -180,9 +180,10 @@ func rotate(objs []string, now time.Time) []string {
 	var last string // period of the previous backup
 	sort.Strings(objs)
 	for _, o := range objs {
-		ts, err := time.Parse("dump-2006-01-02-150405.json.gz", o)
-		if err != nil {
-			logger.Warnf("bad object for metadata backup %s: %s", o, err)
+		const layout = "dump-2006-01-02-150405.json.gz"
+		ts, err := time.Parse(layout, o)
+		if err != nil || ts.Format(layout) != o { // Parse also accepts fractional seconds
+			logger.Warnf("bad object for metadata backup %s: %v", o, err)
 			continue
 		}
 

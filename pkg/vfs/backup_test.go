@@ -97,7 +97,7 @@ func TestRotate(t *testing.T) {
 	}
 
 	// unknown objects are kept
-	if d := rotate([]string{"backup", "dump-2024-01-01-000000.bak.foo", format(start)}, start.AddDate(3, 0, 0)); len(d) != 1 || d[0] != format(start) {
+	if d := rotate([]string{"backup", "dump-2024-01-01-000000.bak.foo", "dump-2024-01-01-000000.000.json.gz", format(start)}, start.AddDate(3, 0, 0)); len(d) != 1 || d[0] != format(start) {
 		t.Fatalf("delete %v, expect %s", d, format(start))
 	}
 }
