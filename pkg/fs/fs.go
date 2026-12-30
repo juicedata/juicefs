@@ -1406,6 +1406,11 @@ func (fs *FileSystem) Close() error {
 	fs.closeOnce.Do(func() {
 		close(fs.done)
 		fs.wg.Wait()
+		if fs.reader != nil {
+			if rc, ok := fs.reader.(interface{ Close() }); ok {
+				rc.Close()
+			}
+		}
 	})
 	return fs.Meta().CloseSession()
 }

@@ -1360,6 +1360,15 @@ func (v *VFS) FlushAll(path string) (err error) {
 	return v.dumpAllHandles(path)
 }
 
+// Close stops background goroutines owned by VFS.
+func (v *VFS) Close() {
+	if v.reader != nil {
+		if rc, ok := v.reader.(interface{ Close() }); ok {
+			rc.Close()
+		}
+	}
+}
+
 func initVFSMetrics(v *VFS, writer DataWriter, reader DataReader, registerer prometheus.Registerer) {
 	if registerer == nil {
 		return
