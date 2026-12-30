@@ -20,12 +20,17 @@
 package meta
 
 import (
+	"bytes"
+	"encoding/json"
 	"fmt"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"testing"
 	"time"
 
+	"github.com/juicedata/juicefs/pkg/object"
+	"github.com/redis/go-redis/v9"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -753,4 +758,242 @@ func testBasicQuotaOperations(t *testing.T, m Meta, ctx Context, id uint32) {
 	require.NotContains(t, listed, userKey)
 	require.NotContains(t, listed, groupKey)
 	m.getBase().loadQuotas()
+}
+
+func testQuotaFeatureEnable(t *testing.T, m Meta) {
+	for _, qtype := range []uint32{DirQuotaType, UserQuotaType, GroupQuotaType} {
+		t.Run(fmt.Sprint(qtype), func(t *testing.T) {
+			format := testFormat()
+			format.DirStats = false
+			format.Bucket = "before-quota-enable"
+			format.Tiers = object.NewTiers("standard")
+			if err := m.Init(format, false); err != nil {
+				t.Fatal(err)
+			}
+			stale := m.getBase().getFormat().Clone()
+			latest := stale.Clone()
+			latest.Bucket = "updated-before-reload"
+			latest.DirStats = qtype != DirQuotaType
+			latest.UserGroupQuota = qtype == DirQuotaType
+			if err := m.Init(latest, false); err != nil {
+				t.Fatal(err)
+			}
+			// Simulate a client's published configuration before its next heartbeat.
+			m.getBase().setFormat(stale)
+			var reloadedBucket atomic.Value
+			m.OnReload(func(format *Format) error {
+				reloadedBucket.Store(format.Bucket)
+				return nil
+			})
+			key := "12345"
+			if qtype == DirQuotaType {
+				key = "/"
+			}
+			for range 2 {
+				if err := m.HandleQuota(Background(), QuotaSet, key, qtype,
+					map[string]*Quota{key: {MaxSpace: 1 << 30, MaxInodes: 10}}, false, false, false); err != nil {
+					t.Fatal(err)
+				}
+				stored, err := m.getBase().loadFormat(false)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if stored.Bucket != latest.Bucket || !stored.DirStats || !stored.UserGroupQuota {
+					t.Fatalf("quota enable overwrote stored configuration: %s", stored)
+				}
+				quotas := make(map[string]*Quota)
+				if err := m.HandleQuota(Background(), QuotaGet, key, qtype, quotas, false, false, false); err != nil {
+					t.Fatal(err)
+				}
+				if q := quotas[key]; q == nil || q.MaxSpace != 1<<30 || q.MaxInodes != 10 {
+					t.Fatalf("quota limits changed: %+v", q)
+				}
+				m.getBase().reloadFormat()
+				if got := reloadedBucket.Load(); got != latest.Bucket {
+					t.Fatalf("quota enable hid a storage change from reload callbacks: %v", got)
+				}
+				m.getBase().setFormat(stale)
+			}
+			if err := m.Reset(); err != nil {
+				t.Fatal(err)
+			}
+		})
+	}
+	t.Run("Concurrent", func(t *testing.T) {
+		format := testFormat()
+		format.DirStats = false
+		if err := m.Init(format, false); err != nil {
+			t.Fatal(err)
+		}
+		start := make(chan struct{})
+		results := make(chan error, 2)
+		for _, qtype := range []uint32{DirQuotaType, UserQuotaType} {
+			go func() {
+				<-start
+				_, _, err := m.getBase().en.doEnableQuota(Background(), qtype)
+				results <- err
+			}()
+		}
+		close(start)
+		for range 2 {
+			if err := <-results; err != nil {
+				t.Fatal(err)
+			}
+		}
+		stored, err := m.getBase().loadFormat(false)
+		if err != nil || !stored.DirStats || !stored.UserGroupQuota {
+			t.Fatalf("concurrent feature lost: %v, %v", stored, err)
+		}
+		if err := m.Reset(); err != nil {
+			t.Fatal(err)
+		}
+	})
+	t.Run("Canceled", func(t *testing.T) {
+		format := testFormat()
+		format.DirStats = false
+		if err := m.Init(format, false); err != nil {
+			t.Fatal(err)
+		}
+		before, err := m.getBase().en.doLoad()
+		if err != nil {
+			t.Fatal(err)
+		}
+		ctx := NewContext(1, 0, []uint32{0})
+		ctx.Cancel()
+		if _, err := m.getBase().enableQuota(ctx, DirQuotaType); err == nil {
+			t.Fatal("canceled feature update succeeded")
+		}
+		after, err := m.getBase().en.doLoad()
+		if err != nil || !bytes.Equal(before, after) || m.getBase().getFormat().DirStats {
+			t.Fatalf("failed update changed persisted or published format: %s, %v", after, err)
+		}
+	})
+	if r, ok := m.(*redisMeta); ok {
+		t.Run("ChangeLogErrors", func(t *testing.T) {
+			testQuotaEnableChangeLogErrors(t, r)
+		})
+	}
+}
+
+func TestQuotaEnableFormat(t *testing.T) {
+	expected := &Format{Name: "test", UUID: "volume-id"}
+	body := []byte(`{"Name":"test","UUID":"volume-id","Bucket":"current","future_setting":{"value":123}}`)
+	for _, qtype := range []uint32{DirQuotaType, UserQuotaType, GroupQuotaType} {
+		format, data, err := quotaEnableFormat(body, expected, qtype)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var document map[string]json.RawMessage
+		if err := json.Unmarshal(data, &document); err != nil {
+			t.Fatal(err)
+		}
+		if string(document["future_setting"]) != `{"value":123}` || format.Bucket != "current" {
+			t.Fatalf("unrelated settings changed: %s", data)
+		}
+		if qtype == DirQuotaType && !format.DirStats || qtype != DirQuotaType && !format.UserGroupQuota {
+			t.Fatalf("requested feature was not enabled: %s", format)
+		}
+		if _, again, err := quotaEnableFormat(data, expected, qtype); err != nil || again != nil {
+			t.Fatalf("repeated enable should not rewrite format: %s, %v", again, err)
+		}
+		alias := "usergroupquota"
+		if qtype == DirQuotaType {
+			alias = "dirstats"
+		}
+		mixedCase := []byte(fmt.Sprintf(`{"Name":"test","UUID":"volume-id",%q:false}`, alias))
+		_, data, err = quotaEnableFormat(mixedCase, expected, qtype)
+		var loaded Format
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := json.Unmarshal(data, &loaded); err != nil {
+			t.Fatal(err)
+		}
+		if qtype == DirQuotaType && !loaded.DirStats || qtype != DirQuotaType && !loaded.UserGroupQuota {
+			t.Fatalf("existing case-insensitive setting overrode feature: %s", data)
+		}
+	}
+	for _, invalid := range [][]byte{nil, []byte(`null`), []byte(`{`), []byte(`{"Name":"other","UUID":"volume-id"}`), []byte(`{"Name":"test","UUID":"other-volume"}`)} {
+		if _, data, err := quotaEnableFormat(invalid, expected, DirQuotaType); err == nil || data != nil {
+			t.Fatalf("invalid or replaced volume accepted: %q, %s, %v", invalid, data, err)
+		}
+	}
+	if _, _, err := quotaEnableFormat(body, expected, AllQuotaType); err == nil {
+		t.Fatal("invalid feature type accepted")
+	}
+	future := []byte(fmt.Sprintf(`{"Name":"test","UUID":"volume-id","MetaVersion":%d}`, MaxVersion+1))
+	if _, data, err := quotaEnableFormat(future, expected, DirQuotaType); err == nil || data != nil {
+		t.Fatal("unsupported metadata version accepted")
+	}
+}
+
+func testQuotaEnableChangeLogErrors(t *testing.T, r *redisMeta) {
+	ctx := Background()
+	for _, qtype := range []uint32{DirQuotaType, UserQuotaType, GroupQuotaType} {
+		t.Run(fmt.Sprint(qtype), func(t *testing.T) {
+			for _, failure := range []string{"log-type", "counter-type", "counter-invalid", "counter-overflow"} {
+				t.Run(failure, func(t *testing.T) {
+					if err := r.Reset(); err != nil {
+						t.Fatal(err)
+					}
+					f := testFormat()
+					f.DirStats = false
+					f.UserGroupQuota = false
+					f.ChangeLog = true
+					if err := r.Init(f, false); err != nil {
+						t.Fatal(err)
+					}
+					keys := []string{r.dirUsedSpaceKey(), r.dirUsedInodesKey(), r.userQuotaKey(), r.userQuotaUsedSpaceKey(), r.userQuotaUsedInodesKey(), r.groupQuotaKey(), r.groupQuotaUsedSpaceKey(), r.groupQuotaUsedInodesKey()}
+					for _, key := range keys {
+						if err := r.rdb.HSet(ctx, key, "1", "4096").Err(); err != nil {
+							t.Fatal(err)
+						}
+					}
+					switch failure {
+					case "log-type":
+						if err := r.rdb.Set(ctx, r.txnLogKey(), "wrong type", 0).Err(); err != nil {
+							t.Fatal(err)
+						}
+					case "counter-type":
+						if err := r.rdb.RPush(ctx, r.txnLastLog(), "wrong type").Err(); err != nil {
+							t.Fatal(err)
+						}
+					case "counter-invalid":
+						if err := r.rdb.Set(ctx, r.txnLastLog(), "not-an-integer", 0).Err(); err != nil {
+							t.Fatal(err)
+						}
+					case "counter-overflow":
+						if err := r.rdb.Set(ctx, r.txnLastLog(), "9223372036854775807", 0).Err(); err != nil {
+							t.Fatal(err)
+						}
+					}
+					keys = append(keys, r.setting(), r.txnLogKey(), r.txnLastLog())
+					before := make(map[string][]byte)
+					for _, key := range keys {
+						value, err := r.rdb.Dump(ctx, key).Bytes()
+						if err != nil && err != redis.Nil {
+							t.Fatal(err)
+						}
+						before[key] = value
+					}
+					_, err := r.enableQuota(ctx, qtype)
+					if err == nil {
+						t.Error("invalid change-log input accepted")
+					}
+					for _, key := range keys {
+						after, e := r.rdb.Dump(ctx, key).Bytes()
+						if e != nil && e != redis.Nil {
+							t.Fatal(e)
+						}
+						if !bytes.Equal(before[key], after) {
+							t.Errorf("failed quota enable mutated key %q", key)
+						}
+					}
+					if r.getFormat().DirStats || r.getFormat().UserGroupQuota {
+						t.Error("failed enable published feature")
+					}
+				})
+			}
+		})
+	}
 }
