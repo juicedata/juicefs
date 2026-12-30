@@ -249,6 +249,8 @@ juicefs sync --enable-checkpoint --checkpoint-force-reset SRC DST
 
 By default, empty directories are not synchronized. To include them, use the `--dirs` option.
 
+With `--dirs`, sync waits until it has processed the files before deleting directories. The `Found` count includes directories awaiting deletion, even when they come from a checkpoint.
+
 In addition, when migrating data between file systems such as local, SFTP, and HDFS, use the `--perms` option to synchronize file permissions.
 
 ### Copy symbolic links {#copy-symbolic-links}

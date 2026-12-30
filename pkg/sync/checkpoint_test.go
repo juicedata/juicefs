@@ -107,7 +107,7 @@ func TestCheckpointManagerSaveAndLoad(t *testing.T) {
 }
 
 func TestCheckpointManagerSaveDelayDeletes(t *testing.T) {
-	srcStore, _ := object.CreateStorage("mem", "delay-delete-src", "", "", "")
+	srcStore, _ := object.CreateStorage("file", t.TempDir()+"/", "", "", "")
 	store, _ := object.CreateStorage("mem", "delay-delete-dst", "", "", "")
 
 	srcDelayDelMu.Lock()
@@ -127,7 +127,10 @@ func TestCheckpointManagerSaveDelayDeletes(t *testing.T) {
 		dstDelayDelMu.Unlock()
 	})
 
-	manager := NewCheckpointManager(srcStore, store, nil)
+	config := newTestConfig()
+	config.Dirs, config.DeleteSrc, config.DeleteDst = true, true, true
+	manager := NewCheckpointManager(srcStore, store, config)
+	manager.checkpoint.Stats.Handled = 3
 	if err := manager.Save(manager.checkpoint); err != nil {
 		t.Fatalf("save initial checkpoint: %v", err)
 	}
@@ -142,7 +145,7 @@ func TestCheckpointManagerSaveDelayDeletes(t *testing.T) {
 		t.Fatalf("save final checkpoint: %v", err)
 	}
 
-	loaded, err := NewCheckpointManager(srcStore, store, nil).Load()
+	loaded, err := NewCheckpointManager(srcStore, store, config).Load()
 	if err != nil {
 		t.Fatalf("load checkpoint: %v", err)
 	}
@@ -151,6 +154,21 @@ func TestCheckpointManagerSaveDelayDeletes(t *testing.T) {
 	}
 	if !reflect.DeepEqual(loaded.DstDelayDel, []string{"dst-dir-a", "dst-dir-b"}) {
 		t.Fatalf("unexpected destination delayed deletes: %v", loaded.DstDelayDel)
+	}
+
+	// One non-empty directory keeps the checkpoint for another resume.
+	putObjects(t, srcStore, "src-dir-a/file", "src-dir-b/")
+	for i := 0; i < 2; i++ {
+		srcDelayDel, dstDelayDel = nil, nil
+		if err := Sync(ctx, srcStore, store, config); err == nil || err.Error() != "failed to handle 1 objects" {
+			t.Fatalf("resume %d: expected one failed deletion, got %v", i, err)
+		}
+		if deleted.Current() != 3 {
+			t.Fatalf("resume %d: deleted %d objects, want 3", i, deleted.Current())
+		}
+		if handled.GetTotal() != 7 || handled.Current() != 7 {
+			t.Fatalf("resume %d: handled %d of %d objects, want 7 of 7", i, handled.Current(), handled.GetTotal())
+		}
 	}
 }
 
