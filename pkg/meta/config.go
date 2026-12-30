@@ -43,6 +43,7 @@ type Config struct {
 	ReadOnly           bool
 	NoBGJob            bool // disable background jobs like clean-up, backup, etc.
 	NoCompact          bool // disable compaction initiated by this client.
+	CompactByRead      int  // minimal number of slices in a chunk to trigger compaction when reading it, 0 means never
 	OpenCache          time.Duration
 	OpenCacheLimit     uint64 // max number of files to cache (soft limit)
 	Heartbeat          time.Duration
@@ -59,7 +60,7 @@ type Config struct {
 }
 
 func DefaultConf() *Config {
-	return &Config{Retries: 10, MaxDeletes: 2, Heartbeat: 12 * time.Second, AtimeMode: NoAtime, DirStatFlushPeriod: 1 * time.Second}
+	return &Config{Retries: 10, MaxDeletes: 2, Heartbeat: 12 * time.Second, AtimeMode: NoAtime, DirStatFlushPeriod: 1 * time.Second, CompactByRead: 5}
 }
 
 func (c *Config) SelfCheck() {
