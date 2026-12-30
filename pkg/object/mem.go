@@ -137,18 +137,24 @@ func (m *memStore) List(ctx context.Context, prefix, marker, token, delimiter st
 	objs := make([]Object, 0)
 	commonPrefixsMap := make(map[string]bool, 0)
 	for k := range m.objects {
-		if strings.HasPrefix(k, prefix) && k > marker {
+		if strings.HasPrefix(k, prefix) {
 			o := m.objects[k]
 			if delimiter != "" {
 				remainString := strings.TrimPrefix(k, prefix)
 				if pos := strings.Index(remainString, delimiter); pos != -1 {
 					commonPrefix := remainString[0 : pos+1]
+					key := prefix + commonPrefix
+					// The marker is exclusive on the key returned to the caller,
+					// so a grouped prefix equal to the marker must be skipped too.
+					if key <= marker {
+						continue
+					}
 					if _, ok := commonPrefixsMap[commonPrefix]; ok {
 						continue
 					}
 					f := &file{
 						obj{
-							prefix + commonPrefix,
+							key,
 							0,
 							time.Unix(0, 0),
 							strings.HasSuffix(commonPrefix, "/"),
@@ -164,6 +170,9 @@ func (m *memStore) List(ctx context.Context, prefix, marker, token, delimiter st
 					commonPrefixsMap[commonPrefix] = true
 					continue
 				}
+			}
+			if k <= marker {
+				continue
 			}
 
 			f := &file{
