@@ -414,3 +414,54 @@ func TestParseUIDGID(t *testing.T) {
 		}
 	}
 }
+
+func TestCompressLevelFlag(t *testing.T) {
+	hooks := logger.ReplaceHooks(make(logrus.LevelHooks))
+	defer logger.ReplaceHooks(hooks)
+	hook := logtest.NewLocal(&logger.Logger)
+
+	run := func(format *meta.Format, args ...string) (int, error) {
+		var level int
+		app := &cli.App{
+			Flags: clientFlags(1.0),
+			Action: func(c *cli.Context) error {
+				level = getChunkConf(c, format).CompressLevel
+				return nil
+			},
+		}
+		err := app.Run(append([]string{"juicefs"}, args...))
+		return level, err
+	}
+
+	zstdFmt := &meta.Format{Name: "vol", BlockSize: 4096, Compression: "zstd"}
+	for _, tc := range []struct {
+		name     string
+		format   *meta.Format
+		args     []string
+		want     int
+		wantWarn bool
+	}{
+		{"default", zstdFmt, nil, 1, false},
+		{"zstd", zstdFmt, []string{"--compress-level", "6"}, 6, false},
+		{"non-zstd", &meta.Format{Name: "vol", BlockSize: 4096, Compression: "lz4"}, []string{"--compress-level", "6"}, 6, true},
+		{"unloaded-format", &meta.Format{BlockSize: 4096}, []string{"--compress-level", "6"}, 6, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			hook.Reset()
+			level, err := run(tc.format, tc.args...)
+			require.NoError(t, err)
+			assert.Equal(t, tc.want, level)
+			if tc.wantWarn {
+				require.NotEmpty(t, hook.AllEntries())
+				assert.Contains(t, hook.LastEntry().Message, "compress-level is only supported for zstd")
+			} else {
+				assert.Empty(t, hook.AllEntries())
+			}
+		})
+	}
+
+	for _, bad := range []string{"0", "-1", "23"} {
+		_, err := run(zstdFmt, "--compress-level", bad)
+		require.ErrorContains(t, err, "compress-level must be between 1 and 22")
+	}
+}

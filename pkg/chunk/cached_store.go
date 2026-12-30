@@ -537,6 +537,7 @@ type Config struct {
 	FreeSpace              float32
 	AutoCreate             bool
 	Compress               string
+	CompressLevel          int
 	MaxUpload              int
 	MaxDownload            int
 	MaxStageWrite          int
@@ -834,9 +835,9 @@ func (store *cachedStore) load(ctx context.Context, key string, page *Page, cach
 
 // NewCachedStore create a cached store.
 func NewCachedStore(storage object.ObjectStorage, config Config, reg prometheus.Registerer) ChunkStore {
-	compressor := compress.NewCompressor(config.Compress)
+	compressor := compress.NewCompressorWithLevel(config.Compress, config.CompressLevel)
 	if compressor == nil {
-		logger.Fatalf("unknown compress algorithm: %s", config.Compress)
+		logger.Fatalf("unsupported compress algorithm %q or level %d", config.Compress, config.CompressLevel)
 	}
 	if config.MaxRetries == 0 {
 		config.MaxRetries = 10

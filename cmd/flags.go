@@ -23,6 +23,7 @@ import (
 	"runtime"
 
 	"github.com/juicedata/juicefs/pkg/chunk"
+	"github.com/juicedata/juicefs/pkg/compress"
 	"github.com/urfave/cli/v2"
 )
 
@@ -161,6 +162,20 @@ func storageFlags() []cli.Flag {
 			Name: "check-storage",
 			// AK/SK should have been checked before creating volume, here checks client access to the storage
 			Usage: "test storage before mounting to expose access issues early",
+		},
+		&cli.IntFlag{
+			Name:  "compress-level",
+			Value: compress.ZSTD_LEVEL,
+			Usage: "compression level for zstd (1-22)",
+			Action: func(ctx *cli.Context, v int) error {
+				if !ctx.IsSet("compress-level") {
+					return nil
+				}
+				if v < compress.ZSTD_MIN_LEVEL || v > compress.ZSTD_MAX_LEVEL {
+					return fmt.Errorf("compress-level must be between %d and %d, got %d", compress.ZSTD_MIN_LEVEL, compress.ZSTD_MAX_LEVEL, v)
+				}
+				return nil
+			},
 		},
 	})
 }

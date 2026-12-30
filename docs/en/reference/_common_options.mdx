@@ -48,6 +48,7 @@ For metadata cache description and usage, refer to [Kernel metadata cache](../gu
 |`--upload-limit=0`|Bandwidth limit for upload in Mbps (default: 0)|
 |`--download-limit=0`|Bandwidth limit for download in Mbps (default: 0)|
 |`--check-storage`<VersionAdd>1.3</VersionAdd>|Test storage before mounting to expose access issues early|
+|`--compress-level=1` <VersionAdd>1.5</VersionAdd>|Compression level for `zstd` (1-22, default: 1). Only applies to volumes formatted with `--compress zstd`; higher levels improve compression ratio at the cost of higher CPU usage.|
 
 #### Data cache related options {#mount-data-cache-options}
 

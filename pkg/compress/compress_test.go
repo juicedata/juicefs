@@ -74,6 +74,48 @@ func TestZstd(t *testing.T) {
 	testCompress(t, NewCompressor("zstd"))
 }
 
+func TestZstdLevels(t *testing.T) {
+	if c, ok := NewCompressorWithLevel("zstd", 0).(ZStandard); !ok || c.level != ZSTD_LEVEL {
+		t.Fatalf("level 0 should default to ZSTD_LEVEL (%d), got %#v", ZSTD_LEVEL, c)
+	}
+	for _, invalid := range []int{-1, ZSTD_MAX_LEVEL + 1} {
+		if c := NewCompressorWithLevel("zstd", invalid); c != nil {
+			t.Fatalf("expected nil for invalid zstd level %d, got %#v", invalid, c)
+		}
+	}
+	if NewCompressorWithLevel("lz4", 6) == nil || NewCompressorWithLevel("none", 6) == nil {
+		t.Fatal("non-zstd compressors should ignore compress level")
+	}
+
+	r := rand.New(rand.NewSource(42))
+	var b bytes.Buffer
+	for i := 0; i < 2048; i++ {
+		fmt.Fprintf(&b, `{"id":%d,"host":"node-%02d","msg":"request completed","code":%d,"tag":"%04x"}`+"\n",
+			i, i%8, 200+i%5, r.Intn(64))
+	}
+	src := b.Bytes()
+
+	defaultComp := NewCompressor("zstd")
+	sizes := make(map[int]int)
+	for _, level := range []int{1, 6, 22} {
+		c := NewCompressorWithLevel("zstd", level)
+		dst := make([]byte, c.CompressBound(len(src)))
+		n, err := c.Compress(dst, src)
+		if err != nil {
+			t.Fatalf("compress level %d: %v", level, err)
+		}
+		sizes[level] = n
+		out := make([]byte, len(src))
+		m, err := defaultComp.Decompress(out, dst[:n])
+		if err != nil || !bytes.Equal(out[:m], src) {
+			t.Fatalf("cross-level decompress for level %d failed: err=%v, len=%d", level, err, m)
+		}
+	}
+	if sizes[22] >= sizes[1] {
+		t.Fatalf("expected level 22 (%d) to compress smaller than level 1 (%d)", sizes[22], sizes[1])
+	}
+}
+
 func TestLZ4(t *testing.T) {
 	testCompress(t, NewCompressor("lz4"))
 }

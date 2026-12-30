@@ -159,6 +159,45 @@ func TestStoreCompressed(t *testing.T) {
 	testStore(t, store)
 }
 
+func TestStoreZstdCompressLevel(t *testing.T) {
+	mem, _ := object.CreateStorage("mem", "", "", "", "")
+	conf := defaultConf
+	conf.Compress = "zstd"
+	conf.CacheSize = 0
+	store1 := NewCachedStore(mem, conf, nil)
+	shutdownOnCleanup(t, store1)
+
+	conf.CompressLevel = 19
+	storeHigh := NewCachedStore(mem, conf, nil)
+	shutdownOnCleanup(t, storeHigh)
+
+	var b bytes.Buffer
+	for i := 0; i < 1024; i++ {
+		fmt.Fprintf(&b, `{"seq":%d,"node":"host-%02d","status":%d,"payload":"alpha-beta-gamma-%d"}`+"\n",
+			i, i%16, 200+i%4, i%37)
+	}
+	payload := b.Bytes()
+
+	for i, s := range []ChunkStore{store1, storeHigh} {
+		w := s.NewWriter(uint64(i+1), 0)
+		_, err := w.WriteAt(payload, 0)
+		require.NoError(t, err)
+		require.NoError(t, w.Finish(len(payload)))
+	}
+
+	obj1, err := mem.Head(context.Background(), fmt.Sprintf("chunks/0/0/1_0_%d", len(payload)))
+	require.NoError(t, err)
+	obj2, err := mem.Head(context.Background(), fmt.Sprintf("chunks/0/0/2_0_%d", len(payload)))
+	require.NoError(t, err)
+	require.Less(t, obj2.Size(), obj1.Size())
+
+	p := NewOffPage(len(payload))
+	defer p.Release()
+	n, err := store1.NewReader(2, len(payload)).ReadAt(context.Background(), p, 0)
+	require.NoError(t, err)
+	require.Equal(t, payload, p.Data[:n])
+}
+
 func TestStoreLimited(t *testing.T) {
 	mem, _ := object.CreateStorage("mem", "", "", "", "")
 	conf := defaultConf
