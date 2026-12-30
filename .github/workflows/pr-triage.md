@@ -6,6 +6,8 @@ on:
   workflow_dispatch:
   skip-if-no-match: "is:pr is:open -is:draft -label:triage/needs-info -label:triage/wontfix -label:P0 -label:P1 -label:P2 -label:P3 -author:app/dependabot -author:app/renovate -linked:issue created:>=2026-12-28"
 timeout-minutes: 10
+checkout:
+  pull-request: false
 permissions:
   contents: read
   issues: read
