@@ -531,6 +531,7 @@ func newSQLMeta(driver, addr string, conf *Config) (Meta, error) {
 	}
 	start := time.Now()
 	if err = engine.Ping(); err != nil {
+		_ = engine.Close()
 		return nil, fmt.Errorf("ping database: %s", err)
 	}
 	if time.Since(start) > time.Millisecond*5 {
