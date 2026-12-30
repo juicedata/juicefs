@@ -84,6 +84,9 @@ func calPartChksum(objStor object.ObjectStorage, key string, abort chan struct{}
 }
 
 func calObjChksum(objStor object.ObjectStorage, key string, abort chan struct{}, obj object.Object) (uint32, error) {
+	if obj.Size() < 0 {
+		return 0, fmt.Errorf("invalid object size %d for %s", obj.Size(), key)
+	}
 	var err error
 	var chksum uint32
 	if obj.Size() < maxBlock {
@@ -167,6 +170,9 @@ func compObjPartBinary(src, dst object.ObjectStorage, key string, abort chan str
 }
 
 func compObjBinary(src, dst object.ObjectStorage, key string, abort chan struct{}, obj object.Object) (bool, error) {
+	if obj.Size() < 0 {
+		return false, fmt.Errorf("invalid object size %d for %s", obj.Size(), key)
+	}
 	var err error
 	if obj.Size() < maxBlock {
 		err = compObjPartBinary(src, dst, key, abort, 0, obj.Size())
