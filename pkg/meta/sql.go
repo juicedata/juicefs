@@ -753,7 +753,7 @@ func (m *dbMeta) doInit(format *Format, force bool) error {
 			{"totalInodes", 0},
 			{"nextCleanupSlices", 0},
 		}
-		return mustInsert(s, n, &cs)
+		return mustInsert(s, n, &cs, &dirStats{Inode: RootInode})
 	})
 	if err != nil {
 		return err

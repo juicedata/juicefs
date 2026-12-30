@@ -604,6 +604,9 @@ func (m *kvMeta) doInit(format *Format, force bool) error {
 		if body == nil || m.client.name() == "memkv" {
 			attr.Mode = 0777
 			tx.set(m.inodeKey(RootInode), m.marshal(attr))
+			if body == nil {
+				tx.set(m.dirStatKey(RootInode), m.packDirStat(&dirStat{}))
+			}
 			tx.incrBy(m.counterKey("nextInode"), 2)
 			tx.incrBy(m.counterKey("nextChunk"), 1)
 		}

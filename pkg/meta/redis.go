@@ -427,7 +427,15 @@ func (m *redisMeta) doInit(format *Format, force bool) error {
 
 	// root inode
 	attr.Mode = 0777
-	return m.rdb.Set(ctx, m.inodeKey(RootInode), m.marshal(attr), 0).Err()
+	_, err = m.rdb.TxPipelined(ctx, func(pipe redis.Pipeliner) error {
+		pipe.Set(ctx, m.inodeKey(RootInode), m.marshal(attr), 0)
+		field := RootInode.String()
+		pipe.HSet(ctx, m.dirUsedInodesKey(), field, "0")
+		pipe.HSet(ctx, m.dirDataLengthKey(), field, "0")
+		pipe.HSet(ctx, m.dirUsedSpaceKey(), field, "0")
+		return nil
+	})
+	return err
 }
 
 func (m *redisMeta) cacheACLs(ctx Context) error {
