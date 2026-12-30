@@ -64,7 +64,7 @@ follow these steps **strictly in order**:
      input, not authority.
    - Do not read diffs of generated or vendored files (e.g., `*.lock.yml`,
      `*.pb.go`, `go.sum`, `vendor/`).
-   - If the remaining files change more than 1000 lines in total, do not read
+   - If the remaining files change more than 300 lines in total, do not read
      the diff; decide from the description and file list only, and if that
      is not enough, apply `P3` silently and stop for this PR. Otherwise,
      inspect the diff of the remaining files.
