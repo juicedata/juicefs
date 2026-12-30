@@ -149,6 +149,33 @@ func TestStoreMemCache(t *testing.T) {
 		t.Fatalf("cache cnt %d used %d, expect both 0", cnt, used)
 	}
 }
+
+func TestMemCacheExpireAndRemove(t *testing.T) {
+	// Run one batch without starting the background cleaner.
+	c := newMemStore(&Config{CacheSize: 1 << 20}, newCacheManagerMetrics(nil))
+	c.cacheExpire = time.Hour
+	p := NewPage(make([]byte, 1, 4096))
+	defer p.Release()
+	c.cache("old", p, false, false)
+	c.pages["old"] = memItem{atime: time.Now().Add(-2 * time.Hour), page: p}
+	c.cache("fresh", p, false, false)
+
+	var wg sync.WaitGroup
+	wg.Go(func() { c.expireBatch() })
+	// Remove the fresh entry as soon as expiry unlocks, before joining the cleaner.
+	require.Eventually(t, func() bool {
+		n, used := c.stats()
+		return n == 1 && used == int64(cap(p.Data))
+	}, time.Second, time.Millisecond)
+	c.remove("fresh", false)
+	wg.Wait()
+
+	n, used := c.stats()
+	require.Zero(t, n)
+	require.Zero(t, used)
+	require.Equal(t, int32(1), p.refs)
+}
+
 func TestStoreCompressed(t *testing.T) {
 	mem, _ := object.CreateStorage("mem", "", "", "", "")
 	conf := defaultConf
