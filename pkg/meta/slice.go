@@ -134,7 +134,32 @@ func readSliceBuf(buf []byte) []*slice {
 	return ss
 }
 
+func (s *slice) toSlice() Slice {
+	return Slice{Id: s.id, Size: s.size, Off: s.off, Len: s.len}
+}
+
 func buildSlice(ss []*slice) []Slice {
+	if len(ss) == 0 {
+		return nil
+	}
+
+	// Adjacent writes starting at zero already describe the final layout.
+	// Check the entire sequence before allocating in case a later write overlaps.
+	var end uint32
+	for _, s := range ss {
+		if s.pos != end || s.len == 0 || s.len > ChunkSize-end {
+			return buildSliceWithTree(ss)
+		}
+		end += s.len
+	}
+	chunk := make([]Slice, len(ss))
+	for i, s := range ss {
+		chunk[i] = s.toSlice()
+	}
+	return chunk
+}
+
+func buildSliceWithTree(ss []*slice) []Slice {
 	var root *slice
 	for i := range ss {
 		s := new(slice)
@@ -151,7 +176,7 @@ func buildSlice(ss []*slice) []Slice {
 			chunk = append(chunk, Slice{Size: s.pos - pos, Len: s.pos - pos})
 			pos = s.pos
 		}
-		chunk = append(chunk, Slice{Id: s.id, Size: s.size, Off: s.off, Len: s.len})
+		chunk = append(chunk, s.toSlice())
 		pos += s.len
 	})
 	return chunk
