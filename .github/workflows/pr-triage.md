@@ -131,7 +131,7 @@ authoritative rules. The PRs to triage are prefetched as one Markdown file
 per PR in `/tmp/gh-aw/agent/prs/`, with the description, recent non-bot
 comments, changed files and line counts, and the diff of non-generated files.
 
-For each PR file, apply exactly one label so it is not triaged again, and
+For each PR, apply exactly one label so it is not triaged again, and
 follow these steps **strictly in order**:
 
 1. **Inspect PR context**:
