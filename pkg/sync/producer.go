@@ -72,6 +72,10 @@ func handleExtraObject(sendTask func(object.Object) bool, dstobj object.Object, 
 	return config.Limit == 0
 }
 
+func (c *Config) canSkipDstListing() bool {
+	return c.ForceUpdate && !c.DeleteDst && !c.Existing && !c.IgnoreExisting
+}
+
 func startSingleProducer(ctx context.Context, tasks chan<- object.Object, src, dst object.ObjectStorage, prefix string, config *Config, checkpointMgr *CheckpointManager) error {
 	checkpointMgr.RegisterChildPrefix(prefix, 0)
 	start, end := config.Start, config.End
@@ -106,7 +110,7 @@ func startSingleProducer(ctx context.Context, tasks chan<- object.Object, src, d
 	}
 
 	var dstkeys <-chan object.Object
-	if config.ForceUpdate && !config.DeleteDst {
+	if config.canSkipDstListing() {
 		t := make(chan object.Object)
 		close(t)
 		dstkeys = t
@@ -533,7 +537,7 @@ func startProducer(ctx context.Context, tasks chan<- object.Object, src, dst obj
 		dstOnChildPrefix = onChildPrefix
 	}
 	var dstkeys <-chan object.Object
-	if config.ForceUpdate && !config.DeleteDst {
+	if config.canSkipDstListing() {
 		t := make(chan object.Object)
 		close(t)
 		dstkeys = t
