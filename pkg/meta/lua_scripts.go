@@ -17,8 +17,12 @@
 // nolint
 package meta
 
+// KEYS[1] routes the script to the right node in Redis Cluster. All keys
+// built in the script use the same prefix, so they are in the same slot.
+
+// KEYS: [entry key of parent], ARGV: [name, prefix]
 const scriptLookup = `
-local buf = redis.call('HGET', KEYS[1], KEYS[2])
+local buf = redis.call('HGET', KEYS[1], ARGV[1])
 if not buf then
     error("ENOENT")
 end
@@ -27,10 +31,13 @@ local ino = struct.unpack(">I8", string.sub(buf, 2))
 if ino > 4503599627370495 then
     error("ENOTSUP")
 end
-return {ino, redis.call('GET', "i" .. string.format("%.f", ino))}
+return {ino, redis.call('GET', ARGV[2] .. "i" .. string.format("%.f", ino))}
 `
 
+// KEYS: [entry key of parent], ARGV: [prefix, parent, path, uid, gid...]
 const scriptResolve = `
+local prefix = ARGV[1]
+
 local function unpack_attr(buf)
     local x = {}
     x.flags, x.mode, x.uid, x.gid = struct.unpack(">BHI4I4", string.sub(buf, 0, 11))
@@ -45,7 +52,7 @@ local function unpack_attr(buf)
 end
 
 local function get_attr(ino)
-    local encoded_attr = redis.call('GET', "i" .. string.format("%.f", ino))
+    local encoded_attr = redis.call('GET', prefix .. "i" .. string.format("%.f", ino))
     if not encoded_attr then
         error("ENOENT")
     end
@@ -53,7 +60,7 @@ local function get_attr(ino)
 end
 
 local function lookup(parent, name)
-    local buf = redis.call('HGET', "d" .. string.format("%.f", parent), name)
+    local buf = redis.call('HGET', prefix .. "d" .. string.format("%.f", parent), name)
     if not buf then
         error("ENOENT")
     end
@@ -71,7 +78,7 @@ end
 
 -- same as Rule.CanAccess with MODE_MASK_X
 local function acl_can_exec(attr, uid, gids)
-    local rule = redis.call('HGET', 'acl', tostring(attr.acl))
+    local rule = redis.call('HGET', prefix .. 'acl', tostring(attr.acl))
     if not rule then
         error("ENOTSUP")
     end
@@ -147,8 +154,8 @@ local function resolve(parent, path, uid, gids)
     if parent > _maxIno then
         error("ENOTSUP")
     end
-    return {parent, redis.call('GET', "i" .. string.format("%.f", parent))}
+    return {parent, redis.call('GET', prefix .. "i" .. string.format("%.f", parent))}
 end
 
-return resolve(tonumber(KEYS[1]), KEYS[2], tonumber(KEYS[3]), ARGV)
+return resolve(tonumber(ARGV[2]), ARGV[3], tonumber(ARGV[4]), {unpack(ARGV, 5)})
 `

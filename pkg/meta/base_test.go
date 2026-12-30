@@ -61,6 +61,7 @@ func TestRedisClient(t *testing.T) {
 		t.Fatalf("create meta: %s", err)
 	}
 	testMeta(t, m)
+	testRedisScripts(t, m)
 }
 
 func TestKeyDB(t *testing.T) { // skip mutate
@@ -117,6 +118,7 @@ func TestRedisCluster(t *testing.T) { // skip mutate
 		t.Fatalf("create meta: %s", err)
 	}
 	testMeta(t, m)
+	testRedisScripts(t, m)
 }
 
 func testMeta(t *testing.T, m Meta) {
@@ -4308,6 +4310,44 @@ func TestRedisLockIndexRelease(t *testing.T) {
 	}
 	if lockedLists(r1, inode) {
 		t.Fatalf("locked$%d still lists plock inode after last owner released", r1.sid)
+	}
+}
+
+type redisCmdNames []string
+
+func (c *redisCmdNames) DialHook(next redis.DialHook) redis.DialHook { return nil }
+func (c *redisCmdNames) ProcessHook(next redis.ProcessHook) redis.ProcessHook {
+	return func(ctx context.Context, cmd redis.Cmder) error {
+		*c = append(*c, cmd.Name())
+		return next(ctx, cmd)
+	}
+}
+func (c *redisCmdNames) ProcessPipelineHook(next redis.ProcessPipelineHook) redis.ProcessPipelineHook {
+	return nil
+}
+
+func testRedisScripts(t *testing.T, m Meta) {
+	r := m.(*redisMeta)
+	r.conf.CaseInsensi, r.conf.ReadOnly = false, false // left on by testMeta
+	ctx := Background()
+	var parent, inode Ino
+	if st := m.Mkdir(ctx, RootInode, "lua_scripts", 0755, 022, 0, &parent, nil); st != 0 {
+		t.Fatalf("mkdir lua_scripts: %s", st)
+	}
+	if st := m.Create(ctx, parent, "f", 0644, 022, 0, &inode, nil); st != 0 {
+		t.Fatalf("create lua_scripts/f: %s", st)
+	}
+	var attr Attr
+	if st := m.Resolve(ctx, RootInode, "/lua_scripts/f", &inode, &attr, false); st != 0 {
+		t.Fatalf("resolve /lua_scripts/f: %s", st)
+	}
+	var cmds redisCmdNames
+	r.rdb.AddHook(&cmds)
+	if st := m.Lookup(ctx, parent, "f", &inode, &attr, false); st != 0 {
+		t.Fatalf("lookup lua_scripts/f: %s", st)
+	}
+	if !slices.Equal(cmds, redisCmdNames{"evalsha"}) {
+		t.Fatalf("lookup sent %v, want [evalsha]", cmds)
 	}
 }
 
