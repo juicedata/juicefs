@@ -330,8 +330,14 @@ func newIBMCOS(endpoint, apiKey, serviceInstanceID, token string) (ObjectStorage
 	if !strings.Contains(endpoint, "://") {
 		endpoint = fmt.Sprintf("https://%s", endpoint)
 	}
-	uri, _ := url.ParseRequestURI(endpoint)
+	uri, err := url.ParseRequestURI(endpoint)
+	if err != nil {
+		return nil, fmt.Errorf("invalid endpoint %s: %w", endpoint, err)
+	}
 	hostParts := strings.Split(uri.Host, ".")
+	if len(hostParts) < 3 || hostParts[0] == "" {
+		return nil, fmt.Errorf("invalid endpoint %s: expected <bucket>.<service>.<region>...", endpoint)
+	}
 	bucket := hostParts[0]
 	region := hostParts[2]
 	authEndpoint := "https://iam.cloud.ibm.com/identity/token"
