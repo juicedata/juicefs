@@ -1464,12 +1464,41 @@ func (m *baseMeta) Access(ctx Context, inode Ino, mmask uint8, attr *Attr) sysca
 		return 0
 	}
 
-	if attr == nil || !attr.Full {
+	// GetAttr provides synthetic 0777 attributes for the volume root when the
+	// metadata lookup fails or times out. Permission checks must use the real
+	// attributes and fail closed when they cannot be fetched.
+	mapped := m.checkRoot(inode)
+	if mapped == RootInode || mapped == TrashInode {
+		type result struct {
+			attr Attr
+			err  syscall.Errno
+		}
+		checkCtx := WrapWithTimeout(ctx, 300*time.Millisecond)
+		defer checkCtx.Cancel()
+		done := make(chan result, 1)
+		go func() {
+			var a Attr
+			err := m.en.doGetAttr(checkCtx, mapped, &a)
+			done <- result{attr: a, err: err}
+		}()
+		timer := time.NewTimer(300 * time.Millisecond)
+		defer timer.Stop()
+		select {
+		case r := <-done:
+			if r.err != 0 {
+				return r.err
+			}
+			attr = &r.attr
+		case <-timer.C:
+			return syscall.EIO
+		case <-ctx.Done():
+			return syscall.EINTR
+		}
+	} else if attr == nil || !attr.Full {
 		if attr == nil {
 			attr = &Attr{}
 		}
-		err := m.GetAttr(ctx, inode, attr)
-		if err != 0 {
+		if err := m.GetAttr(ctx, inode, attr); err != 0 {
 			return err
 		}
 	}
