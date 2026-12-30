@@ -161,6 +161,7 @@ func testMeta(t *testing.T, m Meta) {
 	testCaseIncensiHardlinkRename(t, m)
 	testCheckAndRepair(t, m)
 	testDirStat(t, m)
+	testDirParentsLazyCache(t, m)
 	t.Run("RenameDirStat", func(t *testing.T) { testRenameDirStat(t, m, false) })
 	t.Run("RenameDirStatWithTrash", func(t *testing.T) { testRenameDirStat(t, m, true) })
 	testClone(t, m)

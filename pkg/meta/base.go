@@ -1355,9 +1355,14 @@ func (m *baseMeta) Lookup(ctx Context, parent Ino, name string, inode *Ino, attr
 			}
 		}
 	}
+	// Refresh an existing entry so a directory moved by another client is
+	// re-anchored, but never insert uncached directories: that would let
+	// read-only traversals grow dirParents without bound.
 	if st == 0 && attr.Typ == TypeDirectory && !parent.IsTrash() {
 		m.parentMu.Lock()
-		m.dirParents[*inode] = parent
+		if _, ok := m.dirParents[*inode]; ok {
+			m.dirParents[*inode] = parent
+		}
 		m.parentMu.Unlock()
 	}
 	return st
@@ -1529,9 +1534,12 @@ func (m *baseMeta) GetAttr(ctx Context, inode Ino, attr *Attr) syscall.Errno {
 	}
 	if err == 0 {
 		m.of.Update(inode, attr)
+		// Same as Lookup: refresh existing entries only.
 		if attr.Typ == TypeDirectory && inode != RootInode && !attr.Parent.IsTrash() {
 			m.parentMu.Lock()
-			m.dirParents[inode] = attr.Parent
+			if _, ok := m.dirParents[inode]; ok {
+				m.dirParents[inode] = attr.Parent
+			}
 			m.parentMu.Unlock()
 		}
 	}
