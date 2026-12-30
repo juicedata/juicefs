@@ -18,6 +18,7 @@ package vfs
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"testing"
 	"time"
@@ -25,6 +26,67 @@ import (
 	"github.com/juicedata/juicefs/pkg/meta"
 	"github.com/juicedata/juicefs/pkg/object"
 )
+
+type backupStatsMeta struct {
+	meta.Meta
+	stats *meta.BackupStats
+	err   error
+	calls int
+}
+
+func (m *backupStatsMeta) GetBackupStats(meta.Context) (*meta.BackupStats, error) {
+	m.calls++
+	return m.stats, m.err
+}
+
+func TestBackupMode(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		inodes   uint64
+		interval time.Duration
+		stats    *meta.BackupStats
+		err      error
+		fast     bool
+		skip     bool
+	}{
+		{name: "unsupported-small", inodes: 12, fast: true},
+		{name: "unsupported-large", inodes: 1e6 + 1, skip: true},
+		{name: "small", inodes: 12, stats: &meta.BackupStats{Inodes: 12, PendingFiles: 3, MaxTableRows: 20, DataBytes: 1 << 20}, fast: true},
+		{name: "pending-below-fast-limit", inodes: 12, stats: &meta.BackupStats{Inodes: 12, PendingFiles: 1e5 - 13}, fast: true},
+		{name: "pending-at-fast-limit", inodes: 12, stats: &meta.BackupStats{Inodes: 12, PendingFiles: 1e5 - 12}},
+		{name: "live-inodes-not-added-twice", inodes: 50000, stats: &meta.BackupStats{Inodes: 50000, PendingFiles: 49999}, fast: true},
+		{name: "chunk-at-fast-limit", inodes: 12, stats: &meta.BackupStats{Inodes: 12, MaxTableRows: 1e5}},
+		{name: "bytes-below-fast-limit", inodes: 12, stats: &meta.BackupStats{Inodes: 12, DataBytes: (100 << 20) - 1}, fast: true},
+		{name: "bytes-at-fast-limit", inodes: 12, stats: &meta.BackupStats{Inodes: 12, DataBytes: 100 << 20}},
+		{name: "bloat-does-not-skip-backup", inodes: 12, stats: &meta.BackupStats{Inodes: 12, DataBytes: 1 << 40}},
+		{name: "stale-statfs", inodes: 12, stats: &meta.BackupStats{Inodes: 1e6 + 1}, skip: true},
+		{name: "pending-backlog", inodes: 12, stats: &meta.BackupStats{Inodes: 12, PendingFiles: 860e6}, skip: true},
+		{name: "large-reference-table", inodes: 12, stats: &meta.BackupStats{Inodes: 12, MaxTableRows: 860e6}, skip: true},
+		{name: "exact-hourly-limit", inodes: 12, stats: &meta.BackupStats{Inodes: 12, MaxTableRows: 1e6}},
+		{name: "explicit-long-interval", inodes: 12, interval: 2 * time.Hour, stats: &meta.BackupStats{Inodes: 12, PendingFiles: 860e6, MaxTableRows: 860e6, DataBytes: 122 << 30}},
+		{name: "missing-statistics", inodes: 12, err: errors.New("statistics unavailable")},
+		{name: "error-preserves-inode-limit", inodes: 1e6 + 1, err: errors.New("statistics unavailable"), skip: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			interval := tc.interval
+			if interval == 0 {
+				interval = time.Hour
+			}
+			m := &backupStatsMeta{stats: tc.stats, err: tc.err}
+			fast, skip := backupMode(m, tc.inodes, interval)
+			if fast != tc.fast || skip != tc.skip || m.calls != 1 {
+				t.Fatalf("fast=%v, skip=%v, calls=%d; want fast=%v, skip=%v, calls=1", fast, skip, m.calls, tc.fast, tc.skip)
+			}
+		})
+	}
+	// Engines without the optional capability retain the existing decisions.
+	for _, inodes := range []uint64{12, 1e5, 1e6, 1e6 + 1} {
+		fast, skip := backupMode(struct{ meta.Meta }{}, inodes, time.Hour)
+		if fast != (inodes < 1e5) || skip != (inodes > 1e6) {
+			t.Fatalf("unsupported engine: inodes=%d, fast=%v, skip=%v", inodes, fast, skip)
+		}
+	}
+}
 
 func TestRotate(t *testing.T) {
 	format := func(ts time.Time) string {

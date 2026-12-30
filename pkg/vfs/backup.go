@@ -67,24 +67,23 @@ func Backup(m meta.Meta, blob object.ObjectStorage, interval time.Duration, skip
 			var iused, dummy uint64
 			// Use inode 0 to count the whole volume even with --subdir.
 			_ = m.StatFS(ctx, 0, &dummy, &dummy, &iused, &dummy)
-			if interval <= time.Hour {
-				if iused > 1e6 {
-					logger.Warnf("backup metadata skipped because of too many inodes: %d %s; "+
-						"you may increase `--backup-meta` to enable it again", iused, interval)
-					continue
-				}
+			fast, skip := backupMode(m, iused, interval)
+			if skip {
+				logger.Warnf("backup metadata skipped because the metadata workload exceeds the hourly backup limit (inodes=%d, interval=%s); "+
+					"you may increase `--backup-meta` to enable it again", iused, interval)
+				continue
 			}
 			if st := m.SetXattr(ctx, 0, key, []byte(now.Format(time.RFC3339)), meta.XattrCreateOrReplace); st != 0 {
 				logger.Warnf("setxattr inode 1 key %s: %s", key, st)
 				continue
 			}
-			if iused >= 1e5 {
+			if !fast {
 				logger.Infof("backup metadata started, inodes=%d", iused)
 			}
-			if fpath, err := backup(m, blob, now, iused < 1e5, skipTrash); err == nil {
+			if fpath, err := backup(m, blob, now, fast, skipTrash); err == nil {
 				go cleanupBackups(blob, now) // only cleanup on success
 				LastBackupTimeG.Set(float64(now.UnixNano()) / 1e9)
-				logger.Infof("backup metadata succeed, fast mode: %v, path: %q, used %s", iused < 1e5, fpath, time.Since(now))
+				logger.Infof("backup metadata succeed, fast mode: %v, path: %q, used %s", fast, fpath, time.Since(now))
 			} else {
 				logger.Warnf("backup metadata failed: %s", err)
 			}
@@ -93,6 +92,28 @@ func Backup(m meta.Meta, blob object.ObjectStorage, interval time.Duration, skip
 			LastBackupDurationG.Set(0)
 		}
 	}
+}
+
+func backupMode(m meta.Meta, inodes uint64, interval time.Duration) (fast, skip bool) {
+	fast = inodes < 1e5
+	skip = interval <= time.Hour && inodes > 1e6
+	if provider, ok := m.(meta.BackupStatsProvider); ok {
+		stats, err := provider.GetBackupStats(meta.Background())
+		if err != nil {
+			logger.Warnf("cannot estimate metadata backup workload; using normal mode: %s", err)
+			return false, skip
+		}
+		if stats != nil {
+			files := max(inodes, stats.Inodes) + stats.PendingFiles
+			// Disk usage is only a conservative fast-mode signal: PostgreSQL can
+			// retain free space after cleanup, so bytes alone do not skip backups.
+			fast = fast && files < 1e5 && stats.MaxTableRows < 1e5 && stats.DataBytes < 100<<20
+			skip = skip || interval <= time.Hour && (files > 1e6 || stats.MaxTableRows > 1e6)
+			logger.Debugf("metadata backup estimate: inodes=%d, pending files=%d, largest table=%d rows, data=%d bytes",
+				stats.Inodes, stats.PendingFiles, stats.MaxTableRows, stats.DataBytes)
+		}
+	}
+	return fast, skip
 }
 
 func backup(m meta.Meta, blob object.ObjectStorage, now time.Time, fast, skipTrash bool) (string, error) {
