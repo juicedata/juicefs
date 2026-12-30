@@ -41,7 +41,6 @@ import (
 	"github.com/juicedata/juicefs/pkg/object"
 	"github.com/juicedata/juicefs/pkg/vfs"
 	"github.com/pkg/xattr"
-	"golang.org/x/sys/unix"
 )
 
 func format(url string) {
@@ -149,16 +148,9 @@ func waitMountpoint(mp string) chan error {
 		st, err := os.Stat(mp)
 		if err == nil {
 			if sys, ok := st.Sys().(*syscall.Stat_t); ok && sys.Ino == 1 {
-				// Trigger go-fuse's pollHack so the kernel disables _OP_POLL before
-				// subtests open FUSE files in the same process (hanwen/go-fuse#165).
-				fd, err := syscall.Open(filepath.Join(mp, ".go-fuse-epoll-hack"), syscall.O_RDONLY, 0)
-				if err != nil {
-					ch <- err
-					return ch
-				}
-				_, _ = unix.Poll([]unix.PollFd{{Fd: int32(fd), Events: unix.POLLIN | unix.POLLPRI | unix.POLLOUT}}, 0)
-				_ = syscall.Close(fd)
-				ch <- nil
+				// Run go-fuse's WaitMount (pollHack) so Linux disables _OP_POLL
+				// before subtests open FUSE files in the same process (hanwen/go-fuse#165).
+				ch <- WaitMount()
 				return ch
 			}
 		}
