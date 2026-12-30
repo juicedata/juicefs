@@ -195,6 +195,34 @@ func TestSingleFlightCancel(t *testing.T) {
 		}
 	})
 
+	t.Run("range waiter leaves a shared read on cancellation", func(t *testing.T) {
+		g := NewController()
+		release := make(chan struct{})
+		unblock := sync.OnceFunc(func() { close(release) })
+		defer unblock()
+		owner := execute(g, context.Background(), func() (*Page, error) {
+			<-release
+			return NewOffPage(1), nil
+		})
+		waitForDups(t, g, "k", 0)
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		waiter := make(chan result, 1)
+		go func() {
+			p, err := g.tryPiggyback(ctx, "k")
+			waiter <- result{p, err}
+		}()
+		waitForDups(t, g, "k", 1)
+		cancel()
+		if r := recv(t, waiter); r.p != nil || !errors.Is(r.err, context.Canceled) {
+			t.Fatalf("canceled waiter got %v, %v", r.p, r.err)
+		}
+		unblock()
+		if r := recv(t, owner); r.err != nil || r.p.refs != 1 {
+			t.Fatalf("owner got %v, %v", r.p, r.err)
+		}
+	})
+
 	t.Run("result is shared if fn succeeds before owner is canceled", func(t *testing.T) {
 		g := NewController()
 		ownerCtx, cancelOwner := context.WithCancel(context.Background())

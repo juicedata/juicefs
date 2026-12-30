@@ -189,15 +189,15 @@ func TestStoreSmallBuffer(t *testing.T) {
 
 type blockingStageCache struct {
 	CacheManager
-	started chan struct{}
+	started chan []byte
 	release chan struct{}
 	removed chan string
 }
 
 func (c *blockingStageCache) cache(string, *Page, bool, bool) {}
 
-func (c *blockingStageCache) stage(string, []byte, uint8) (string, error) {
-	close(c.started)
+func (c *blockingStageCache) stage(_ string, data []byte, _ uint8) (string, error) {
+	c.started <- bytes.Clone(data)
 	<-c.release
 	return "late-stage", nil
 }
@@ -208,41 +208,51 @@ func (c *blockingStageCache) removeStage(key string) error {
 }
 
 func TestWritebackStageTimeoutRemovesLateStage(t *testing.T) {
+	// Without compression the fallback PUT shares its input with staging.
+	for _, algo := range []string{"none", "lz4", "zstd"} {
+		t.Run(algo, func(t *testing.T) { testWritebackStageTimeout(t, algo) })
+	}
+}
+
+func testWritebackStageTimeout(t *testing.T, algo string) {
 	mem, err := object.CreateStorage("mem", "", "", "", "")
 	require.NoError(t, err)
 	cache := &blockingStageCache{
-		started: make(chan struct{}),
+		started: make(chan []byte, 1),
 		release: make(chan struct{}),
 		removed: make(chan string, 1),
 	}
 	conf := defaultConf
-	conf.Compress = "lz4"
+	conf.Compress = algo
+	conf.BlockSize = 256 << 10
 	conf.PutTimeout = 20 * time.Millisecond
 	conf.Writeback = true
 	conf.WritebackThresholdSize = conf.BlockSize + 1
 	store := &cachedStore{
-		storage:       mem,
-		conf:          conf,
-		bcache:        cache,
-		currentUpload: make(chan struct{}, 1),
-		compressor:    compress.NewCompressor(conf.Compress),
+		storage:         mem,
+		conf:            conf,
+		bcache:          cache,
+		currentUpload:   make(chan struct{}, 1),
+		currentDownload: make(chan struct{}, 1),
+		compressor:      compress.NewCompressor(conf.Compress),
 	}
 	store.initMetrics()
 
+	release := sync.OnceFunc(func() { close(cache.release) })
+	defer release()
 	writer := store.NewWriter(123, 0)
-	data := []byte("late")
+	data := bytes.Repeat([]byte("late"), conf.BlockSize/4)
 	_, err = writer.WriteAt(data, 0)
 	require.NoError(t, err)
 	done := make(chan error, 1)
 	go func() { done <- writer.Finish(len(data)) }()
 
 	select {
-	case <-cache.started:
+	case staged := <-cache.started:
+		require.Equal(t, data, staged)
 	case <-time.After(time.Second):
 		t.Fatal("stage did not start")
 	}
-	timer := time.AfterFunc(5*conf.PutTimeout, func() { close(cache.release) })
-	defer timer.Stop()
 
 	select {
 	case err = <-done:
@@ -250,12 +260,19 @@ func TestWritebackStageTimeoutRemovesLateStage(t *testing.T) {
 	case <-time.After(time.Second):
 		t.Fatal("direct upload did not finish after stage timeout")
 	}
+	release()
+	key := sliceForRead(123, len(data), store).key(0)
 	select {
-	case key := <-cache.removed:
-		require.Equal(t, "chunks/0/0/123_0_4", key)
+	case removed := <-cache.removed:
+		require.Equal(t, key, removed)
 	case <-time.After(time.Second):
 		t.Fatal("late stage was not removed")
 	}
+
+	page := NewPage(make([]byte, len(data)))
+	defer page.Release()
+	require.NoError(t, store.load(ctx, key, page, false, false))
+	require.Equal(t, data, page.Data)
 }
 
 func TestStoreAsync(t *testing.T) {

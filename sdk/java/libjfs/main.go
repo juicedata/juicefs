@@ -96,8 +96,8 @@ var (
 
 	formats = make(map[string]*meta.Format)
 
-	kerbOnce           = sync.Once{}
-	superuserChangedCb = make(map[string]struct{})
+	kerbOnce        = sync.Once{}
+	kerbReloadOwner = make(map[string]*fs.FileSystem)
 
 	MaxDeletes = meta.RmrDefaultThreads
 	caller     = CALLER_JAVA
@@ -473,17 +473,19 @@ func getOrCreate(name, user, groups, superuser, supergroup string, conf javaConf
 		supergroup: supergroup,
 		conf:       conf,
 	}
-	if formats[name] != nil && formats[name].KerbConf != "" {
-		if _, ok := superuserChangedCb[name]; !ok {
-			jfs.Meta().OnReload(func(format *meta.Format) error {
-				fslock.Lock()
-				defer fslock.Unlock()
-				kerb.loadConf(name, format.KerbConf, jfs)
-				updateAllCtx(name)
+	if formats[name] != nil && formats[name].KerbConf != "" && kerbReloadOwner[name] == nil {
+		kerbReloadOwner[name] = jfs
+		jfs.Meta().OnReload(func(format *meta.Format) error {
+			fslock.Lock()
+			defer fslock.Unlock()
+			// The volume may have reopened while the old session was closing.
+			if kerbReloadOwner[name] != jfs {
 				return nil
-			})
-			superuserChangedCb[name] = struct{}{}
-		}
+			}
+			kerb.loadConf(name, format.KerbConf, jfs)
+			updateAllCtx(name)
+			return nil
+		})
 	}
 	updateCtx(w, w.currentGroups())
 	if len(ws) == 1 && ws[0].cached {
@@ -838,12 +840,7 @@ func jfs_init(credentialPtr uintptr, count int32, cname, cjsonConf, cuser, group
 			length := args[1].(uint32)
 			return store.Remove(id, int(length))
 		})
-		m.OnMsg(meta.CompactChunk, func(args ...interface{}) error {
-			slices := args[0].([]meta.Slice)
-			id := args[1].(uint64)
-			tierID := args[2].(uint8)
-			return vfs.Compact(chunkConf, store, slices, id, tierID)
-		})
+		vfs.RegisterCompactChunk(m, store, &chunkConf)
 		err = m.NewSession(!jConf.NoSession)
 		if err != nil {
 			logger.Errorf("new session: %s", err)
@@ -1084,7 +1081,7 @@ func jfs_term(pid int64, h int64, terminate C.int) int32 {
 	filesLock.Unlock()
 	m.Wait()
 
-	var closePushers []*metricsPusher
+	var closeFS bool
 	var flushPushers []*metricsPusher
 
 	fslock.Lock()
@@ -1097,20 +1094,19 @@ activeLoop:
 					ws[i] = ws[len(ws)-1]
 					activefs[k] = ws[:len(ws)-1]
 					flushPushers = w.pushers
+				} else if terminate != 0 {
+					for _, p := range w.pushers {
+						p.markClosing()
+					}
+					delete(activefs, k)
+					if kerbReloadOwner[k.name] == w.FileSystem {
+						delete(kerbReloadOwner, k.name)
+					}
+					closeFS = true
 				} else {
 					_ = w.Flush()
-					if terminate != 0 {
-						for _, p := range w.pushers {
-							p.markClosing()
-						}
-						w.Close()
-						delete(activefs, k)
-						closePushers = w.pushers
-					} else {
-						w.cached = true
-						flushPushers = w.pushers
-					}
-					// Otherwise, don't close the filesystem, so it can be re-used later
+					w.cached = true
+					flushPushers = w.pushers
 				}
 				break activeLoop
 			}
@@ -1118,8 +1114,10 @@ activeLoop:
 	}
 	fslock.Unlock()
 
-	if len(closePushers) > 0 {
-		runPushers(closePushers, (*metricsPusher).close)
+	if closeFS {
+		// Close waits for refresh, whose Kerberos callback also takes fslock.
+		_ = w.Close()
+		runPushers(w.pushers, (*metricsPusher).close)
 	} else if len(flushPushers) > 0 {
 		runPushers(flushPushers, (*metricsPusher).flush)
 	}

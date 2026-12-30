@@ -298,12 +298,16 @@ type baseMeta struct {
 	msgCallbacks *msgCallbacks
 	reloadCb     []func(*Format) error
 	reloadFailed []func(*Format) error // only accessed by the refresh goroutine
-	umounting    bool
-	sesMu        sync.Mutex
+	sesMu        sync.RWMutex
 	aclCache     aclAPI.Cache
 
-	sessCtx Context
-	sessWG  sync.WaitGroup
+	// Serialize startup and teardown without holding sesMu while waiting
+	// for refresh and compaction workers that need its read lock.
+	sessionLifecycle sync.Mutex
+	sessCtx          Context
+	sessWG           sync.WaitGroup
+	compactCtx       Context
+	cleaning         int // failed background compactions still using the store
 
 	dSliceMu sync.Mutex
 	dSliceWG sync.WaitGroup
@@ -800,21 +804,46 @@ func (m *baseMeta) currentSessionInfo() []byte {
 	return m.newSessionInfo()
 }
 
+// StopCompactions cancels background compaction before the final flush.
+// Pending writes may need to wait for compaction, but still need heartbeats.
+func StopCompactions(m Meta) {
+	m.getBase().stopCompactions()
+}
+
+func (b *baseMeta) stopCompactions() {
+	b.sesMu.Lock()
+	defer b.sesMu.Unlock()
+	if b.compactCtx == nil {
+		b.compactCtx = Background()
+	}
+	b.compactCtx.Cancel()
+}
+
+func (m *baseMeta) compactionContext() context.Context {
+	m.sesMu.RLock()
+	defer m.sesMu.RUnlock()
+	return m.compactCtx
+}
+
 func (m *baseMeta) NewSession(record bool) error {
+	m.sessionLifecycle.Lock()
+	defer m.sessionLifecycle.Unlock()
+	return m.startSession(record)
+}
+
+// The caller holds sessionLifecycle until all session workers are registered.
+func (m *baseMeta) startSession(record bool) error {
+	m.sesMu.Lock()
+	m.compactCtx = Background()
 	m.sessCtx = Background()
 	ctx := m.sessCtx
-	go m.refresh(ctx)
+	m.sesMu.Unlock()
 
 	if err := m.en.cacheACLs(ctx); err != nil {
 		return err
 	}
 
-	if m.conf.ReadOnly {
-		logger.Infof("Create read-only session OK with version: %s", version.Version())
-		return nil
-	}
-
-	if record {
+	if record && !m.conf.ReadOnly {
 		// use the original sid if it's not 0
 		action := "Update"
 		if m.sid == 0 {
@@ -830,6 +859,13 @@ func (m *baseMeta) NewSession(record bool) error {
 			return fmt.Errorf("create session: %s", err)
 		}
 		logger.Infof("%s session %d OK with version: %s", action, m.sid, version.Version())
+	}
+
+	// A failed startup must not leave a refresh worker behind on retry.
+	m.sessWG.Go(func() { m.refresh(ctx) })
+	if m.conf.ReadOnly {
+		logger.Infof("Create read-only session OK with version: %s", version.Version())
+		return nil
 	}
 
 	m.loadQuotas()
@@ -866,23 +902,14 @@ func (m *baseMeta) startDeleteSliceTasks() {
 	if m.conf.MaxDeletes <= 0 || m.dslices != nil {
 		return
 	}
-	m.sessWG.Add(m.conf.MaxDeletes)
 	m.dSliceWG.Add(m.conf.MaxDeletes)
 	m.dslices = make(chan Slice, m.conf.MaxDeletes*10240)
 	for i := 0; i < m.conf.MaxDeletes; i++ {
 		go func(dslices chan Slice) {
-			defer m.sessWG.Done()
 			defer m.dSliceWG.Done()
-			for {
-				select {
-				case <-m.sessCtx.Done():
-					return
-				case s, ok := <-dslices:
-					if !ok {
-						return
-					}
-					m.deleteSlice_(s.Id, s.Size)
-				}
+			// Compactions may enqueue slices after session cancellation.
+			for s := range dslices {
+				m.deleteSlice_(s.Id, s.Size)
 			}
 		}(m.dslices)
 	}
@@ -960,18 +987,19 @@ func runReloadCbs(cbs []func(*Format) error, format *Format) (failed []func(*For
 }
 
 func (m *baseMeta) refresh(ctx Context) {
+	heartbeat := m.conf.Heartbeat
+	if heartbeat <= 0 {
+		heartbeat = 12 * time.Second
+	}
 	for {
-		if ctx.Canceled() {
+		select {
+		case <-ctx.Done():
 			return
+		case <-time.After(utils.JitterIt(heartbeat)):
 		}
-		if m.conf.Heartbeat > 0 {
-			utils.SleepWithJitter(m.conf.Heartbeat)
-		} else { // use default value
-			utils.SleepWithJitter(time.Second * 12)
-		}
-		m.sesMu.Lock()
-		if m.umounting {
-			m.sesMu.Unlock()
+		m.sesMu.RLock()
+		if ctx.Canceled() {
+			m.sesMu.RUnlock()
 			return
 		}
 		if !m.conf.ReadOnly && m.conf.Heartbeat > 0 && m.sid > 0 {
@@ -979,7 +1007,7 @@ func (m *baseMeta) refresh(ctx Context) {
 				logger.Errorf("Refresh session %d: %s", m.sid, err)
 			}
 		}
-		m.sesMu.Unlock()
+		m.sesMu.RUnlock()
 
 		m.reloadFormat()
 
@@ -1026,16 +1054,20 @@ func (m *baseMeta) CleanStaleSessions(ctx Context) {
 }
 
 func (m *baseMeta) CloseSession() error {
+	m.sessionLifecycle.Lock()
+	defer m.sessionLifecycle.Unlock()
+	m.stopCompactions()
 	m.FlushSession()
+	// Keep renewing the session through the final flush. Serialize cancellation
+	// with doRefreshSession so no heartbeat can recreate a cleaned session.
 	m.sesMu.Lock()
-	m.umounting = true
+	if m.sessCtx != nil {
+		m.sessCtx.Cancel()
+	}
 	m.sesMu.Unlock()
 	var err error
 	if m.sid > 0 {
 		err = m.en.doCleanStaleSession(m.sid)
-	}
-	if m.sessCtx != nil {
-		m.sessCtx.Cancel()
 	}
 	m.sessWG.Wait()
 	m.stopDeleteSliceTasks()
@@ -2233,7 +2265,7 @@ func (m *baseMeta) Read(ctx Context, inode Ino, indx uint32, slices *[]Slice) (s
 		if f != nil {
 			tierID = int(f.attr.Tier)
 		}
-		go m.compactChunk(inode, indx, false, false, tierID)
+		m.compactChunkAsync(inode, indx, tierID)
 	}
 	return 0
 }
@@ -2286,7 +2318,7 @@ func (m *baseMeta) Write(ctx Context, inode Ino, indx uint32, off uint32, slice 
 		m.updateUserGroupStat(ctx, attr.Uid, attr.Gid, delta.space, 0)
 		if numSlices%100 == 99 || numSlices > 350 {
 			if numSlices < maxSlices {
-				go m.compactChunk(inode, indx, false, false, int(attr.Tier))
+				m.compactChunkAsync(inode, indx, int(attr.Tier))
 			} else {
 				m.compactChunk(inode, indx, true, false, int(attr.Tier))
 			}
@@ -2942,6 +2974,32 @@ func (m *baseMeta) CompactAll(ctx Context, threads int, bar *utils.Bar) syscall.
 	return 0
 }
 
+// Register the upload and metadata update before CloseSession starts waiting.
+func (m *baseMeta) compactChunkAsync(inode Ino, indx uint32, tierID int) {
+	m.sesMu.RLock()
+	defer m.sesMu.RUnlock()
+	if m.compactCtx != nil && m.compactCtx.Canceled() {
+		return
+	}
+	m.sessWG.Go(func() {
+		m.compactChunk(inode, indx, false, false, tierID)
+	})
+}
+
+// Keep failed uploads within the existing background concurrency limit,
+// but release the chunk itself so foreground writes can proceed.
+func (m *baseMeta) cleanupCompaction(cleanup func()) {
+	m.Lock()
+	m.cleaning++
+	m.Unlock()
+	m.sessWG.Go(func() {
+		cleanup()
+		m.Lock()
+		m.cleaning--
+		m.Unlock()
+	})
+}
+
 func (m *baseMeta) compactChunk(inode Ino, indx uint32, once, force bool, tierID int) {
 	if m.conf.NoCompact {
 		return
@@ -2959,7 +3017,7 @@ func (m *baseMeta) compactChunk(inode Ino, indx uint32, once, force bool, tierID
 			time.Sleep(time.Millisecond * 10)
 			m.Lock()
 		}
-	} else if len(m.compacting) > 10 || m.compacting[k] {
+	} else if len(m.compacting)+m.cleaning > 10 || m.compacting[k] {
 		m.Unlock()
 		return
 	}
@@ -3013,7 +3071,11 @@ func (m *baseMeta) compactChunk(inode Ino, indx uint32, once, force bool, tierID
 		}
 		tierID = int(attr.Tier)
 	}
-	err := m.newMsg(CompactChunk, slices, id, uint8(tierID))
+	opts := CompactionOptions{Context: m.compactionContext()}
+	if !once && !force {
+		opts.Cleanup = m.cleanupCompaction
+	}
+	err := m.newMsg(CompactChunk, slices, id, uint8(tierID), opts)
 	if err != nil {
 		if !strings.Contains(err.Error(), "not exist") && !strings.Contains(err.Error(), "not found") {
 			logger.Warnf("compact %d %d with %d slices: %s", inode, indx, len(compacted), err)
@@ -3152,10 +3214,7 @@ func (m *baseMeta) deleteSlice(id uint64, size uint32) {
 		m.deleteSlice_(id, size)
 		return
 	}
-	select {
-	case <-m.sessCtx.Done():
-	case m.dslices <- Slice{Id: id, Size: size}:
-	}
+	m.dslices <- Slice{Id: id, Size: size}
 	m.dSliceMu.Unlock()
 }
 

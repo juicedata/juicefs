@@ -76,16 +76,8 @@ func (con *Controller) Execute(ctx context.Context, key string, fn func() (*Page
 		c.dups++
 		con.Unlock()
 
-		select {
-		case <-c.done:
-		case <-ctx.Done():
-			con.Lock()
-			if con.rs[key] == c {
-				c.dups--
-				con.Unlock()
-				return nil, ctx.Err()
-			}
-			con.Unlock()
+		if err := con.wait(ctx, key, c); err != nil {
+			return nil, err
 		}
 		if c.err != errOwnerCanceled {
 			return c.val, c.err
@@ -93,12 +85,33 @@ func (con *Controller) Execute(ctx context.Context, key string, fn func() (*Page
 	}
 }
 
+func (con *Controller) wait(ctx context.Context, key string, c *request) error {
+	select {
+	case <-c.done:
+	case <-ctx.Done():
+		con.Lock()
+		if con.rs[key] == c {
+			c.dups--
+			con.Unlock()
+			return ctx.Err()
+		}
+		con.Unlock()
+	}
+	return nil
+}
+
 func (con *Controller) TryPiggyback(key string) (*Page, error) {
+	return con.tryPiggyback(context.Background(), key)
+}
+
+func (con *Controller) tryPiggyback(ctx context.Context, key string) (*Page, error) {
 	con.Lock()
 	if c, ok := con.rs[key]; ok {
 		c.dups++
 		con.Unlock()
-		<-c.done
+		if err := con.wait(ctx, key, c); err != nil {
+			return nil, err
+		}
 		if c.err == errOwnerCanceled {
 			return nil, nil
 		}
