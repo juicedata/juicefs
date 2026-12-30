@@ -100,3 +100,41 @@ func TestKVReaddirCursorDeleted(t *testing.T) {
 		}
 	}
 }
+
+func TestPlainDirStreamInode(t *testing.T) {
+	for _, addr := range []string{"memkv://", "sqlite3://" + t.TempDir() + "/plain.db"} {
+		m := NewClient(addr, nil)
+		if err := m.Init(testFormat(), true); err != nil {
+			t.Fatalf("%s: initialize failed: %s", addr, err)
+		}
+		ctx := Background()
+		var ino Ino
+		if st := m.Mknod(ctx, 1, "f", TypeFile, 0644, 022, 0, "", &ino, nil); st != 0 {
+			t.Fatalf("%s: mknod f: %s", addr, st)
+		}
+		for _, plus := range []bool{true, false} {
+			h, st := m.NewDirHandler(ctx, 1, plus, nil)
+			if st != 0 {
+				t.Fatalf("%s: new dir handler: %s", addr, st)
+			}
+			entries, st := h.List(ctx, 0)
+			h.Close()
+			if st != 0 {
+				t.Fatalf("%s: list: %s", addr, st)
+			}
+			var found bool
+			for _, e := range entries {
+				if string(e.Name) == "f" {
+					found = true
+					if e.Inode != ino {
+						t.Fatalf("%s plus=%t: inode %d, want %d", addr, plus, e.Inode, ino)
+					}
+				}
+			}
+			if !found {
+				t.Fatalf("%s plus=%t: f not listed", addr, plus)
+			}
+		}
+		m.Shutdown()
+	}
+}
