@@ -398,6 +398,13 @@ func TestFillCache(t *testing.T) {
 	_ = os.RemoveAll(conf.CacheDir)
 	store := NewCachedStore(mem, conf, nil)
 	shutdownOnCleanup(t, store)
+	waitForFlush := func() {
+		t.Helper()
+		require.Eventually(t, func() bool {
+			return store.UsedMemory() == 0
+		}, 3*time.Second, 10*time.Millisecond, "timed out waiting for cache flush")
+	}
+
 	if err := forgetSlice(store, 10, 1024); err != nil {
 		t.Fatalf("forge slice 10 1024: %s", err)
 	}
@@ -408,7 +415,7 @@ func TestFillCache(t *testing.T) {
 	}
 	defer store.Remove(11, bsize)
 
-	time.Sleep(time.Millisecond * 100) // waiting for flush
+	waitForFlush()
 	bcache := store.(*cachedStore).bcache
 	if cnt, used := bcache.stats(); cnt != 1 || used != 1024+4096 { // only chunk 10 cached
 		t.Fatalf("cache cnt %d used %d, expect cnt 1 used 5120", cnt, used)
@@ -419,7 +426,7 @@ func TestFillCache(t *testing.T) {
 	if err := store.FillCache(11, uint32(bsize), nil); err != nil {
 		t.Fatalf("fill cache 11 %d: %s", bsize, err)
 	}
-	time.Sleep(time.Second)
+	waitForFlush()
 	expect := int64(1024 + 4096 + bsize + 4096)
 	if cnt, used := bcache.stats(); cnt != 2 || used != expect {
 		t.Fatalf("cache cnt %d used %d, expect cnt 2 used %d", cnt, used, expect)
