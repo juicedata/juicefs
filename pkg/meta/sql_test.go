@@ -557,6 +557,74 @@ func (l *insertCountingLogger) AfterSQL(ctx xormlog.LogContext) {
 
 func (l *insertCountingLogger) IsShowSQL() bool { return true }
 
+func newInsertCountingLogger(client *dbMeta) *insertCountingLogger {
+	return &insertCountingLogger{
+		ContextLogger: client.db.Logger(),
+		table:         regexp.MustCompile(`(?i)^\s*INSERT\s+INTO\s+\W?` + regexp.QuoteMeta(client.tablePrefix) + `(\w+)`),
+		counts:        make(map[string]int),
+	}
+}
+
+func TestSQLiteBatchUnlinkMultiRowInsert(test *testing.T) {
+	metaClient, err := newSQLMeta("sqlite3", path.Join(test.TempDir(), "jfs-batch-unlink-insert.db"), testConfig())
+	if err != nil {
+		test.Fatalf("create meta: %s", err)
+	}
+	client := metaClient.(*dbMeta)
+	test.Cleanup(func() { _ = client.Shutdown() })
+	format := testFormat()
+	format.TrashDays = 1
+	if err := client.Init(format, true); err != nil {
+		test.Fatalf("init meta: %s", err)
+	}
+	client.sid = 1
+	client.maxDeleting = nil
+
+	ctx := Background()
+	rows := min(200, client.getTxnBatchNum()) + 1
+	entries := make([]*Entry, 3*rows)
+	for index := range entries {
+		name := fmt.Sprintf("f%d", index)
+		var inode Ino
+		var attr Attr
+		if st := client.Mknod(ctx, RootInode, name, TypeFile, 0644, 022, 0, "", &inode, &attr); st != 0 {
+			test.Fatalf("mknod %s: %s", name, st)
+		}
+		if index < rows {
+			client.of.Open(inode, &attr)
+			test.Cleanup(func() { client.of.Close(inode) })
+		}
+		entries[index] = &Entry{Inode: inode, Name: []byte(name)}
+	}
+
+	var trash Ino
+	if st := client.checkTrash(RootInode, &trash); st != 0 {
+		test.Fatalf("check trash: %s", st)
+	}
+	counter := newInsertCountingLogger(client)
+	client.db.SetLogger(counter)
+	if st := client.BatchUnlink(ctx, RootInode, entries[:2*rows], nil, true); st != 0 {
+		test.Fatalf("batch unlink skipping trash: %s", st)
+	}
+	if st := client.BatchUnlink(ctx, RootInode, entries[2*rows:], nil, false); st != 0 {
+		test.Fatalf("batch unlink to trash: %s", st)
+	}
+	client.db.SetLogger(counter.ContextLogger)
+
+	for table, bean := range map[string]any{
+		"sustained": &sustained{Sid: client.sid},
+		"delfile":   &delfile{},
+		"edge":      &edge{Parent: trash},
+	} {
+		if got := counter.counts[table]; got != 2 {
+			test.Errorf("INSERT statements for %d %s rows: got %d, want 2", rows, table, got)
+		}
+		if got, err := client.db.Count(bean); err != nil || got != int64(rows) {
+			test.Errorf("%s rows: got %d, want %d, err=%v", table, got, rows, err)
+		}
+	}
+}
+
 func TestSQLiteBatchCloneMultiRowInsert(t *testing.T) {
 	metaClient, err := newSQLMeta("sqlite3", path.Join(t.TempDir(), "jfs-batch-clone-insert.db"), testConfig())
 	if err != nil {
@@ -625,11 +693,7 @@ func TestSQLiteBatchCloneMultiRowInsert(t *testing.T) {
 		}
 	}
 
-	counter := &insertCountingLogger{
-		ContextLogger: m.db.Logger(),
-		table:         regexp.MustCompile(`(?i)^\s*INSERT\s+INTO\s+\W?` + regexp.QuoteMeta(m.tablePrefix) + `(\w+)`),
-		counts:        make(map[string]int),
-	}
+	counter := newInsertCountingLogger(m)
 	m.db.SetLogger(counter)
 	var cloned uint64
 	st := m.getBase().BatchClone(ctx, srcDir, dstDir, batchEntries, CLONE_MODE_PRESERVE_ATTR, 022, &cloned)
