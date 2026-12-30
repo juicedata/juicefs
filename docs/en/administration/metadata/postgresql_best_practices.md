@@ -11,6 +11,10 @@ In the production environment, it is recommended to select hosted cloud database
 
 Please always pay attention to the integrity and security of metadata when using JuiceFS no matter whether databases is build on your own or in the cloud.
 
+## Connection loss during failover
+
+If a connection drops before the client sends `COMMIT`, JuiceFS can retry the interrupted metadata transaction. If the reply to `COMMIT` is lost, the database may already have committed the change. JuiceFS returns an error for this uncertain outcome. Check the resulting file or directory state before repeating a non-idempotent operation. PostgreSQL serialization failures and deadlocks remain retryable because the server has aborted the transaction.
+
 ## Communication Security
 
 By default, JuiceFS clients will use SSL encryption to connect to PostgreSQL. If SSL encryption is not enabled on the database, you need to append the `sslmode=disable` parameter to the metadata URL.

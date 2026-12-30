@@ -11,6 +11,10 @@ slug: /postgresql_best_practices
 
 不论自行搭建，还是采用云数据库，使用 JuiceFS 应该始终关注元数据的完整和安全。
 
+## 故障切换期间的连接中断
+
+若连接在发送 `COMMIT` 前中断，JuiceFS 可以重试被中断的元数据事务。若 `COMMIT` 的响应丢失，数据库可能已经提交了更改。此时 JuiceFS 会返回错误。重做非幂等操作前，请先检查文件或目录的实际状态。对于 PostgreSQL 明确报告的序列化失败和死锁，服务端已中止事务，客户端仍可重试。
+
 ## 通信安全
 
 默认情况下，JuiceFS 客户端会采用 SSL 加密协议连接 PostgreSQL，如果数据库未启用 SSL 加密，则需要在元数据 URL 中需要附加 `sslmode=disable` 参数。
