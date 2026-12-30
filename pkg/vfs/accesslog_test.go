@@ -22,6 +22,8 @@ import (
 	"time"
 
 	"github.com/juicedata/juicefs/pkg/meta"
+	"github.com/sirupsen/logrus"
+	logtest "github.com/sirupsen/logrus/hooks/test"
 )
 
 func TestAccessLog(t *testing.T) {
@@ -70,5 +72,36 @@ func TestAccessLog(t *testing.T) {
 	n = readAccessLog(1, buf)
 	if n != 2 || string(buf[:2]) != "#\n" {
 		t.Fatalf("expected line: %q", string(buf[:n]))
+	}
+}
+
+func TestSlowOperationLog(t *testing.T) {
+	hooks := logger.ReplaceHooks(make(logrus.LevelHooks))
+	t.Cleanup(func() { logger.ReplaceHooks(hooks) })
+	hook := logtest.NewLocal(&logger.Logger)
+
+	for _, tc := range []struct {
+		name    string
+		pid     uint32
+		elapsed time.Duration
+		wantLog bool
+	}{
+		{"slow with no caller PID", 0, 10 * time.Second, true},
+		{"slow with a caller PID", 10, 10 * time.Second, true},
+		{"fast with no caller PID", 0, time.Second, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			hook.Reset()
+			ctx := &logContext{Context: meta.NewContext(tc.pid, 0, []uint32{0}), start: time.Now().Add(-tc.elapsed)}
+			logit(ctx, "read", 0, "test")
+			entry := hook.LastEntry()
+			if tc.wantLog {
+				if entry == nil || entry.Level != logrus.InfoLevel || !strings.HasPrefix(entry.Message, "slow operation: read test - OK") {
+					t.Fatalf("expected a slow operation log, got %v", entry)
+				}
+			} else if entry != nil {
+				t.Fatalf("unexpected slow operation log: %v", entry)
+			}
+		})
 	}
 }
