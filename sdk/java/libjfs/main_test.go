@@ -17,12 +17,18 @@
 package main
 
 import (
+	"errors"
 	"os"
 	"slices"
+	"syscall"
 	"testing"
 	"unsafe"
 
+	"github.com/juicedata/juicefs/pkg/chunk"
 	"github.com/juicedata/juicefs/pkg/fs"
+	"github.com/juicedata/juicefs/pkg/meta"
+	"github.com/juicedata/juicefs/pkg/vfs"
+	"github.com/prometheus/client_golang/prometheus"
 )
 
 func TestHandleGroupIsolation(t *testing.T) {
@@ -107,4 +113,140 @@ func TestParseCacheMode(t *testing.T) {
 			t.Errorf("parseCacheMode(%q) = %04o, want %04o", tc.in, got, tc.want)
 		}
 	}
+}
+
+type recordingMeta struct {
+	meta.Meta
+	calls       []string
+	closeErr    error
+	shutdownErr error
+}
+
+func (m *recordingMeta) Name() string { return "recording" }
+
+func (m *recordingMeta) FlushSession() {
+	m.calls = append(m.calls, "flush")
+}
+
+func (m *recordingMeta) CloseSession() error {
+	m.calls = append(m.calls, "closeSession")
+	return m.closeErr
+}
+
+func (m *recordingMeta) Shutdown() error {
+	m.calls = append(m.calls, "shutdown")
+	return m.shutdownErr
+}
+
+func newTestTermFS(t *testing.T, rm *recordingMeta) (fsKey, *fs.FileSystem, func() int64) {
+	t.Helper()
+	name := t.Name()
+	key := fsKey{name: name}
+	reg := prometheus.NewRegistry()
+	conf := &vfs.Config{
+		Meta:  meta.DefaultConf(),
+		Chunk: &chunk.Config{BlockSize: 4 << 20},
+	}
+	jfs, err := fs.NewFileSystem(conf, rm, nil, reg)
+	if err != nil {
+		t.Fatalf("NewFileSystem: %s", err)
+	}
+	t.Cleanup(func() {
+		fslock.Lock()
+		delete(activefs, key)
+		fslock.Unlock()
+	})
+	newHandle := func() int64 {
+		h := getOrCreate(name, "u", "g", "root", "root", javaConf{}, func() (*fs.FileSystem, []*metricsPusher) {
+			return jfs, nil
+		})
+		t.Cleanup(func() {
+			fslock.Lock()
+			delete(handlers, h)
+			fslock.Unlock()
+		})
+		return h
+	}
+	return key, jfs, newHandle
+}
+
+func TestTermShutdownMeta(t *testing.T) {
+	t.Run("shared wrappers", func(t *testing.T) {
+		rm := &recordingMeta{}
+		key, _, newHandle := newTestTermFS(t, rm)
+		h1 := newHandle()
+		h2 := newHandle()
+
+		if ret := jfs_term(0, h1, 1); ret != 0 {
+			t.Fatalf("first term = %d, want 0", ret)
+		}
+		if len(rm.calls) != 0 {
+			t.Fatalf("first term called meta: %v", rm.calls)
+		}
+		if len(activefs[key]) != 1 {
+			t.Fatalf("first term tore down shared fs: active=%d", len(activefs[key]))
+		}
+
+		if ret := jfs_term(0, h2, 1); ret != 0 {
+			t.Fatalf("last term = %d, want 0", ret)
+		}
+		if want := []string{"flush", "flush", "closeSession", "shutdown"}; !slices.Equal(rm.calls, want) {
+			t.Fatalf("meta calls = %v, want %v", rm.calls, want)
+		}
+		if _, ok := activefs[key]; ok {
+			t.Fatal("activefs entry was not removed")
+		}
+	})
+
+	t.Run("non-terminating", func(t *testing.T) {
+		rm := &recordingMeta{}
+		key, jfs, newHandle := newTestTermFS(t, rm)
+		h := newHandle()
+
+		if ret := jfs_term(0, h, 0); ret != 0 {
+			t.Fatalf("term = %d, want 0", ret)
+		}
+		if want := []string{"flush"}; !slices.Equal(rm.calls, want) {
+			t.Fatalf("meta calls = %v, want %v", rm.calls, want)
+		}
+		if len(activefs[key]) != 1 {
+			t.Fatal("non-terminating close removed cached fs")
+		}
+		_ = jfs.Close()
+	})
+
+	t.Run("shutdown error", func(t *testing.T) {
+		rm := &recordingMeta{shutdownErr: errors.New("boom")}
+		key, _, newHandle := newTestTermFS(t, rm)
+		h := newHandle()
+
+		if ret := jfs_term(0, h, 1); ret != EIO {
+			t.Fatalf("term = %d, want %d", ret, EIO)
+		}
+		if want := []string{"flush", "flush", "closeSession", "shutdown"}; !slices.Equal(rm.calls, want) {
+			t.Fatalf("meta calls = %v, want %v", rm.calls, want)
+		}
+		if _, ok := activefs[key]; ok {
+			t.Fatal("activefs entry was not removed")
+		}
+	})
+
+	t.Run("close error still shuts down meta", func(t *testing.T) {
+		rm := &recordingMeta{
+			closeErr:    syscall.EACCES,
+			shutdownErr: errors.New("boom"),
+		}
+		key, _, newHandle := newTestTermFS(t, rm)
+		h := newHandle()
+
+		if ret := jfs_term(0, h, 1); ret != EACCES {
+			t.Fatalf("term = %d, want %d", ret, EACCES)
+		}
+		if want := []string{"flush", "flush", "closeSession", "shutdown"}; !slices.Equal(rm.calls, want) {
+			t.Fatalf("meta calls = %v, want %v", rm.calls, want)
+		}
+		if _, ok := activefs[key]; ok {
+			t.Fatal("activefs entry was not removed")
+		}
+	})
 }
