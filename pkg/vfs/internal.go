@@ -22,6 +22,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"runtime/debug"
 	"strconv"
 	"strings"
 	"sync"
@@ -306,11 +307,29 @@ type chunkObj struct {
 }
 
 func (v *VFS) handleInternalMsg(ctx meta.Context, cmd uint32, r *utils.Buffer, out io.Writer) {
+	defer func() {
+		if recovered := recover(); recovered != nil {
+			logger.Errorf("panic handling .control command %d: %v\n%s", cmd, recovered, debug.Stack())
+			_, _ = out.Write([]byte{byte(syscall.EIO & 0xff)})
+		}
+	}()
+	rejectBroken := func() {
+		logger.Warnf("broken .control message: cmd=%d len=%d", cmd, r.Len())
+		_, _ = out.Write([]byte{byte(syscall.EIO & 0xff)})
+	}
 	switch cmd {
 	case meta.Rmr:
-		done := make(chan struct{})
+		if r.Left() < 9 {
+			rejectBroken()
+			return
+		}
 		inode := Ino(r.Get64())
-		name := string(r.Get(int(r.Get8())))
+		nameLen := int(r.Get8())
+		if r.Left() < nameLen {
+			rejectBroken()
+			return
+		}
+		name := string(r.Get(nameLen))
 		var skipTrash bool
 		var numThreads int = meta.RmrDefaultThreads
 		if r.HasMore() {
@@ -323,6 +342,7 @@ func (v *VFS) handleInternalMsg(ctx meta.Context, cmd uint32, r *utils.Buffer, o
 			_, _ = out.Write([]byte{uint8(syscall.ENOENT)})
 			return
 		}
+		done := make(chan struct{})
 		var count uint64
 		var st syscall.Errno
 		go func() {
@@ -341,11 +361,19 @@ func (v *VFS) handleInternalMsg(ctx meta.Context, cmd uint32, r *utils.Buffer, o
 		}
 		_, _ = out.Write([]byte{uint8(st)})
 	case meta.Clone:
-		done := make(chan struct{})
+		if r.Left() < 25 {
+			rejectBroken()
+			return
+		}
 		srcIno := Ino(r.Get64())
 		srcParentIno := Ino(r.Get64())
 		dstParentIno := Ino(r.Get64())
-		dstName := string(r.Get(int(r.Get8())))
+		dstNameLen := int(r.Get8())
+		if r.Left() < dstNameLen+3 {
+			rejectBroken()
+			return
+		}
+		dstName := string(r.Get(dstNameLen))
 		umask := r.Get16()
 		cmode := r.Get8()
 		var concurrency uint8 = meta.CLONE_DEFAULT_CONCURRENCY // default for backward compatibility
@@ -356,6 +384,7 @@ func (v *VFS) handleInternalMsg(ctx meta.Context, cmd uint32, r *utils.Buffer, o
 			_, _ = out.Write([]byte{uint8(syscall.ENOENT)})
 			return
 		}
+		done := make(chan struct{})
 		var count, total uint64
 		var eno syscall.Errno
 		go func() {
@@ -370,6 +399,10 @@ func (v *VFS) handleInternalMsg(ctx meta.Context, cmd uint32, r *utils.Buffer, o
 		_, _ = out.Write([]byte{uint8(eno)})
 
 	case meta.LegacyInfo:
+		if r.Left() < 8 {
+			rejectBroken()
+			return
+		}
 		var summary meta.Summary
 		inode := Ino(r.Get64())
 		var recursive uint8 = 1
@@ -434,6 +467,10 @@ func (v *VFS) handleInternalMsg(ctx meta.Context, cmd uint32, r *utils.Buffer, o
 		wb.Put32(uint32(w.Len()))
 		_, _ = out.Write(append(wb.Bytes(), w.Bytes()...))
 	case meta.InfoV2:
+		if r.Left() < 8 {
+			rejectBroken()
+			return
+		}
 		inode := Ino(r.Get64())
 		info := &InfoResponse{
 			Ino: inode,
@@ -544,6 +581,10 @@ func (v *VFS) handleInternalMsg(ctx meta.Context, cmd uint32, r *utils.Buffer, o
 		w.Put(data)
 		_, _ = out.Write(w.Bytes())
 	case meta.OpSummary:
+		if r.Left() < 8 {
+			rejectBroken()
+			return
+		}
 		inode := Ino(r.Get64())
 		tree := meta.TreeSummary{
 			Inode: inode,
@@ -597,6 +638,10 @@ func (v *VFS) handleInternalMsg(ctx meta.Context, cmd uint32, r *utils.Buffer, o
 		w.Put(data)
 		_, _ = out.Write(w.Bytes())
 	case meta.CompactPath:
+		if r.Left() < 10 {
+			rejectBroken()
+			return
+		}
 		inode := Ino(r.Get64())
 		coCnt := r.Get16()
 		if !v.Meta.IsUnderRoot(ctx, inode) {
@@ -621,7 +666,16 @@ func (v *VFS) handleInternalMsg(ctx meta.Context, cmd uint32, r *utils.Buffer, o
 		_, _ = out.Write([]byte{uint8(eno)})
 
 	case meta.FillCache:
-		paths := strings.Split(string(r.Get(int(r.Get32()))), "\n")
+		if r.Left() < 4 {
+			rejectBroken()
+			return
+		}
+		pathsLen := r.Get32()
+		if uint64(r.Left()) < uint64(pathsLen)+3 {
+			rejectBroken()
+			return
+		}
+		paths := strings.Split(string(r.Get(int(pathsLen))), "\n")
 		concurrent := r.Get16()
 		background := r.Get8()
 

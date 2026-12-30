@@ -935,6 +935,173 @@ func TestInternalFile(t *testing.T) {
 	}
 }
 
+func TestControlTruncatedAndConcurrentMessages(t *testing.T) {
+	v, _ := createTestVFS(nil, "")
+	encodeMsg := func(cmd uint32, payload []byte) []byte {
+		w := utils.NewBuffer(uint32(8 + len(payload)))
+		w.Put32(cmd)
+		w.Put32(uint32(len(payload)))
+		w.Put(payload)
+		return w.Bytes()
+	}
+	openControl := func(t *testing.T, pid uint32) (Context, uint64) {
+		t.Helper()
+		ctx := NewLogContext(meta.NewContext(pid, 0, []uint32{0}))
+		fe, e := v.Lookup(ctx, 1, ".control")
+		require.Zero(t, e)
+		_, fh, e := v.Open(ctx, fe.Inode, syscall.O_RDWR)
+		require.Zero(t, e)
+		t.Cleanup(func() {
+			_ = v.Flush(ctx, controlInode, fh, 0)
+			v.Release(ctx, controlInode, fh)
+		})
+		return ctx, fh
+	}
+	readControlReply := func(t *testing.T, ctx Context, fh uint64, off uint64) []byte {
+		t.Helper()
+		buf := make([]byte, 4096)
+		deadline := time.Now().Add(5 * time.Second)
+		for time.Now().Before(deadline) {
+			n, e := v.Read(ctx, controlInode, buf, off, fh)
+			require.Zero(t, e)
+			if n > 0 {
+				return append([]byte(nil), buf[:n]...)
+			}
+			time.Sleep(5 * time.Millisecond)
+		}
+		t.Fatalf("timed out waiting for .control reply at offset %d", off)
+		return nil
+	}
+
+	t.Run("truncated-payloads", func(t *testing.T) {
+		makePrefix := func(fixed int, lenVal uint8, tail string) []byte {
+			w := utils.NewBuffer(uint32(fixed + 1 + len(tail)))
+			w.Put(make([]byte, fixed))
+			w.Put8(lenVal)
+			w.Put([]byte(tail))
+			return w.Bytes()
+		}
+		makeFill := func(pathsLen uint32, tail string) []byte {
+			w := utils.NewBuffer(uint32(4 + len(tail)))
+			w.Put32(pathsLen)
+			w.Put([]byte(tail))
+			return w.Bytes()
+		}
+
+		cases := []struct {
+			name    string
+			cmd     uint32
+			payload []byte
+		}{
+			{"rmr-empty", meta.Rmr, nil},
+			{"rmr-short-inode", meta.Rmr, make([]byte, 7)},
+			{"rmr-missing-namelen", meta.Rmr, make([]byte, 8)},
+			{"rmr-truncated-name", meta.Rmr, makePrefix(8, 5, "ab")},
+			{"clone-empty", meta.Clone, nil},
+			{"clone-short-inodes", meta.Clone, make([]byte, 24)},
+			{"clone-truncated-name", meta.Clone, makePrefix(24, 4, "ab")},
+			{"clone-missing-mode", meta.Clone, makePrefix(24, 4, "abcd")},
+			{"legacy-info-empty", meta.LegacyInfo, nil},
+			{"legacy-info-short", meta.LegacyInfo, make([]byte, 7)},
+			{"info-v2-empty", meta.InfoV2, nil},
+			{"info-v2-short", meta.InfoV2, make([]byte, 7)},
+			{"summary-empty", meta.OpSummary, nil},
+			{"summary-short", meta.OpSummary, make([]byte, 7)},
+			{"compact-empty", meta.CompactPath, nil},
+			{"compact-short-inode", meta.CompactPath, make([]byte, 8)},
+			{"compact-short-threads", meta.CompactPath, make([]byte, 9)},
+			{"fill-empty", meta.FillCache, nil},
+			{"fill-short-len", meta.FillCache, make([]byte, 3)},
+			{"fill-missing-flags", meta.FillCache, makeFill(0, "")},
+			{"fill-truncated-paths", meta.FillCache, makeFill(4, "a")},
+			{"fill-huge-len", meta.FillCache, makeFill(0xFFFFFFFF, "")},
+		}
+
+		want := []byte{byte(syscall.EIO & 0xff)}
+		for i, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				var out bytes.Buffer
+				v.handleInternalMsg(meta.Background(), tc.cmd, utils.FromBuffer(tc.payload), &out)
+				require.Equal(t, want, out.Bytes())
+
+				ctx, fh := openControl(t, uint32(20001+i))
+				msg := encodeMsg(tc.cmd, tc.payload)
+				require.Zero(t, v.Write(ctx, controlInode, msg, 0, fh))
+				reply := readControlReply(t, ctx, fh, uint64(len(msg)))
+				require.Equal(t, want, reply)
+			})
+		}
+	})
+
+	t.Run("short-header-and-split-writes", func(t *testing.T) {
+		ctx, fh := openControl(t, 21001)
+		payload := utils.NewBuffer(8)
+		payload.Put64(uint64(rootID))
+		msg := encodeMsg(meta.LegacyInfo, payload.Bytes())
+
+		// Empty and <8-byte header fragments must buffer without panicking or dispatching.
+		require.Zero(t, v.Write(ctx, controlInode, nil, 0, fh))
+		require.Zero(t, v.Write(ctx, controlInode, msg[:3], 0, fh))
+		require.Zero(t, v.Write(ctx, controlInode, msg[3:7], 3, fh))
+
+		probe := make([]byte, 64)
+		n, e := v.Read(ctx, controlInode, probe, 7, fh)
+		require.Zero(t, e)
+		require.Zero(t, n)
+
+		// Finish the header and body in small chunks.
+		require.Zero(t, v.Write(ctx, controlInode, msg[7:8], 7, fh))
+		require.Zero(t, v.Write(ctx, controlInode, msg[8:11], 8, fh))
+		require.Zero(t, v.Write(ctx, controlInode, msg[11:], 11, fh))
+
+		reply := readControlReply(t, ctx, fh, uint64(len(msg)))
+		require.Contains(t, string(reply), "dirs:")
+	})
+
+	t.Run("back-to-back-writes-no-aliasing", func(t *testing.T) {
+		ctx, fh := openControl(t, 21002)
+		const count = 10
+		names := make([]string, count)
+		for i := 0; i < count; i++ {
+			names[i] = fmt.Sprintf("rmr-%02d", i)
+			_, e := v.Mknod(ctx, rootID, names[i], 0644|syscall.S_IFREG, 0, 0)
+			require.Zero(t, e)
+		}
+
+		var off uint64
+		for _, name := range names {
+			p := utils.NewBuffer(uint32(8 + 1 + len(name) + 1 + 1))
+			p.Put64(uint64(rootID))
+			p.Put8(uint8(len(name)))
+			p.Put([]byte(name))
+			p.Put8(0)
+			p.Put8(1)
+			msg := encodeMsg(meta.Rmr, p.Bytes())
+			require.Zero(t, v.Write(ctx, controlInode, msg, off, fh))
+			off += uint64(len(msg))
+		}
+
+		require.Eventually(t, func() bool {
+			for _, name := range names {
+				if _, e := v.Lookup(ctx, rootID, name); e != syscall.ENOENT {
+					return false
+				}
+			}
+			return true
+		}, 5*time.Second, 10*time.Millisecond)
+	})
+
+	t.Run("recover-on-unexpected-panic", func(t *testing.T) {
+		p := utils.NewBuffer(8 + 1 + 1)
+		p.Put64(uint64(rootID))
+		p.Put8(1)
+		p.Put([]byte("a"))
+		var out bytes.Buffer
+		(&VFS{}).handleInternalMsg(meta.Background(), meta.Rmr, utils.FromBuffer(p.Bytes()), &out)
+		require.Equal(t, []byte{byte(syscall.EIO & 0xff)}, out.Bytes())
+	})
+}
+
 func TestInternalMsgWithSubdir(t *testing.T) {
 	v, _ := createTestVFS(nil, "")
 	ctx := meta.Background() // root passes every permission check
