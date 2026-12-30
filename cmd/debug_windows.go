@@ -21,102 +21,74 @@ import (
 	"encoding/json"
 	"fmt"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"strconv"
 	"strings"
 	"time"
+	"unsafe"
 
 	"github.com/juicedata/juicefs/pkg/utils"
 	"github.com/juicedata/juicefs/pkg/vfs"
 	"golang.org/x/sys/windows"
 )
 
+// wmic is deprecated and absent from recent Windows installs, so query the process directly.
 func getprocessCommandLine(pid int) (string, error) {
-	cmd := exec.Command("wmic", "process", "where", "ProcessID="+strconv.Itoa(pid), "get", "CommandLine")
-	out, err := cmd.CombinedOutput()
+	h, err := windows.OpenProcess(windows.PROCESS_QUERY_LIMITED_INFORMATION, false, uint32(pid))
 	if err != nil {
-		return "", fmt.Errorf("failed to run command line: %s, %v", cmd.String(), err)
+		return "", fmt.Errorf("cannot open process %d: %v. If the juicefs are mounted at background, Please rerun this with the admin permission.", pid, err)
 	}
+	defer windows.CloseHandle(h)
 
-	lines := strings.Split(string(out), "\r\n")
-	if len(lines) < 2 {
+	var size uint32
+	_ = windows.NtQueryInformationProcess(h, windows.ProcessCommandLineInformation, nil, 0, &size)
+	if size == 0 {
 		return "", fmt.Errorf("failed to find command line for pid: %d", pid)
 	}
-
-	for _, line := range lines[1:] {
-		sline := strings.TrimSpace(line)
-		if sline == "" {
-			continue
-		}
-		return sline, nil
+	buf := make([]byte, size)
+	if err = windows.NtQueryInformationProcess(h, windows.ProcessCommandLineInformation, unsafe.Pointer(&buf[0]), size, &size); err != nil {
+		return "", fmt.Errorf("failed to read command line for pid %d: %v", pid, err)
 	}
-
-	return "", fmt.Errorf("cannot find command line for pid %d. If the juicefs are mounted at background, Please rerun this with the admin permission.", pid)
+	return (*windows.NTUnicodeString)(unsafe.Pointer(&buf[0])).String(), nil
 }
 
 func findMountProcess(mp string) (int, error) {
 	processName := filepath.Base(os.Args[0])
-	cmd := exec.Command("wmic", "process", "where", fmt.Sprintf("name='%s'", processName), "get", "CommandLine,ProcessId")
-	out, err := cmd.CombinedOutput()
+	snapshot, err := windows.CreateToolhelp32Snapshot(windows.TH32CS_SNAPPROCESS, 0)
 	if err != nil {
-		return 0, fmt.Errorf("failed to exec command line: %s, %s", cmd.String(), err)
+		return 0, fmt.Errorf("failed to list processes: %v", err)
 	}
-
-	lines := strings.Split(string(out), "\r\n")
-	if len(lines) < 2 {
-		return 0, fmt.Errorf("failed to find mount process")
-	}
+	defer windows.CloseHandle(snapshot)
 
 	mp = strings.TrimRight(mp, "\\")
-	for _, line := range lines[1:] {
-		sline := strings.TrimSpace(line)
-
-		if sline == "" {
+	var entry windows.ProcessEntry32
+	entry.Size = uint32(unsafe.Sizeof(entry))
+	for err = windows.Process32First(snapshot, &entry); err == nil; err = windows.Process32Next(snapshot, &entry) {
+		if !strings.EqualFold(windows.UTF16ToString(entry.ExeFile[:]), processName) {
 			continue
 		}
-
-		// the first part of commandline contains 'xxx/mount.exe"'
-		slines := strings.SplitN(sline, ".exe\" ", 2)
-		if len(slines) < 2 {
-			logger.Warnf("failed to split command line: %s", sline)
+		cmdline, err := getprocessCommandLine(int(entry.ProcessID))
+		if err != nil {
+			logger.Warnf("%s", err)
 			continue
 		}
-
-		sline = slines[1]
-		logger.Infof("sline: %s", sline)
-
-		args := strings.Split(sline, " ")
-		if len(args) < 3 {
+		args, err := windows.DecomposeCommandLine(cmdline)
+		if err != nil || len(args) < 3 {
 			continue
 		}
 		mpFound := false
 		mountFound := false
-		for _, arg := range args {
-			arg = strings.TrimSpace(arg)
-			if arg == "" {
-				continue
-			}
-
+		for _, arg := range args[1:] {
 			if arg == "mount" {
 				mountFound = true
 				continue
 			}
-
-			arg = strings.TrimRight(arg, "\\")
-
-			if strings.EqualFold(arg, mp) {
+			if strings.EqualFold(strings.TrimRight(arg, "\\"), mp) {
 				mpFound = true
 			}
 		}
-
 		if mpFound && mountFound {
-			// THE LAST PART IS PID
-			pid, err := strconv.Atoi(args[len(args)-1])
-			if err != nil {
-				return 0, fmt.Errorf("failed to parse pid: %s", args[len(args)-1])
-			}
-			return pid, nil
+			return int(entry.ProcessID), nil
 		}
 	}
 

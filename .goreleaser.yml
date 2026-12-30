@@ -23,6 +23,25 @@ builds:
       - windows
     goarch:
       - amd64
+  - id: juicefs-windows-arm64
+    hooks:
+      pre:
+        - sh -c 'mkdir -p /usr/local/include/winfsp && cp hack/winfsp_headers/* /usr/local/include/winfsp'
+        - sh -c 'test -x /opt/llvm-mingw/bin/aarch64-w64-mingw32-clang || (curl -fsSL -o /tmp/llvm-mingw.tar.xz https://github.com/mstorsjo/llvm-mingw/releases/download/20261202/llvm-mingw-20261202-ucrt-ubuntu-22.04-x86_64.tar.xz && echo "a6e2251b0e80035795726afe6b8f5be7c095826ff28434188ce18c4b82f0802b  /tmp/llvm-mingw.tar.xz" | sha256sum -c - && mkdir -p /opt/llvm-mingw && tar -xJf /tmp/llvm-mingw.tar.xz -C /opt/llvm-mingw --strip-components=1 && rm -f /tmp/llvm-mingw.tar.xz)'
+    env:
+      - CC=/opt/llvm-mingw/bin/aarch64-w64-mingw32-clang
+      - CXX=/opt/llvm-mingw/bin/aarch64-w64-mingw32-clang++
+      # cgo before Go 1.26 emits export prologs that clang rejects ("cannot add 'dllexport' attribute")
+      - GOTOOLCHAIN=go1.26.0
+    ldflags: -s -w -X github.com/juicedata/juicefs/pkg/version.version={{.Version}} -X github.com/juicedata/juicefs/pkg/version.revision={{.ShortCommit}} -X github.com/juicedata/juicefs/pkg/version.revisionDate={{.Env.REVISIONDATE}}
+    flags:
+      - -buildmode
+      - exe
+    main: .
+    goos:
+      - windows
+    goarch:
+      - arm64
   - id: juicefs-darwin-amd64
     env:
       - CC=o64-clang
