@@ -75,5 +75,6 @@ slug: /adopters
 | [DP Technology](https://www.dp.tech)   | BioTech, AI pipeline  | [AI & HPC Workloads on Hybrid Cloud: Storage Challenges and Solutions](https://juicefs.com/en/blog/user-stories/storage-architectures-for-ai-hpc-in-hybridmulti-cloud)   |
 | [Gene Way](https://www.geneway.cn)    | BioTech, File sharing  |              |
 | [CoCalc](https://doc.cocalc.com/cloud_file_system.html) | Data Science, AI, Education, Cloud GPU's |   |
+| [Manor AI](https://github.com/manor-os/manor-ai) | AI agent workspaces for businesses, File sharing |   |
 
 You are welcome to share your experience after using JuiceFS, either by submitting a Pull Request directly to this list, or by contacting us at [`hello@juicedata.io`](mailto:hello@juicedata.io).
