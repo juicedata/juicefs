@@ -37,6 +37,8 @@ tools:
 engine: copilot
 safe-outputs:
   report-issues: false
+  report-incomplete:
+    create-issue: false
   threat-detection:
     retries: 1
     prompt: |

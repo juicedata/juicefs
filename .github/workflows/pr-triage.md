@@ -99,6 +99,8 @@ steps:
       [ -z "$numbers" ] || [ "$ok" -gt 0 ] || { echo "::error::Failed to prefetch any PR"; exit 1; }
 safe-outputs:
   report-issues: false
+  report-incomplete:
+    create-issue: false
   threat-detection:
     retries: 1
     prompt: |
