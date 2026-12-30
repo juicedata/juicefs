@@ -271,6 +271,10 @@ The format of the option `--bucket` for all S3 compatible object storage service
 :::
 
 :::tip
+With a path-style URL (`http://` or `https://`), you can append a key prefix after the bucket name, e.g. `https://<endpoint>/<bucket>/<prefix>`. Objects are then stored under `<prefix>/` instead of `<volume-name>/`, allowing multiple volumes to share one bucket. Requires JuiceFS v1.5 or later; older clients ignore the prefix and use `<volume-name>/`.
+:::
+
+:::tip
 For AWS SDK request and response checksums, JuiceFS sets `AWS_REQUEST_CHECKSUM_CALCULATION` and `AWS_RESPONSE_CHECKSUM_VALIDATION` to `when_required` by default. As a result, SDK-level checksum headers are only sent or validated when required by S3. This improves compatibility with S3-compatible services.
 
 If you are using Amazon S3 and want the SDK to calculate and validate checksums whenever checksum support is available for an operation, set the following environment variables before running JuiceFS:
