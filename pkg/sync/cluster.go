@@ -19,6 +19,7 @@ package sync
 import (
 	"bufio"
 	"bytes"
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -88,12 +89,12 @@ func updateStats(r *Stat) {
 	handled.IncrInt64(r.Copied + r.Deleted + r.Skipped + r.Failed)
 }
 
-func httpRequest(url string, body []byte) (ans []byte, err error) {
+func httpRequest(ctx context.Context, url string, body []byte) (ans []byte, err error) {
 	method := "GET"
 	if body != nil {
 		method = "POST"
 	}
-	req, err := http.NewRequest(method, url, bytes.NewReader(body))
+	req, err := http.NewRequestWithContext(ctx, method, url, bytes.NewReader(body))
 	if err != nil {
 		return nil, err
 	}
@@ -175,7 +176,7 @@ func clearSentMultipartParts(workerUploads *workerMultipartUploads, uploads map[
 	}
 }
 
-func sendStats(addr string, multipartUploads *workerMultipartUploads) {
+func sendStats(addr string, multipartUploads *workerMultipartUploads) error {
 	sendStatMu.Lock()
 	defer sendStatMu.Unlock()
 	var r Stat
@@ -205,7 +206,9 @@ func sendStats(addr string, multipartUploads *workerMultipartUploads) {
 	}
 	r.MultipartUploads = getMultipartUploads(multipartUploads)
 	d, _ := json.Marshal(r)
-	ans, err := httpRequest(fmt.Sprintf("http://%s/stats", addr), d)
+	reqCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	ans, err := httpRequest(reqCtx, fmt.Sprintf("http://%s/stats", addr), d)
 	if err != nil || string(ans) != "OK" {
 		srcDelayDelMu.Lock()
 		srcDelayDel = append(srcDelayDel, r.DelayDelDir...)
@@ -216,9 +219,13 @@ func sendStats(addr string, multipartUploads *workerMultipartUploads) {
 		completionMu.Unlock()
 		if errors.Is(err, syscall.ECONNREFUSED) {
 			logger.Errorf("the management process has been stopped, so the worker process now exits")
-			os.Exit(1)
+			return err
 		}
 		logger.Errorf("update stats: %s %s", string(ans), err)
+		if err != nil {
+			return err
+		}
+		return fmt.Errorf("update stats: %s", string(ans))
 	} else {
 		skipped.IncrInt64(-r.Skipped)
 		skippedBytes.IncrInt64(-r.SkippedBytes)
@@ -236,16 +243,30 @@ func sendStats(addr string, multipartUploads *workerMultipartUploads) {
 		}
 		clearSentMultipartParts(multipartUploads, r.MultipartUploads)
 	}
+	return nil
 }
 
-func startManager(config *Config, tasks <-chan object.Object, checkpointMgr *CheckpointManager) (string, error) {
+func startManager(ctx context.Context, config *Config, tasks <-chan object.Object, checkpointMgr *CheckpointManager) (string, error) {
 	mux := http.NewServeMux()
 	mux.HandleFunc("/fetch", func(w http.ResponseWriter, req *http.Request) {
+		if ctx.Err() != nil {
+			_, _ = w.Write([]byte("[]"))
+			return
+		}
 		var objs []object.Object
 		var total int64
-		obj, ok := <-tasks
-		if !ok {
+		var obj object.Object
+		var ok bool
+		select {
+		case obj, ok = <-tasks:
+			if !ok {
+				_, _ = w.Write([]byte("[]"))
+				return
+			}
+		case <-ctx.Done():
 			_, _ = w.Write([]byte("[]"))
+			return
+		case <-req.Context().Done():
 			return
 		}
 		objs = append(objs, obj)
@@ -398,7 +419,7 @@ func prepareWorkerCommand(host, address, path string, config *Config) ([]string,
 		return nil, nil, fmt.Errorf("marshal worker config: %s", err)
 	}
 
-	args := []string{host, path}
+	args := []string{"-o", "BatchMode=yes", host, path}
 	args = append(args, workerArgs...)
 	args = append(args, "--manager", address)
 	if !config.Verbose && !config.Quiet {
@@ -461,6 +482,7 @@ func launchWorker(address string, config *Config, wg *sync.WaitGroup) {
 			defer clear(payload)
 			logger.Debugf("launch worker command args: [ssh, %q]", strings.Join(args, ", "))
 			cmd = exec.Command("ssh", args...)
+			isolateWorkerProcess(cmd)
 			cmd.Stdin = bytes.NewReader(payload)
 			stderr, err := cmd.StderrPipe()
 			if err != nil {
@@ -559,26 +581,38 @@ func unmarshalObjects(d []byte) ([]object.Object, error) {
 	return objs, nil
 }
 
-func fetchJobs(tasks chan<- object.Object, config *Config, uploads multipartUploads) {
+func fetchJobs(ctx context.Context, tasks chan<- object.Object, config *Config, uploads multipartUploads) {
+	defer close(tasks)
 	for {
 		url := fmt.Sprintf("http://%s/fetch", config.Manager)
-		ans, err := httpRequest(url, nil)
+		ans, err := httpRequest(ctx, url, nil)
 		if err != nil {
+			if ctx.Err() != nil {
+				return
+			}
 			logger.Errorf("fetch jobs: %s", err)
-			time.Sleep(time.Second)
+			select {
+			case <-time.After(time.Second):
+			case <-ctx.Done():
+				return
+			}
 			continue
 		}
 		var jobs []object.Object
 		jobs, err = unmarshalObjects(ans)
 		if err != nil {
 			logger.Errorf("Unmarshal %s: %s", string(ans), err)
-			time.Sleep(time.Second)
+			select {
+			case <-time.After(time.Second):
+			case <-ctx.Done():
+				return
+			}
 			continue
 		}
 		logger.Debugf("got %d jobs", len(jobs))
 		if len(jobs) == 0 {
 			logger.Infof("no more jobs")
-			break
+			return
 		}
 		for _, obj := range jobs {
 			if cp := multipartCheckpoint(obj); cp != nil {
@@ -587,8 +621,11 @@ func fetchJobs(tasks chan<- object.Object, config *Config, uploads multipartUplo
 				}
 				obj = withoutMultipart(obj)
 			}
-			tasks <- obj
+			select {
+			case tasks <- obj:
+			case <-ctx.Done():
+				return
+			}
 		}
 	}
-	close(tasks)
 }

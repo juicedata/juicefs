@@ -17,12 +17,17 @@ package sync
 
 import (
 	"bytes"
+	"context"
+	"errors"
+	"fmt"
 	"io"
 	"net/http"
+	"net/http/httptest"
 	_ "net/http/pprof"
 	"os"
 	"os/user"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -67,7 +72,7 @@ func TestCluster(t *testing.T) {
 	todo := make(chan object.Object, 100)
 	var conf Config
 	conf.Workers = []string{workerAddr}
-	addr, err := startManager(&conf, todo, nil)
+	addr, err := startManager(ctx, &conf, todo, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -87,7 +92,7 @@ func TestCluster(t *testing.T) {
 	// worker
 	conf.Manager = addr
 	mytodo := make(chan object.Object, 100)
-	go fetchJobs(mytodo, &conf, nil)
+	go fetchJobs(ctx, mytodo, &conf, nil)
 
 	todo <- &obj{key: "test"}
 	close(todo)
@@ -124,6 +129,9 @@ func TestPrepareWorkerCommandRedactsSecretsInArgs(t *testing.T) {
 		t.Fatal(err)
 	}
 	command := strings.Join(args, " ")
+	if !strings.HasPrefix(command, "-o BatchMode=yes worker.example.com ") {
+		t.Fatalf("worker command should enable batch mode: %s", command)
+	}
 	for _, secret := range []string{"test-secret-key", "env-secret-key", "env-session-token"} {
 		if strings.Contains(command, secret) {
 			t.Fatalf("worker command leaked %q: %s", secret, command)
@@ -241,4 +249,164 @@ func TestMarshal(t *testing.T) {
 	if objs2[3].Key() != "test3" || objs2[3].Size() != -1 || withoutSize(objs2[3]).Size() != 200 && objs2[3].IsSymlink() != true {
 		t.Fatalf("expect withFSize but got %s", objs2[3].Key())
 	}
+}
+
+func TestClusterCancelFinishesFetchedBatch(t *testing.T) {
+	src, _ := object.CreateStorage("mem", "", "", "", "")
+	dstBase, _ := object.CreateStorage("mem", "", "", "", "")
+	mgrCfg := newTestConfig()
+	mgrCfg.Threads, mgrCfg.Workers, mgrCfg.ManagerAddr = 1, []string{"127.0.0.1"}, "127.0.0.1:0"
+	ckptMgr := NewCheckpointManager(src, dstBase, mgrCfg)
+
+	todo := make(chan object.Object, 20)
+	addJob := func(i int) string {
+		key := fmt.Sprintf("k-%02d", i)
+		putObjects(t, src, key)
+		o, err := src.Head(ctx, key)
+		if err != nil {
+			t.Fatalf("head %s: %v", key, err)
+		}
+		ckptMgr.AddPendingKey("", o)
+		todo <- o
+		return key
+	}
+	// Seed 3 jobs so the first batch blocks fetchJobs on tasks (buffer 1) while k-00 is in flight.
+	fetched := []string{addJob(0), addJob(1), addJob(2)}
+
+	mgrCtx, mgrCancel := context.WithCancel(context.Background())
+	addr, err := startManager(mgrCtx, mgrCfg, todo, ckptMgr)
+	if err != nil {
+		t.Fatalf("startManager: %v", err)
+	}
+
+	putStarted, putRelease := make(chan struct{}, 1), make(chan struct{})
+	var puts atomic.Int32
+	dst := &hookPutStore{
+		ObjectStorage: dstBase,
+		onPut: func(string) {
+			if puts.Add(1) == 1 {
+				putStarted <- struct{}{}
+				<-putRelease
+			}
+		},
+	}
+
+	workerCfg := newTestConfig()
+	workerCfg.Threads, workerCfg.Manager = 1, addr
+	errCh := make(chan error, 1)
+	go func() { errCh <- Sync(context.Background(), src, dst, workerCfg) }()
+
+	<-putStarted
+	for i := 3; i < 10; i++ {
+		addJob(i)
+	}
+	mgrCancel()
+	close(putRelease)
+
+	if err := <-errCh; err != nil {
+		t.Fatalf("worker Sync: %v", err)
+	}
+	if n := puts.Load(); n != 3 {
+		t.Fatalf("expected 3 Puts, got %d", n)
+	}
+	assertDstHasKeys(t, dstBase, fetched...)
+	state := ckptMgr.GetOrCreatePrefixState("")
+	state.RLock()
+	pendingCount, failedCount := len(state.PendingKeys), len(state.FailedKeys)
+	state.RUnlock()
+	if failedCount != 0 || pendingCount != 7 {
+		t.Fatalf("expected 7 pending and 0 failed, got %d pending, %d failed", pendingCount, failedCount)
+	}
+}
+
+func TestClusterWorkerCancel(t *testing.T) {
+	src, _ := object.CreateStorage("mem", "", "", "", "")
+	dstBase, _ := object.CreateStorage("mem", "", "", "", "")
+	mgrCfg := newTestConfig()
+	mgrCfg.Threads, mgrCfg.Workers, mgrCfg.ManagerAddr = 1, []string{"127.0.0.1"}, "127.0.0.1:0"
+	ckptMgr := NewCheckpointManager(src, dstBase, mgrCfg)
+
+	todo := make(chan object.Object, 10)
+	for _, item := range []struct {
+		key  string
+		data []byte
+	}{
+		{"k0", []byte("small")},
+		{"k1", make([]byte, 3*defaultPartSize)},
+		{"k2", []byte("queued")},
+	} {
+		if err := src.Put(ctx, item.key, bytes.NewReader(item.data)); err != nil {
+			t.Fatalf("put %s: %v", item.key, err)
+		}
+		o, err := src.Head(ctx, item.key)
+		if err != nil {
+			t.Fatalf("head %s: %v", item.key, err)
+		}
+		ckptMgr.AddPendingKey("", o)
+		todo <- o
+	}
+
+	addr, err := startManager(ctx, mgrCfg, todo, ckptMgr)
+	if err != nil {
+		t.Fatalf("startManager: %v", err)
+	}
+
+	workerCtx, workerCancel := context.WithCancel(context.Background())
+	defer workerCancel()
+	dst := &multipartHookStore{ObjectStorage: dstBase, onUploadPart: workerCancel}
+
+	workerCfg := newTestConfig()
+	workerCfg.Threads, workerCfg.Manager = 1, addr
+	if err := Sync(workerCtx, src, dst, workerCfg); !errors.Is(err, context.Canceled) {
+		t.Fatalf("expected context.Canceled, got %v", err)
+	}
+	if p, c, a := dst.parts.Load(), dst.completes.Load(), dst.aborts.Load(); p != 1 || c != 0 || a != 1 {
+		t.Fatalf("got %d parts, %d completes, %d aborts", p, c, a)
+	}
+	assertDstHasKeys(t, dstBase, "k0")
+	if _, err := dstBase.Head(ctx, "k2"); !os.IsNotExist(err) {
+		t.Fatalf("queued k2 should not be copied after cancel, got err: %v", err)
+	}
+	state := ckptMgr.GetOrCreatePrefixState("")
+	state.RLock()
+	pendingCount, failedCount := len(state.PendingKeys), len(state.FailedKeys)
+	state.RUnlock()
+	if failedCount != 0 || pendingCount != 2 {
+		t.Fatalf("expected 2 pending and 0 failed, got %d pending, %d failed", pendingCount, failedCount)
+	}
+
+	t.Run("manager stopped", func(t *testing.T) {
+		o, _ := src.Head(ctx, "k1")
+		var fetched atomic.Bool
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.URL.Path == "/fetch" {
+				if fetched.CompareAndSwap(false, true) {
+					d, _ := marshalObjects([]object.Object{o})
+					_, _ = w.Write(d)
+				} else {
+					_, _ = w.Write([]byte("[]"))
+				}
+				return
+			}
+			_, _ = w.Write([]byte("OK"))
+		}))
+		defer srv.Close()
+		dstBase, _ := object.CreateStorage("mem", "", "", "", "")
+		dst := &multipartHookStore{
+			ObjectStorage: dstBase,
+			onUploadPart: func() {
+				srv.Close()
+				http.DefaultClient.CloseIdleConnections()
+				time.Sleep(1200 * time.Millisecond)
+			},
+		}
+		workerCfg := newTestConfig()
+		workerCfg.Threads, workerCfg.Manager = 1, srv.Listener.Addr().String()
+		if err := Sync(context.Background(), src, dst, workerCfg); !errors.Is(err, context.Canceled) {
+			t.Fatalf("expected context.Canceled, got %v", err)
+		}
+		if p, c, a := dst.parts.Load(), dst.completes.Load(), dst.aborts.Load(); p != 1 || c != 0 || a != 1 {
+			t.Fatalf("got %d parts, %d completes, %d aborts", p, c, a)
+		}
+	})
 }
