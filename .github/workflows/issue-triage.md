@@ -53,10 +53,13 @@ Follow these steps **strictly in order and stop at the first matching outcome**
 `needs-more-info` with `P0`–`P3`):
 
 1. **Out of scope / wontfix (`wontfix`)**:
-   - If the issue matches any category in `.github/WONTFIX.md`, apply **only**
-     `wontfix`, briefly cite the matching rule (redirect to Discussions when
-     applicable), note that it will close after 7 days without new evidence,
-     and **stop**.
+   - If the issue matches any category in `.github/WONTFIX.md`, or is a usage
+     question or a source-code hypothesis with no observed failure (both
+     belong in Discussions per `CONTRIBUTING.md`), apply **only** `wontfix`,
+     briefly cite the matching rule (redirect to Discussions when applicable),
+     note that it will close after 7 days without new evidence, and **stop**.
+   - A report of an observed failure that lacks logs or reproduction details
+     is not `wontfix`; handle it in step 3.
 
 2. **Duplicate (`duplicate`)**:
    - Search open and closed issues in this repository for duplicates.
@@ -67,7 +70,9 @@ Follow these steps **strictly in order and stop at the first matching outcome**
 3. **Missing evidence (`needs-more-info`)**:
    - For genuine bug reports (not matched above), check against the reporting
      requirements in `CONTRIBUTING.md`.
-   - If essential environment, log, or reproduction details are missing, apply
+   - If essential environment, log, or reproduction details are missing, or the
+     bug was not reproduced on a maintained release as `CONTRIBUTING.md`
+     requires (ask to reproduce on the latest patch release), apply
      **only** `needs-more-info`, concisely list only the missing items, and
      **stop**.
 

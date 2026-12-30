@@ -3,9 +3,10 @@
 ## Guidelines
 
 - Before starting work, search existing issues and PRs for related reports and ongoing work.
+- See [`.github/WONTFIX.md`](.github/WONTFIX.md) for issues and PRs we do not plan to accept.
 - Discuss new features and changes to public interfaces or persisted formats in an issue before implementing them. For a major change, explain the design and tradeoffs first.
 - Small fixes and documentation corrections can go straight to a PR.
-- Do not add complexity for rare or hypothetical failures unless their likelihood and impact justify it.
+- Do not add complexity for rare or hypothetical failures unless their likelihood and impact justify it. Refactors, style changes and optimizations need a real bug or benchmark evidence.
 - Review and verify AI-generated content yourself before submitting.
 - New contributors can start with [kind/good-first-issue](https://github.com/juicedata/juicefs/labels/kind%2Fgood-first-issue) or [kind/help-wanted](https://github.com/juicedata/juicefs/labels/kind%2Fhelp-wanted) issues.
 
@@ -13,11 +14,11 @@
 
 - Use [Discussions](https://github.com/juicedata/juicefs/discussions) or [Discord](https://go.juicefs.com/discord) for setup and usage questions. Use the [bug report](.github/ISSUE_TEMPLATE/bug-report.md) or [enhancement request](.github/ISSUE_TEMPLATE/enhancement.md) template for problems and proposals.
 - Report what you observed: a minimal reproduction you ran, logs, or a failing test. A root-cause analysis is not required.
+- Reproduce on the latest patch release of either of the two most recent release lines; older releases are not maintained.
 - A source-code hypothesis alone is not a bug report; post it in [Discussions](https://github.com/juicedata/juicefs/discussions). Reproduce metadata engine or object storage bugs against the real backend, not a mock or emulator.
 - Separate observations from suspected causes, and state the versions and environments you checked.
 - Call out suspected data loss or corruption explicitly.
 - Remove credentials and private data from commands and logs.
-- See [`.github/WONTFIX.md`](.github/WONTFIX.md) for issues and PRs we do not plan to accept.
 
 ## Coding Style
 

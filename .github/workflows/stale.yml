@@ -124,10 +124,11 @@ jobs:
           exempt-all-assignees: true
           exempt-all-milestones: true
           close-issue-message: >-
-            Closing this issue as out of scope / wontfix per `.github/WONTFIX.md`
-            after 7 days with no new supporting evidence. If you have new
-            reproduction evidence or a concrete use case, please comment or open a
-            Discussion.
+            Closing this issue as out of scope / wontfix after 7 days of
+            inactivity; see the triage comment above for the reason. Please use
+            Discussions for usage questions and source-code hypotheses. If you
+            believe this was flagged in error, please comment with an observed
+            failure, a reproduction, or a concrete use case.
           close-pr-message: >-
             Closing this pull request as out of scope / wontfix after 7 days with
             no response. If you believe this was flagged in error, please leave a
