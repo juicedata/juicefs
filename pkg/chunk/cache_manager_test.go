@@ -20,9 +20,11 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
+	"github.com/juicedata/juicefs/pkg/object"
 	"github.com/prometheus/client_golang/prometheus"
 	dto "github.com/prometheus/client_model/go"
 	"github.com/stretchr/testify/require"
@@ -216,4 +218,62 @@ func TestCacheManager(t *testing.T) {
 	m.Unlock()
 	time.Sleep(3 * time.Second)
 	require.True(t, m.isEmpty())
+
+	// Removing from an empty manager is a no-op.
+	m.remove(k1, false)
+}
+
+// A block can be found through the legacy mapping after another cache
+// directory is added. EvictCache must remove it from that store too.
+func TestEvictCacheAfterAddingDir(t *testing.T) {
+	root := t.TempDir()
+	oldDir := filepath.Join(root, "cache-old")
+	newDir := filepath.Join(root, "cache-new")
+	blob, err := object.CreateStorage("file", filepath.Join(root, "objects")+string(os.PathSeparator), "", "", "")
+	require.NoError(t, err)
+	conf := defaultConf
+	conf.CacheDir = oldDir
+	conf.CacheEviction = Eviction2Random
+	conf.FreeSpace = 0.01
+	open := func(t *testing.T) *cachedStore {
+		t.Helper()
+		store := NewCachedStore(blob, conf, nil).(*cachedStore)
+		shutdownOnCleanup(t, store)
+		for _, cache := range store.bcache.(*cacheManager).stores {
+			require.Eventually(t, func() bool {
+				cache.Lock()
+				defer cache.Unlock()
+				return cache.scanned
+			}, 5*time.Second, time.Millisecond)
+		}
+		return store
+	}
+	const blocks = 128
+	t.Run("seed", func(t *testing.T) {
+		store := open(t)
+		for id := uint64(1); id <= blocks; id++ {
+			key := sliceForRead(id, 4, store).key(0)
+			require.NoError(t, blob.Put(t.Context(), key, strings.NewReader("data")))
+			require.NoError(t, store.FillCache(id, 4, nil))
+		}
+		require.Eventually(t, func() bool { return store.UsedMemory() == 0 }, 5*time.Second, time.Millisecond)
+	})
+
+	conf.CacheDir = oldDir + string(os.PathListSeparator) + newDir
+	store := open(t)
+	hit := func(id uint64) bool {
+		var found bool
+		require.NoError(t, store.CheckCache(id, 4, nil, func(exists bool, _ string, _ int) { found = exists }))
+		return found
+	}
+	var hits int
+	for id := uint64(1); id <= blocks; id++ {
+		if !hit(id) {
+			continue
+		}
+		hits++
+		require.NoError(t, store.EvictCache(id, 4, nil))
+		require.False(t, hit(id), "block %d still readable from cache after eviction", id)
+	}
+	require.NotZero(t, hits, "expected blocks served by the legacy mapping")
 }
