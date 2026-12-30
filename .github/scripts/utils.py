@@ -216,14 +216,14 @@ def is_port_in_use(port: int) -> bool:
     with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
         return s.connect_ex(('localhost', port)) == 0
 
-def get_storage(juicefs, meta_url):
+def get_status(juicefs, meta_url):
     output = subprocess.run([juicefs, 'status', meta_url], check=True, stdout=subprocess.PIPE).stdout.decode()
-    if 'get timestamp too slow' in output: 
-        # remove the first line caust it is tikv log message
-        output = '\n'.join(output.split('\n')[1:])
     print(f'status output: {output}')
-    storage = json.loads(output.replace("'", '"'))['Setting']['Storage']
-    return storage
+    # skip the log lines that tikv and mysql ([xorm]) print before the json
+    return json.loads(output[output.index('{'):])
+
+def get_storage(juicefs, meta_url):
+    return get_status(juicefs, meta_url)['Setting']['Storage']
 
 if __name__ == "__main__":
     run_jfs_cmd(['./juicefs-1.1.0-dev', 'rmr', '/tmp/sync-test/file_to_rmr', '--debug'])
