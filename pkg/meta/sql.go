@@ -425,6 +425,7 @@ func (m *dbMeta) initStatement() {
 	m.statement["edge.inode=node.inode"] = fmt.Sprintf("%sedge.inode=%snode.inode", m.tablePrefix, m.tablePrefix)
 	m.statement["edge.id"] = fmt.Sprintf("%sedge.id", m.tablePrefix)
 	m.statement["edge.name"] = fmt.Sprintf("%sedge.name", m.tablePrefix)
+	m.statement["edge.inode"] = fmt.Sprintf("%sedge.inode", m.tablePrefix)
 	m.statement["edge.type"] = fmt.Sprintf("%sedge.type", m.tablePrefix)
 	m.statement["edge.*"] = fmt.Sprintf("%sedge.*", m.tablePrefix)
 	m.statement["node.*"] = fmt.Sprintf("%snode.*", m.tablePrefix)
@@ -6422,7 +6423,7 @@ func (m *dbMeta) getDirFetcher() dirFetcher {
 			if plus {
 				s = s.Join("INNER", &node{}, m.sqlConv("edge.inode=node.inode")).Cols(m.sqlConv("edge.name"), m.sqlConv("node.*"))
 			} else {
-				s = s.Cols(m.sqlConv("edge.id"), m.sqlConv("edge.name"), m.sqlConv("edge.type"))
+				s = s.Cols(m.sqlConv("edge.id"), m.sqlConv("edge.name"), m.sqlConv("edge.inode"), m.sqlConv("edge.type"))
 			}
 			var nodes []namedNode
 			if err := s.Find(&nodes); err != nil {
