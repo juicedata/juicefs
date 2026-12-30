@@ -925,13 +925,24 @@ func NewCachedStore(storage object.ObjectStorage, config Config, reg prometheus.
 		for i := 0; i < store.conf.MaxUpload; i++ {
 			go store.uploader()
 		}
-		interval := time.Minute
+		interval := time.Second
 		if d := store.conf.UploadDelay; d > 0 {
-			if d < time.Minute {
+			if d < interval {
 				interval = d
+			}
+			if d < time.Minute {
 				logger.Warnf("delay uploading by %s (this value is too small, and is not recommended)", d)
 			} else {
 				logger.Infof("delay uploading by %s", d)
+			}
+		}
+		// Blocks that overflow pendingCh wait for this scan; a short interval keeps bursts from idling uploaders.
+		if v := os.Getenv("JFS_SCAN_INTERVAL"); v != "" {
+			if d, err := time.ParseDuration(v); err == nil && d > 0 {
+				interval = d
+				logger.Infof("scan delayed staging every %s (JFS_SCAN_INTERVAL)", d)
+			} else {
+				logger.Warnf("ignore invalid JFS_SCAN_INTERVAL %q", v)
 			}
 		}
 		go func() {
