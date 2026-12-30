@@ -37,16 +37,16 @@ jobs:
             provided within 30 days. Feel free to reopen when ready.
           DUPLICATE_ISSUE_MESSAGE: >-
             Closing this issue as a duplicate because no distinguishing details
-            were provided within 7 days. If this is a distinct problem, please
+            were provided within 14 days. If this is a distinct problem, please
             reply with how it differs and we can reopen it.
           WONTFIX_ISSUE_MESSAGE: >-
-            Closing this issue as out of scope / wontfix after 7 days of
+            Closing this issue as out of scope / wontfix after 14 days of
             inactivity; see the triage comment above for the reason. If you
             believe this was flagged in error, please comment with an observed
             failure on a maintained release, a reproduction, or a concrete use
             case.
           WONTFIX_PR_MESSAGE: >-
-            Closing this pull request as out of scope / wontfix after 7 days with
+            Closing this pull request as out of scope / wontfix after 14 days with
             no response. If you believe this was flagged in error, please leave a
             comment explaining the verified problem and scope.
         run: |
@@ -131,12 +131,12 @@ jobs:
             fi
           done < "$items"
 
-          inactive triage/duplicate 7 is:issue
+          inactive triage/duplicate 14 is:issue
           while read -r number is_pr; do
             take || break
             close_item "$number" "$is_pr" "$DUPLICATE_ISSUE_MESSAGE" ""
           done < "$items"
-          inactive triage/wontfix 7
+          inactive triage/wontfix 14
           while read -r number is_pr; do
             take || break
             close_item "$number" "$is_pr" "$WONTFIX_ISSUE_MESSAGE" "$WONTFIX_PR_MESSAGE"

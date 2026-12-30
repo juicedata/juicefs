@@ -10,8 +10,9 @@ on:
     - maintainer
     - write
     - triage
+  report-blocked-version: false
 if: github.event.issue.user.type != 'Bot'
-timeout-minutes: 15
+timeout-minutes: 30
 permissions:
   contents: read
   issues: read
@@ -30,6 +31,15 @@ tools:
     min-integrity: none
 engine: copilot
 safe-outputs:
+  report-issues: false
+  report-incomplete:
+    create-issue: false
+  threat-detection:
+    retries: 1
+    prompt: |
+      Run `threat_detection_result` by name as a standalone shell command
+      with the required flags. Do not look up or use its absolute path.
+      Confirm that the command returns `THREAT_DETECTION_RESULT_RECORDED`.
   add-labels:
     allowed:
       - triage/question
