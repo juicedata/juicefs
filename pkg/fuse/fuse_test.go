@@ -148,7 +148,9 @@ func waitMountpoint(mp string) chan error {
 		st, err := os.Stat(mp)
 		if err == nil {
 			if sys, ok := st.Sys().(*syscall.Stat_t); ok && sys.Ino == 1 {
-				ch <- nil
+				// Run go-fuse's WaitMount (pollHack) so Linux disables _OP_POLL
+				// before subtests open FUSE files in the same process (hanwen/go-fuse#165).
+				ch <- WaitMount()
 				return ch
 			}
 		}

@@ -24,6 +24,7 @@ import (
 	"os/exec"
 	"runtime"
 	"strings"
+	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -263,11 +264,11 @@ func (fs *fileSystem) Open(cancel <-chan struct{}, in *fuse.OpenIn, out *fuse.Op
 		out.OpenFlags |= fuse.FOPEN_DIRECT_IO
 	} else if entry.Attr.KeepCache {
 		out.OpenFlags |= fuse.FOPEN_KEEP_CACHE
-	} else {
+	} else if srv := fsserv.Load(); srv != nil {
 		if runtime.GOOS == "darwin" {
-			go fsserv.InodeNotify(uint64(in.NodeId), -1, 0)
+			go srv.InodeNotify(uint64(in.NodeId), -1, 0)
 		} else {
-			fsserv.InodeNotify(uint64(in.NodeId), -1, 0)
+			srv.InodeNotify(uint64(in.NodeId), -1, 0)
 		}
 	}
 	return 0
@@ -552,7 +553,8 @@ func Serve(v *vfs.VFS, options string, xattrs, ioctl bool) error {
 		}
 	}
 
-	fsserv = fssrv
+	fsserv.Store(fssrv)
+	defer fsserv.CompareAndSwap(fssrv, nil)
 	fssrv.Serve()
 	return nil
 }
@@ -596,11 +598,18 @@ func GenFuseOpt(name, options string, enableXattr, enableACL bool, maxWrite int,
 	return opt
 }
 
-var fsserv *fuse.Server
+var fsserv atomic.Pointer[fuse.Server]
+
+func WaitMount() error {
+	if srv := fsserv.Load(); srv != nil {
+		return srv.WaitMount()
+	}
+	return syscall.ENODEV
+}
 
 func Shutdown() bool {
-	if fsserv != nil {
-		return fsserv.Shutdown()
+	if srv := fsserv.Load(); srv != nil {
+		return srv.Shutdown()
 	}
 	return false
 }

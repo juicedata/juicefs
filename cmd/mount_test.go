@@ -38,6 +38,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/agiledragon/gomonkey/v2"
+	"github.com/juicedata/juicefs/pkg/fuse"
 	"github.com/juicedata/juicefs/pkg/meta"
 	"github.com/juicedata/juicefs/pkg/object"
 	"github.com/juicedata/juicefs/pkg/utils"
@@ -172,9 +173,11 @@ func mountTemp(t *testing.T, bucket *string, extraFormatOpts []string, extraMoun
 	}
 	if inode != 1 {
 		t.Fatalf("mount failed: inode of %s got %d, expect 1", testMountPoint, inode)
-	} else {
-		t.Logf("mount %s success", testMountPoint)
 	}
+	if err := fuse.WaitMount(); err != nil {
+		t.Fatalf("wait mount failed: %s", err)
+	}
+	t.Logf("mount %s success", testMountPoint)
 }
 
 func umountTemp(t *testing.T) {
@@ -373,6 +376,9 @@ func tryMountTemp(t *testing.T, bucket *string, extraFormatOpts []string, extraM
 	}
 	if inode != 1 {
 		return fmt.Errorf("mount failed: inode of %s is %d, expect 1", testMountPoint, inode)
+	}
+	if err := fuse.WaitMount(); err != nil {
+		return fmt.Errorf("wait mount failed: %w", err)
 	}
 	t.Logf("mount %s success", testMountPoint)
 	return nil
