@@ -4,26 +4,22 @@ about: Suggest an enhancement to the JuiceFS project
 labels: kind/feature
 ---
 
-<!--
-Search existing issues and PRs first and link relevant discussions.
-Describe one use case or limitation; a detailed implementation is not required.
-Use Discussions for setup and usage questions.
--->
+<!-- Read CONTRIBUTING.md and .github/WONTFIX.md first, and search existing issues. -->
 
 **What would you like to be added**:
 
 **Why is this needed**:
 
-<!-- Describe the workload, who is affected, and the current limitation. -->
+<!-- The workload and the current limitation. -->
 
-**Existing alternatives or workarounds**:
+**Alternatives you have tried**:
 
-<!-- What have you tried or considered, and why is it insufficient? -->
+**AI usage**:
+
+<!-- If AI was not used, or only for translation or copy-editing, write "None" and remove the fields below. -->
+
+- Extent: <!-- assisted / mostly generated / fully automated -->
+- Used for: <!-- e.g. use case analysis, proposal text -->
+- Tool, model and reasoning effort: <!-- e.g. Claude Code, Claude Opus x.x, high -->
 
 **Additional context (optional)**:
-
-<!--
-Related issues, expected behavior, known compatibility concerns or a proposed
-approach. Label assumptions and unverified claims. If AI generated substantial
-analysis or proposal text, briefly describe its use.
--->

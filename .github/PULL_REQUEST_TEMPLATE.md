@@ -1,8 +1,4 @@
-<!--
-Keep the description proportional to the change. Small, self-explanatory fixes
-can be brief and do not need a separate issue. Remove optional sections that do
-not apply. Link existing discussions instead of repeating their full history.
--->
+<!-- Keep the description proportional to the change. -->
 
 ## Problem
 
@@ -10,21 +6,20 @@ not apply. Link existing discussions instead of repeating their full history.
 
 ## Change
 
-<!-- Explain why this approach addresses the problem and any known limitations. -->
+<!-- Why this approach addresses the problem, and any known limitations. -->
 
 ## Validation
 
-<!--
-List checks you actually ran and their results, including relevant versions or
-backends. For a bug fix, describe the before/after behavior and regression
-coverage. State what was not run and why; do not present suggested checks as
-completed. For documentation changes, describe the relevant content/link checks.
--->
+<!-- Checks you actually ran and their results. -->
 
 ## Risks and open questions (if applicable)
 
-<!--
-Note compatibility, persisted formats, mixed-version clients, backend parity,
-failure recovery, or performance tradeoffs only when relevant to this change.
-Identify decisions that need maintainer input and link user-facing doc updates.
--->
+<!-- Compatibility, backend parity, failure recovery or performance impact, and decisions that need maintainer input. -->
+
+## AI usage
+
+<!-- If AI was not used, or only for translation or copy-editing, write "None" and remove the fields below. -->
+
+- Extent: <!-- assisted / mostly generated / fully automated -->
+- Used for: <!-- e.g. code, tests, root-cause analysis, PR description -->
+- Tool, model and reasoning effort: <!-- e.g. Claude Code, Claude Opus x.x, high -->

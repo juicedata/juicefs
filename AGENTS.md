@@ -1,122 +1,66 @@
 # AGENTS.md
 
+Read and follow [CONTRIBUTING.md](CONTRIBUTING.md) before starting work.
+Follow the relevant [issue template](.github/ISSUE_TEMPLATE) or
+[PR template](.github/PULL_REQUEST_TEMPLATE.md).
+
 JuiceFS is a POSIX-compatible distributed file system written in Go
 (`module github.com/juicedata/juicefs`). A client coordinates a **metadata engine**
 and **object storage**, exposing POSIX (FUSE) and an S3 gateway, plus Java/Hadoop
 (`sdk/java/`) and Python (`sdk/python/`) SDKs.
 
-Metadata engine families under `pkg/meta/`:
-
-- **Redis** — `redisMeta` (`redis.go`); also KeyDB.
-- **SQL/DB** — `dbMeta` (`sql.go`): MySQL, PostgreSQL, SQLite.
-- **KV (TKV)** — `kvMeta` (`tkv.go`): TiKV, etcd, BadgerDB, FoundationDB.
-
 ## Repository map
 
-Entry points: `main.go` (root) and `cmd/main.go` (CLI commands live in `cmd/`).
-
-| Path           | Responsibility                                                  |
-| -------------- | --------------------------------------------------------------- |
-| `cmd/`         | CLI subcommands (`mount`, `gateway`, `sync`, `format`, `gc`, …) |
-| `pkg/meta/`    | Metadata engine abstraction + per-engine implementations        |
-| `pkg/vfs/`     | Virtual filesystem layer (POSIX semantics)                      |
-| `pkg/fuse/`    | FUSE bindings (Linux/macOS); `pkg/winfsp/` for Windows          |
-| `pkg/fs/`      | High-level filesystem logic                                     |
-| `pkg/chunk/`   | Chunk / slice / block data management and caching               |
-| `pkg/object/`  | Object storage backend abstraction                              |
-| `pkg/gateway/` | S3-compatible gateway                                           |
-| `pkg/sync/`    | Data synchronization (`juicefs sync`)                           |
-| `pkg/acl/`     | POSIX ACL support                                               |
-| `docs/`        | Documentation: `docs/en/` (English), `docs/zh_cn/` (Chinese)    |
+- `main.go` and `cmd/main.go` — CLI entry points. Subcommands live in `cmd/`.
+- `pkg/meta/` — metadata interface and engine implementations
+  - `redisMeta` in `redis.go` — Redis and KeyDB
+  - `dbMeta` in `sql.go` — MySQL, PostgreSQL and SQLite
+  - `kvMeta` in `tkv.go` — TiKV, etcd, BadgerDB and FoundationDB
+- `pkg/vfs/` — virtual file system and POSIX semantics
+- `pkg/fuse/` and `pkg/winfsp/` — FUSE on Linux and macOS, WinFsp on Windows
+- `pkg/fs/` — high-level file system operations
+- `pkg/chunk/` — chunk, slice and block management and caching
+- `pkg/object/` — object storage backends
+- `pkg/gateway/` — S3-compatible gateway
+- `pkg/sync/` — data synchronization (`juicefs sync`)
+- `pkg/acl/` — POSIX ACLs
+- `docs/en/` and `docs/zh_cn/` — English and Chinese documentation
 
 ## Build
 
-```sh
-make juicefs                 # standard build -> ./juicefs
-STATIC=1 make juicefs        # static binary (needs musl-gcc)
-make BUILD=debug all         # debug build (-N -l)
-make juicefs.lite            # minimal build, most backends disabled
-make juicefs.ceph            # -tags ceph
-make juicefs.fdb             # -tags fdb (FoundationDB)
-```
+Run `make juicefs` to build `./juicefs`. See the [Makefile](Makefile)
+for other build targets.
 
-Local volume for manual testing (SQLite metadata):
+For local testing with SQLite metadata:
 
 ```sh
-./juicefs format sqlite3://test.db myjfs    # create a volume
-./juicefs mount  sqlite3://test.db /tmp/jfs # mount it
+./juicefs format sqlite3://test.db myjfs
+./juicefs mount sqlite3://test.db /tmp/jfs
 ```
 
 ## Test
 
-Use the smallest target covering your change. Targets are in the `Makefile`
-and mirror CI (`.github/workflows/unittests.yml`).
+Use the smallest [Makefile](Makefile) target covering your change.
+See [CI](.github/workflows/unittests.yml) for setup.
 
-```sh
-make test.meta.core          # ./pkg/meta/... core (no external services)
-make test.meta.non-core      # Redis/PostgreSQL/etcd/KeyDB engine tests
-make test.pkg                # all ./pkg/... except meta (-tags gluster)
-make test.cmd                # ./cmd/... (needs MinIO env, runs under sudo)
-make test.fdb                # FoundationDB tests (-tags fdb)
-```
+- `pkg/meta/` — run `make test.meta.core`.
+  - For engine-specific changes, also run `make test.meta.non-core` (Redis Cluster, PostgreSQL, etcd and KeyDB).
+  - For FoundationDB, also run `make test.fdb` (`-tags fdb`).
+- Other packages under `pkg/` — run `make test.pkg` (`-tags gluster`).
+- `cmd/` — run `make test.cmd` (requires MinIO and `sudo`).
 
-| Change scope       | Run                                                               |
-| ------------------ | ----------------------------------------------------------------- |
-| `pkg/meta/**`      | `make test.meta.core` (+ `test.meta.non-core` if engine-specific) |
-| `cmd/**`           | `make test.cmd`                                                   |
-| any other `pkg/**` | `make test.pkg`                                                   |
-
-- When fixing a bug, add a regression test that fails before the fix and passes after.
-- Group new test cases for the same module/category together; extend an existing test
-  rather than scattering new cases.
-
-## Lint & format
-
-- Run `go fmt` before committing.
-- Linting uses `golangci-lint` per `.golangci.yml`; pre-commit pins v1.52.2 and CI runs v2.6 (see `.github/workflows/verify.yml`).
-- Install hooks once with `pre-commit install` (config in `.pre-commit-config.yaml`).
-
-## Code style & license header
-
-- Follow [Effective Go](https://go.dev/doc/effective_go) and
-  [Go Code Review Comments](https://github.com/golang/go/wiki/CodeReviewComments).
-- Prefer self-explanatory code over redundant comments; keep necessary comments concise.
-- Every new `.go` file MUST start with the Apache 2.0 header (see `main.go` for the canonical template).
-
-## Version compatibility
-
-- Persistent metadata or serialization changes in `pkg/meta/{interface,redis,sql,tkv}.go`
-  must remain readable by new clients, and old clients must not silently drop new
-  fields when rewriting records.
-- When metadata fields change, review `pkg/meta/{dump,backup}.go`, `pkg/meta/*_bak.go`,
-  and `pb/backup.proto`. Released dump/load formats must remain readable; tolerate
-  unknown fields where feasible, reject unsupported formats explicitly, and never
-  silently lose correctness-critical data.
-- Evaluate mixed-version behavior for metadata features or semantic changes. If
-  unsafe, raise (never lower) `MinClientVersion` and enable the feature only after
-  old clients have exited.
-- FUSE option changes must preserve existing names and defaults. Review graceful
-  restart, `FuseOptions`, `StripOptions`, and old-config normalization in
-  `cmd/mount_unix.go`, `pkg/vfs/vfs.go`, and `pkg/fuse/fuse.go`.
-- Add compatibility tests, or explicitly report missing coverage during review.
+Changes in `pkg/meta/` must behave identically on Redis, SQL and KV; verify them with
+the shared tests. Keep related test cases together by extending existing tests.
 
 ## Agent boundaries
 
-- Correctness first: this is a distributed file system; small changes can affect data
-  integrity. Do not invent APIs, defaults, or behavior — verify against the code, and
-  don't bypass safety checks.
-- Metadata-engine parity: a semantic change in `pkg/meta/` must behave identically
-  across all three families (Redis, SQL/DB, KV) and be covered by their shared tests.
-- Behavior changes need matching unit tests; user-facing changes update the docs.
-- Keep issues and pr comments concise: state the problem clearly and avoid lengthy exposition.
-- Keep PRs minimal and focused on the current task; avoid unrelated features,
-  refactors, or formatting-only churn.
+- Prioritize correctness and data integrity. Verify claims against the code. Distinguish observations from hypotheses.
+- Keep metadata formats, dump/load formats and configurations backward and forward
+  compatible where possible; otherwise, state the incompatibility explicitly in the PR.
+  If mixed client versions are unsafe, raise (never lower) `MinClientVersion`.
+- Report only checks you actually ran and their results.
+- Keep issue and PR descriptions and comments concise: state the problem, the key
+  evidence and the change.
 - Do not hand-edit generated code or vendored dependencies.
 - Match existing conventions in the file you are editing.
-- Confirm before destructive or hard-to-reverse actions (deleting files, force pushes,
-  schema/data changes).
-- Do not extract single-use helpers preemptively. Inline the logic at the call site unless the helper is reused,
-  hides a genuinely complex boundary, or has a clear independent name that improves the caller.
-- Before adding complexity for a speculative or vanishingly unlikely race or security edge case,
-  explain the concrete failure mode, likelihood, and complexity cost to the user and get their buy-in.
-  Do not silently expand scope for theoretical robustness.
+- Do not extract single-use helpers unless they make the caller clearer.
