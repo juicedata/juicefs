@@ -8,6 +8,9 @@ on:
 permissions:
   contents: read
 
+concurrency:
+  group: ${{ github.workflow }}
+
 jobs:
   close-inactive:
     if: github.repository == 'juicedata/juicefs'
@@ -59,15 +62,20 @@ jobs:
           }
           warn() { echo "::warning::$*"; }
 
-          # Prints "<number> <is_pr>" for open items with the label and no
-          # activity for the given days. Assigned items, items in a milestone and
-          # items with P0-P2 are exempt.
+          # Writes "<number> <is_pr>" lines to $items for open items with the
+          # label and no activity for the given days, and fails the job if the
+          # search fails. Assigned items, items in a milestone and items with
+          # P0-P2 are exempt.
+          items="$RUNNER_TEMP/inactive-items"
           inactive() {
             local cutoff
             cutoff=$(date -u -d "$2 days ago" +%Y-%m-%dT%H:%M:%SZ)
             gh api -X GET search/issues -f per_page=100 \
               -f q="repo:$GITHUB_REPOSITORY is:open label:$1 updated:<$cutoff no:assignee no:milestone -label:P0 -label:P1 -label:P2 ${3:-}" \
-              --jq '.items[] | "\(.number) \(.pull_request != null)"'
+              --jq '.items[] | "\(.number) \(.pull_request != null)"' > "$items" || {
+              echo "::error::Failed to search inactive $1 items"
+              exit 1
+            }
           }
 
           close_item() {
@@ -79,37 +87,60 @@ jobs:
             sleep 2
           }
 
-          # Whether the latest comment is the needs-info reminder.
-          reminded() {
-            [ "$(gh api "repos/$GITHUB_REPOSITORY/issues/$1/comments" --paginate \
-              --jq '(.[-1].body // "") | contains("<!-- triage:needs-info-reminder -->")' | tail -n 1)" = true ]
+          # Prints "yes" if the latest comment is the needs-info reminder posted
+          # by this workflow after the label was last added, "no" otherwise, and
+          # nothing if the comments or label events cannot be read.
+          reminder_state() {
+            local labeled last login created marked
+            labeled=$(gh api "repos/$GITHUB_REPOSITORY/issues/$1/events" --paginate \
+              --jq '.[] | select(.event == "labeled" and .label.name == "triage/needs-info") | .created_at' | tail -n 1) &&
+              last=$(gh api "repos/$GITHUB_REPOSITORY/issues/$1/comments" --paginate \
+                --jq '.[] | "\(.user.login) \(.created_at) \((.body // "") | contains("<!-- triage:needs-info-reminder -->"))"' | tail -n 1) ||
+              return 0
+            read -r login created marked <<<"$last"
+            if [ "$login" = "github-actions[bot]" ] && [ "$marked" = true ] && [[ "$created" > "$labeled" ]]; then
+              echo yes
+            else
+              echo no
+            fi
           }
 
           # triage/needs-info: remind after 23 days without activity, then close
-          # if there is still no activity 7 days after the reminder.
+          # if there is still no activity 7 days after the reminder. Searching
+          # with 7 days of inactivity ensures the reminder is at least 7 days old.
+          inactive triage/needs-info 7
           while read -r number is_pr; do
-            if reminded "$number"; then
+            state=$(reminder_state "$number")
+            if [ "$state" = yes ]; then
               take || break
               close_item "$number" "$is_pr" "$NEEDS_INFO_ISSUE_MESSAGE" "$NEEDS_INFO_PR_MESSAGE"
+            elif [ -z "$state" ]; then
+              warn "Failed to read comments or events of #$number"
             fi
-          done < <(inactive triage/needs-info 7)
+          done < "$items"
+          inactive triage/needs-info 23
           while read -r number _; do
-            if ! reminded "$number"; then
+            state=$(reminder_state "$number")
+            if [ "$state" = no ]; then
               take || break
               gh api "repos/$GITHUB_REPOSITORY/issues/$number/comments" -f body="$NEEDS_INFO_REMINDER" > /dev/null ||
                 warn "Failed to remind #$number"
               sleep 2
+            elif [ -z "$state" ]; then
+              warn "Failed to read comments or events of #$number"
             fi
-          done < <(inactive triage/needs-info 23)
+          done < "$items"
 
+          inactive triage/duplicate 7 is:issue
           while read -r number is_pr; do
             take || break
             close_item "$number" "$is_pr" "$DUPLICATE_ISSUE_MESSAGE" ""
-          done < <(inactive triage/duplicate 7 is:issue)
+          done < "$items"
+          inactive triage/wontfix 7
           while read -r number is_pr; do
             take || break
             close_item "$number" "$is_pr" "$WONTFIX_ISSUE_MESSAGE" "$WONTFIX_PR_MESSAGE"
-          done < <(inactive triage/wontfix 7)
+          done < "$items"
 
           # triage/question: copy the issue and its author into a new Q&A
           # discussion that links back to the issue, then close the issue.
@@ -122,26 +153,38 @@ jobs:
             exit 0
           fi
           body_file="$RUNNER_TEMP/discussion-body.md"
+          inactive triage/question 7 is:issue
           while read -r number _; do
             take || break
             if ! issue=$(gh issue view "$number" --repo "$GITHUB_REPOSITORY" --json title,body,author,url,createdAt); then
               warn "Failed to read issue #$number"
               continue
             fi
-            # Discussion bodies are limited to 65536 characters.
-            jq -r '"Moved from \(.url), opened by @\(.author.login) on \(.createdAt).\n\n\(.body // "")" | .[0:60000]' \
-              <<<"$issue" > "$body_file"
+            # Reuse a discussion moved by an earlier run whose close step failed.
+            issue_url=$(jq -r '.url' <<<"$issue")
             if ! url=$(gh api graphql \
-              -f query='mutation($repo: ID!, $category: ID!, $title: String!, $body: String!) { createDiscussion(input: {repositoryId: $repo, categoryId: $category, title: $title, body: $body}) { discussion { url } } }' \
-              -f repo="$repo_id" -f category="$category_id" -f title="$(jq -r '.title' <<<"$issue")" -F body=@"$body_file" \
-              --jq '.data.createDiscussion.discussion.url'); then
-              warn "Failed to move issue #$number to Discussions"
-              sleep 2
+              -f query='query($q: String!) { search(query: $q, type: DISCUSSION, first: 10) { nodes { ... on Discussion { url body } } } }' \
+              -f q="repo:$GITHUB_REPOSITORY in:body \"Moved from $issue_url\"" |
+              jq -r --arg prefix "Moved from $issue_url," '[.data.search.nodes[] | select(.body | startswith($prefix)) | .url][0] // ""'); then
+              warn "Failed to search Discussions for #$number"
               continue
             fi
-            sleep 2
+            if [ -z "$url" ]; then
+              # Discussion bodies are limited to 65536 characters.
+              jq -r '"Moved from \(.url), opened by @\(.author.login) on \(.createdAt).\n\n\(.body // "")" | .[0:60000]' \
+                <<<"$issue" > "$body_file"
+              if ! url=$(gh api graphql \
+                -f query='mutation($repo: ID!, $category: ID!, $title: String!, $body: String!) { createDiscussion(input: {repositoryId: $repo, categoryId: $category, title: $title, body: $body}) { discussion { url } } }' \
+                -f repo="$repo_id" -f category="$category_id" -f title="$(jq -r '.title' <<<"$issue")" -F body=@"$body_file" \
+                --jq '.data.createDiscussion.discussion.url'); then
+                warn "Failed to move issue #$number to Discussions"
+                sleep 2
+                continue
+              fi
+              sleep 2
+            fi
             gh issue close "$number" --repo "$GITHUB_REPOSITORY" --reason "not planned" \
               --comment "Moved to Discussions after 7 days of inactivity: $url" ||
               warn "Failed to close #$number after moving it to $url"
             sleep 2
-          done < <(inactive triage/question 7 is:issue)
+          done < "$items"
