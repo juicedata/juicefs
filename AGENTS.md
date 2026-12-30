@@ -49,11 +49,18 @@ See [CI](.github/workflows/unittests.yml) for setup.
 - Other packages under `pkg/` — run `make test.pkg` (`-tags gluster`).
 - `cmd/` — run `make test.cmd` (requires MinIO and `sudo`).
 
+Changes in `pkg/meta/` must behave identically on Redis, SQL and KV; verify them with
+the shared tests. Keep related test cases together by extending existing tests.
+
 ## Agent boundaries
 
 - Prioritize correctness and data integrity. Verify claims against the code. Distinguish observations from hypotheses.
+- Keep metadata formats, dump/load formats and configurations backward and forward
+  compatible where possible; otherwise, state the incompatibility explicitly in the PR.
+  If mixed client versions are unsafe, raise (never lower) `MinClientVersion`.
 - Report only checks you actually ran and their results.
+- Keep issue and PR descriptions and comments concise: state the problem, the key
+  evidence and the change.
 - Do not hand-edit generated code or vendored dependencies.
 - Match existing conventions in the file you are editing.
-- Keep single-use logic inline unless a helper isolates a complex operation
-  or gives it a name that makes the caller easier to read.
+- Do not extract single-use helpers unless they make the caller clearer.
