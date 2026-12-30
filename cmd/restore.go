@@ -55,14 +55,19 @@ func restore(ctx *cli.Context) error {
 	if err != nil {
 		return err
 	}
+	var restoreErr error
 	for i := 1; i < ctx.NArg(); i++ {
 		hour := ctx.Args().Get(i)
-		doRestore(m, hour, ctx.Bool("put-back"), ctx.Int("threads"))
+		if err := doRestore(m, hour, ctx.Bool("put-back"), ctx.Int("threads")); err != nil {
+			if restoreErr == nil {
+				restoreErr = fmt.Errorf("restore %q: %w", hour, err)
+			}
+		}
 	}
-	return nil
+	return restoreErr
 }
 
-func doRestore(m meta.Meta, hour string, putBack bool, threads int) {
+func doRestore(m meta.Meta, hour string, putBack bool, threads int) error {
 	if err := m.NewSession(false); err != nil {
 		logger.Warningf("running without sessions because fail to new session: %s", err)
 	} else {
@@ -77,13 +82,13 @@ func doRestore(m meta.Meta, hour string, putBack bool, threads int) {
 	err := m.Lookup(ctx, meta.TrashInode, hour, &parent, &attr, false)
 	if err != 0 {
 		logger.Errorf("lookup %q: %s", hour, err)
-		return
+		return fmt.Errorf("lookup %q: %w", hour, err)
 	}
 	var entries []*meta.Entry
 	err = m.Readdir(ctx, parent, 0, &entries)
 	if err != 0 {
 		logger.Errorf("list %q: %s", hour, err)
-		return
+		return fmt.Errorf("list %q: %w", hour, err)
 	}
 	if len(entries) >= 2 {
 		entries = entries[2:]
@@ -103,6 +108,13 @@ func doRestore(m meta.Meta, hour string, putBack bool, threads int) {
 	}
 
 	todo := make(chan *meta.Entry, 1000)
+	var restoreErr error
+	var errOnce sync.Once
+	recordError := func(err error) {
+		errOnce.Do(func() {
+			restoreErr = err
+		})
+	}
 	p := utils.NewProgress(false)
 	successLabel := "rebuilt"
 	if putBack {
@@ -123,13 +135,17 @@ func doRestore(m meta.Meta, hour string, putBack bool, threads int) {
 			for e := range todo {
 				ps := bytes.SplitN(e.Name, []byte("-"), 3)
 				if len(ps) != 3 {
-					logger.Warnf("restore %s: invalid trash entry", string(e.Name))
+					err := fmt.Errorf("restore %s: invalid trash entry", string(e.Name))
+					logger.Warn(err)
+					recordError(err)
 					failed.Increment()
 					continue
 				}
 				dst, parseErr := strconv.Atoi(string(ps[0]))
 				if parseErr != nil {
-					logger.Warnf("restore %s: %v", string(e.Name), parseErr)
+					err := fmt.Errorf("restore %s: %w", string(e.Name), parseErr)
+					logger.Warn(err)
+					recordError(err)
 					failed.Increment()
 					continue
 				}
@@ -145,7 +161,9 @@ func doRestore(m meta.Meta, hour string, putBack bool, threads int) {
 						logger.Warnf("restore %s: target already exists", string(e.Name))
 						conflict.Increment()
 					default:
-						logger.Warnf("restore %s: %s", string(e.Name), st)
+						err := fmt.Errorf("restore %s: %w", string(e.Name), st)
+						logger.Warn(err)
+						recordError(err)
 						failed.Increment()
 					}
 				} else {
@@ -167,4 +185,6 @@ func doRestore(m meta.Meta, hour string, putBack bool, threads int) {
 	}
 	done.Done()
 	p.Done()
+
+	return restoreErr
 }

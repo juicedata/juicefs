@@ -108,11 +108,22 @@ func TestCompact(t *testing.T) {
 	assert.Equal(t, sumChunks, chunkCnt)
 
 	orderedDirs := []string{"d1/d11", "d1", "d2"}
-	for _, path := range orderedDirs {
+	for i, path := range orderedDirs {
 		d := dirs[path]
 
-		err := Main([]string{"", "compact", filepath.Join(testMountPoint, d.path)})
-		assert.Nil(t, err)
+		args := []string{"", "compact"}
+		if i == 0 {
+			plainDir := filepath.Join(t.TempDir(), "not-a-juicefs-mount")
+			require.NoError(t, os.Mkdir(plainDir, 0755))
+			args = append(args, filepath.Join(testMountPoint, "missing"), plainDir)
+		}
+		args = append(args, filepath.Join(testMountPoint, d.path))
+		err := Main(args)
+		if i == 0 {
+			assert.Error(t, err)
+		} else {
+			assert.NoError(t, err)
+		}
 
 		sumChunks -= d.fileCnt * (d.filePart - 1)
 		// Compaction returns before old slices are deleted asynchronously.

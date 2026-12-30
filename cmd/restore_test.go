@@ -1,12 +1,97 @@
 package cmd
 
 import (
+	"errors"
 	"fmt"
 	"os"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
+
+	"github.com/juicedata/juicefs/pkg/meta"
 )
+
+type restoreMetaStub struct {
+	meta.Meta
+	lookupErr  syscall.Errno
+	readdirErr syscall.Errno
+	renameErr  syscall.Errno
+	entries    []*meta.Entry
+	renamed    []string
+}
+
+func (m *restoreMetaStub) NewSession(bool) error { return nil }
+func (m *restoreMetaStub) CloseSession() error   { return nil }
+func (m *restoreMetaStub) Lookup(meta.Context, meta.Ino, string, *meta.Ino, *meta.Attr, bool) syscall.Errno {
+	return m.lookupErr
+}
+func (m *restoreMetaStub) Readdir(_ meta.Context, _ meta.Ino, _ uint8, entries *[]*meta.Entry) syscall.Errno {
+	*entries = m.entries
+	return m.readdirErr
+}
+func (m *restoreMetaStub) Rename(_ meta.Context, _ meta.Ino, oldName string, _ meta.Ino, _ string, _ uint32, _ *meta.Ino, _ *meta.Attr) syscall.Errno {
+	m.renamed = append(m.renamed, oldName)
+	return m.renameErr
+}
+
+func TestDoRestoreReturnsLookupAndListErrors(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		meta *restoreMetaStub
+		want error
+	}{
+		{name: "lookup", meta: &restoreMetaStub{lookupErr: syscall.ENOENT}, want: syscall.ENOENT},
+		{name: "list", meta: &restoreMetaStub{readdirErr: syscall.EIO}, want: syscall.EIO},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if err := doRestore(tc.meta, "2026-01-01-00", true, 1); !errors.Is(err, tc.want) {
+				t.Fatalf("doRestore error = %v, want %v", err, tc.want)
+			}
+		})
+	}
+}
+
+func TestDoRestoreReturnsEntryFailuresButIgnoresConflicts(t *testing.T) {
+	entries := []*meta.Entry{{}, {}, {Name: []byte("2-3-file")}}
+	t.Run("entry failure", func(t *testing.T) {
+		m := &restoreMetaStub{entries: entries, renameErr: syscall.ENOENT}
+		if err := doRestore(m, "2026-01-01-00", true, 1); !errors.Is(err, syscall.ENOENT) {
+			t.Fatalf("doRestore error = %v, want %v", err, syscall.ENOENT)
+		}
+	})
+	t.Run("conflict", func(t *testing.T) {
+		m := &restoreMetaStub{entries: entries, renameErr: syscall.EEXIST}
+		if err := doRestore(m, "2026-01-01-00", true, 1); err != nil {
+			t.Fatalf("doRestore returned an error for a conflict: %v", err)
+		}
+	})
+}
+
+func TestDoRestoreReturnsMalformedEntryErrorsAndContinues(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		bad  string
+	}{
+		{name: "missing separators", bad: "bad-entry"},
+		{name: "nonnumeric parent", bad: "not-a-number-3-file"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			m := &restoreMetaStub{entries: []*meta.Entry{
+				{}, {},
+				{Name: []byte(tc.bad)},
+				{Name: []byte("2-3-file")},
+			}}
+
+			if err := doRestore(m, "2026-01-01-00", true, 1); err == nil {
+				t.Fatal("doRestore returned nil for a malformed entry")
+			}
+			if len(m.renamed) != 1 || m.renamed[0] != "2-3-file" {
+				t.Fatalf("Rename calls = %v, want [2-3-file]", m.renamed)
+			}
+		})
+	}
+}
 
 func TestRestore(t *testing.T) {
 	mountTemp(t, nil, nil, nil)
@@ -30,9 +115,9 @@ func TestRestore(t *testing.T) {
 	}
 
 	hour := time.Now().UTC().Format("2006-01-02-15")
-	restoreArgs := []string{"", "restore", testMeta, hour}
-	if err := Main(restoreArgs); err != nil {
-		t.Fatalf("restore failed: %s", err)
+	restoreArgs := []string{"", "restore", testMeta, "1999-01-01-00", hour}
+	if err := Main(restoreArgs); err == nil {
+		t.Fatal("restore should report the missing hour")
 	}
 
 	hourDir := fmt.Sprintf("%s/%s/%s", testMountPoint, ".trash", hour)

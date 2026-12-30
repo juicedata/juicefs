@@ -63,28 +63,46 @@ func compact(ctx *cli.Context) error {
 	}
 
 	paths := ctx.Args().Slice()
+	var compactErr error
 	for i := 0; i < len(paths); i++ {
 		path, err := filepath.Abs(paths[i])
 		if err != nil {
-			logger.Fatalf("get absolute path of %q error: %v", paths[i], err)
+			err = fmt.Errorf("get absolute path of %q: %w", paths[i], err)
+			logger.Error(err)
+			if compactErr == nil {
+				compactErr = err
+			}
+			continue
 		}
 
 		inodeNo, err := utils.GetFileInode(path)
 		if err != nil {
-			logger.Errorf("lookup inode for %q error: %v", path, err)
+			err = fmt.Errorf("lookup inode for %q: %w", path, err)
+			logger.Error(err)
+			if compactErr == nil {
+				compactErr = err
+			}
 			continue
 		}
 		inode := meta.Ino(inodeNo)
 
 		if !inode.IsValid() {
-			logger.Fatalf("inode numbe %d not valid", inode)
+			err = fmt.Errorf("inode number %d is not valid", inode)
+			logger.Error(err)
+			if compactErr == nil {
+				compactErr = err
+			}
+			continue
 		}
 
 		if err = doCompact(inode, path, uint16(coCnt)); err != nil {
 			logger.Error(err)
+			if compactErr == nil {
+				compactErr = err
+			}
 		}
 	}
-	return nil
+	return compactErr
 }
 
 func doCompact(inode meta.Ino, path string, coCnt uint16) error {
@@ -103,7 +121,7 @@ func doCompact(inode meta.Ino, path string, coCnt uint16) error {
 
 	_, err = f.Write(wb.Bytes())
 	if err != nil {
-		logger.Fatalf("write message: %s", err)
+		return fmt.Errorf("write message: %w", err)
 	}
 
 	progress := utils.NewProgress(false)
@@ -117,7 +135,7 @@ func doCompact(inode meta.Ino, path string, coCnt uint16) error {
 	progress.Done()
 
 	if errno == syscall.EINVAL {
-		logger.Fatalf("compact is not supported, please upgrade and mount again")
+		return fmt.Errorf("compact is not supported, please upgrade and mount again")
 	}
 	if errno != 0 {
 		return fmt.Errorf("compact [%d:%s] error: %s", inode, path, errno)
