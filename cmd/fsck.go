@@ -67,7 +67,7 @@ $ juicefs fsck redis://localhost --path /d1/d2 --recursive`,
 			},
 			&cli.BoolFlag{
 				Name:  "sync-dir-stat",
-				Usage: "sync stat of all directories, even if they are existed and not broken (NOTE: it may take a long time for huge trees)",
+				Usage: "sync stat of all directories, even if they are existed and not broken (NOTE: it may take a long time for huge trees); with '--path / --recursive --repair', also recalculate used space and inodes of the volume",
 			},
 			&cli.StringFlag{
 				Name:  "repair-dir-mode",
