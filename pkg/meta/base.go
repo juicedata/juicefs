@@ -2631,7 +2631,7 @@ func (m *baseMeta) Check(ctx Context, fpath string, opt *CheckOpt) error {
 
 	var hasError bool
 	var walkError bool
-	needSyncVolumeStat := fpath == "/" && opt.Repair && opt.SyncDirStat
+	needSyncVolumeStat := fpath == "/" && opt.Recursive && opt.Repair && opt.SyncDirStat
 	seen := make(map[Ino]bool)
 	var volumeUsed, volumeInodes int64
 	recordStat := func(ino Ino, attr *Attr) {
@@ -2691,7 +2691,7 @@ func (m *baseMeta) Check(ctx Context, fpath string, opt *CheckOpt) error {
 		return errors.Wrap(err, "load meta format")
 	}
 	if opt.SyncDirStat && !format.DirStats {
-		logger.Warn("dir stats is disabled, flag '--sync-dir-stat' will be ignored")
+		logger.Warn("dir stats is disabled, '--sync-dir-stat' will not sync the stat of directories")
 	}
 	var lock sync.Mutex
 	listSlices := func(inode Ino, path string) {

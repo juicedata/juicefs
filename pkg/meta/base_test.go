@@ -3650,6 +3650,32 @@ func testCheckAndRepair(t *testing.T, m Meta) {
 		}
 	}
 
+	// only a recursive check sees every inode, so only it may reset the volume counters
+	base := m.getBase()
+	require.NoError(t, base.syncVolumeStat(Background(), 1<<30, 1<<20))
+	used, err := base.en.getCounter(usedSpace)
+	require.NoError(t, err)
+	inodes, err := base.en.getCounter(totalInodes)
+	require.NoError(t, err)
+	opt := &CheckOpt{Repair: true, SyncDirStat: true, ShowProgress: showProgress, Slices: slices}
+	require.NoError(t, m.Check(Background(), "/", opt))
+	v, err := base.en.getCounter(usedSpace)
+	require.NoError(t, err)
+	require.Equal(t, used, v)
+	v, err = base.en.getCounter(totalInodes)
+	require.NoError(t, err)
+	require.Equal(t, inodes, v)
+	opt.Recursive = true
+	require.NoError(t, m.Check(Background(), "/", opt))
+	v, err = base.en.getCounter(usedSpace)
+	require.NoError(t, err)
+	require.Positive(t, v)
+	require.Less(t, v, used)
+	v, err = base.en.getCounter(totalInodes)
+	require.NoError(t, err)
+	require.Positive(t, v)
+	require.Less(t, v, inodes)
+
 	// doRepair should keep the given nlink when trustNlink is set
 	var before Attr
 	if st := m.GetAttr(Background(), d4Inode, &before); st != 0 {
