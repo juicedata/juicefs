@@ -59,6 +59,7 @@ slug: /adopters
 | [Tongcheng Travel](https://www.tongchengir.com)  | Internet service, File sharing    | [Tongcheng Travel Chose JuiceFS over CephFS to Manage Hundreds of Millions of Files](https://juicefs.com/en/blog/user-stories/juicefs-vs-cephfs-distributed-file-system-artificial-intelligence-storage)          |
 | [Skyplatanus](https://www.kuaidianyuedu.com)  | Internet service, AI, File sharing |              |
 | [NetEase Games](https://www.neteasegames.com)   | Gaming, Data platform, File sharing      | [50%+ Cut in Both Storage & Compute Costs: Designing NetEase Games' Cloud Big Data Platform](https://juicefs.com/en/blog/user-stories/cut-storage-compute-costs-cloud-big-data-platform)   |
+| [GameServerKings](https://www.gameserverkings.com/) | Game server hosting, Persistent storage for Kubernetes workloads | |
 | [Joyient](http://www.joyient.com)  | Gaming, File sharing, VFX rendering |            |
 | [CVTE](http://www.cvte.com/en)  | Education, File sharing  |            |
 | [Ricequant](https://www.ricequant.com)  | Quantitative trading, AI, File sharing   |         |
