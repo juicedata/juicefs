@@ -36,12 +36,18 @@ func listAll(ctx context.Context, store object.ObjectStorage, prefix, start, end
 
 	out := make(chan object.Object, maxResults*10)
 
+	emittedStart := false
+
 	// As the result of object storage's List method doesn't include the marker key,
 	// we try List the marker key separately.
 	if includeStart && start != "" && strings.HasPrefix(start, prefix) {
-		if obj, err := store.Head(ctx, start); err == nil {
-			logger.Debugf("Found start key: %s from %s in %s", start, store, time.Since(startTime))
-			out <- obj
+		if obj, err := store.Head(ctx, start); err == nil && inListRange(obj.Key(), start, end, true) {
+			walkAsDir := obj.IsDir() && (!obj.IsSymlink() || followLink)
+			if !walkAsDir || strings.HasSuffix(obj.Key(), "/") {
+				logger.Debugf("Found start key: %s from %s in %s", start, store, time.Since(startTime))
+				out <- obj
+				emittedStart = true
+			}
 		}
 	}
 
@@ -69,7 +75,16 @@ func listAll(ctx context.Context, store object.ObjectStorage, prefix, start, end
 
 	objs, hasMore, nextToken, err := store.List(ctx, prefix, marker, "", "", maxResults, followLink)
 	if errors.Is(err, utils.ErrNotSUP) {
-		return object.ListAllWithDelimiter(ctx, store, prefix, start, end, followLink)
+		exclusiveEnd := end
+		if end != "" {
+			exclusiveEnd += "\x00"
+		}
+		walk, err := object.ListAllWithDelimiter(ctx, store, prefix, start, exclusiveEnd, followLink)
+		if err != nil {
+			return nil, err
+		}
+		go forwardListRange(ctx, walk, out, start, end, includeStart && !emittedStart)
+		return out, nil
 	}
 	if err != nil {
 		logger.Errorf("Can't list %s: %s", store, err.Error())
@@ -143,6 +158,22 @@ func listAll(ctx context.Context, store object.ObjectStorage, prefix, start, end
 		}
 	}()
 	return out, nil
+}
+
+func forwardListRange(ctx context.Context, keys <-chan object.Object, out chan<- object.Object, start, end string, includeStart bool) {
+	defer close(out)
+	for obj := range keys {
+		if obj != nil && !inListRange(obj.Key(), start, end, includeStart) {
+			continue
+		}
+		select {
+		case out <- obj:
+		case <-ctx.Done():
+			for range keys {
+			}
+			return
+		}
+	}
 }
 
 // ListAll on all the keys that starts at marker from object storage.

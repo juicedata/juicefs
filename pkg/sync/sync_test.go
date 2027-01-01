@@ -258,6 +258,101 @@ func TestSyncForceUpdateDeleteDst(t *testing.T) {
 
 // Directories listed as child prefixes must be synced even when --start
 // sorts before them, regardless of the number of list threads.
+func TestSyncInclusiveRange(t *testing.T) {
+	files := []string{"a", "aa", "b", "bb", "c"}
+	for _, tc := range []struct {
+		name, start, end, dir string
+		src, dst, want        []string
+		copies                int64
+	}{
+		{"inclusive", "a", "b", "", files, nil, []string{"a", "aa", "b"}, 3},
+		{"equal", "dir/a", "dir/a", "dir", []string{"dir/a", "dir/aa"}, nil, []string{"a"}, 1},
+		{"inside-child", "dir/b", "dir/c", "dir", []string{"dir/a", "dir/b", "dir/c", "dir/d"}, nil, []string{"b", "c"}, 2},
+		{"delete-dst", "a", "b", "", files, []string{"ab", "z"}, []string{"a", "aa", "b", "z"}, 3},
+	} {
+		for _, threads := range []int{1, 2} {
+			t.Run(fmt.Sprintf("%s/threads=%d", tc.name, threads), func(t *testing.T) {
+				dstDir := t.TempDir() + "/"
+				src, err := object.CreateStorage("file", t.TempDir()+"/", "", "", "")
+				if err != nil {
+					t.Fatal(err)
+				}
+				dst, err := object.CreateStorage("file", dstDir, "", "", "")
+				if err != nil {
+					t.Fatal(err)
+				}
+				for _, key := range tc.src {
+					if err := src.Put(ctx, key, strings.NewReader(key)); err != nil {
+						t.Fatal(err)
+					}
+				}
+				for _, key := range tc.dst {
+					if err := dst.Put(ctx, key, strings.NewReader(key)); err != nil {
+						t.Fatal(err)
+					}
+				}
+				config := &Config{Start: tc.start, End: tc.end, DeleteDst: tc.dst != nil,
+					Threads: 1, ListThreads: threads, ListDepth: 2, Limit: -1, MaxSize: math.MaxInt64, Quiet: true}
+				if err := Sync(ctx, src, dst, config); err != nil {
+					t.Fatal(err)
+				}
+				entries, err := os.ReadDir(dstDir + tc.dir)
+				if err != nil {
+					t.Fatal(err)
+				}
+				var got []string
+				for _, entry := range entries {
+					got = append(got, entry.Name())
+				}
+				if !reflect.DeepEqual(got, tc.want) {
+					t.Errorf("destination entries = %v, want %v", got, tc.want)
+				}
+				if n := copied.Current(); n != tc.copies {
+					t.Errorf("copied %d objects, want %d", n, tc.copies)
+				}
+			})
+		}
+	}
+}
+
+func TestListAllFileStart(t *testing.T) {
+	root := t.TempDir() + "/"
+	store, err := object.CreateStorage("file", root, "", "", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Mkdir(root+"dir", 0755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink("missing", root+"dir/link"); err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		start string
+		want  []string
+	}{
+		{"dir", []string{"dir/", "dir/link"}},
+		{"dir/link", []string{"dir/link"}},
+	} {
+		t.Run(tc.start, func(t *testing.T) {
+			keys, err := ListAll(store, "", tc.start, "", false)
+			if err != nil {
+				t.Fatal(err)
+			}
+			var got []string
+			for obj := range keys {
+				if obj == nil {
+					t.Fatal("listing failed")
+				}
+				got = append(got, obj.Key())
+			}
+			if !reflect.DeepEqual(got, tc.want) {
+				t.Errorf("keys = %v, want %v", got, tc.want)
+			}
+		})
+	}
+}
+
 func TestSyncDirsWithStartAndListThreads(t *testing.T) {
 	for _, listThreads := range []int{1, 2} {
 		t.Run(fmt.Sprintf("list-threads=%d", listThreads), func(t *testing.T) {
