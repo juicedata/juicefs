@@ -38,6 +38,7 @@ type etcdTxn struct {
 	ctx      context.Context
 	kv       etcd.KV
 	observed map[string]int64
+	empty    []string // prefixes without any key
 	buffer   map[string][]byte
 }
 
@@ -129,6 +130,9 @@ func (tx *etcdTxn) exist(prefix []byte) bool {
 	if err != nil {
 		panic(fmt.Errorf("get prefix %v with count only: %s", string(prefix), err))
 	}
+	if resp.Count == 0 {
+		tx.empty = append(tx.empty, string(prefix))
+	}
 	return resp.Count > 0
 }
 
@@ -140,6 +144,7 @@ func (tx *etcdTxn) set(key, value []byte) {
 			panic(err)
 		}
 		tx.observed = make(map[string]int64)
+		tx.empty = nil
 		tx.buffer = make(map[string][]byte)
 	}
 }
@@ -169,6 +174,9 @@ func (tx *etcdTxn) commmit() error {
 	var ops []etcd.Op
 	for k, v := range tx.observed {
 		conds = append(conds, etcd.Compare(etcd.ModRevision(k), "=", v))
+	}
+	for _, p := range tx.empty { // fails if a key was added since then
+		conds = append(conds, etcd.Compare(etcd.CreateRevision(p), "=", 0).WithPrefix())
 	}
 	for k, v := range tx.buffer {
 		var op etcd.Op
@@ -226,6 +234,7 @@ func (c *etcdClient) txn(ctx context.Context, f func(*kvTxn) error, retry int) (
 		ctx,
 		c.kv,
 		make(map[string]int64),
+		nil,
 		make(map[string][]byte),
 	}
 	defer func() {
