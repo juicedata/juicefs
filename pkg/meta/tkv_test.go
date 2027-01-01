@@ -26,9 +26,11 @@ import (
 	"sort"
 	"syscall"
 	"testing"
+	"time"
 
 	"github.com/dgraph-io/badger/v4"
 	aclAPI "github.com/juicedata/juicefs/pkg/acl"
+	"github.com/stretchr/testify/require"
 )
 
 type aclRollbackClient struct {
@@ -322,6 +324,43 @@ func TestEtcdClient(t *testing.T) { //skip mutate
 		t.Fatalf("create meta: %s", err)
 	}
 	testMeta(t, m)
+}
+
+// A directory must not be removed when an entry is added after it was found empty.
+func TestEtcdClientRemoveDirWhileCreating(t *testing.T) { //skip mutate
+	if os.Getenv("SKIP_NON_CORE") == "true" {
+		t.Skipf("skip non-core test")
+	}
+	conf := testConfig()
+	conf.SkipDirMtime = time.Minute // create does not update the directory
+	raw, err := newKVMeta("etcd", fmt.Sprintf("%s/jfs-rmdir", os.Getenv("ETCD_ADDR")), conf)
+	require.NoError(t, err)
+	m := raw.(*kvMeta)
+	defer m.Shutdown()
+	require.NoError(t, m.Reset())
+	require.NoError(t, m.Init(testFormat(), true))
+
+	ctx, client := Background(), m.client
+	for name, remove := range map[string]func(parent Ino) syscall.Errno{
+		"Rmdir":  func(parent Ino) syscall.Errno { return m.Rmdir(ctx, parent, "d") },
+		"Rename": func(parent Ino) syscall.Errno { return m.Rename(ctx, parent, "src", parent, "d", 0, nil, nil) },
+	} {
+		t.Run(name, func(t *testing.T) {
+			var parent, dir, inode Ino
+			var attr Attr
+			require.Zero(t, m.Mkdir(ctx, RootInode, name, 0755, 0, 0, &parent, nil))
+			require.Zero(t, m.Mkdir(ctx, parent, "src", 0755, 0, 0, &inode, nil))
+			require.Zero(t, m.Mkdir(ctx, parent, "d", 0755, 0, 0, &dir, nil))
+			// The callback runs once, just before the removal commits.
+			m.client = &aclRollbackClient{tkvClient: client, childKey: m.inodeKey(parent), onRollback: func(*kvTxn) {
+				require.Zero(t, m.Create(ctx, dir, "f", 0644, 0, 0, &inode, nil))
+			}}
+			require.Equal(t, syscall.ENOTEMPTY, remove(parent))
+			require.Zero(t, m.Lookup(ctx, parent, "d", &inode, &attr, true))
+			require.Equal(t, dir, inode)
+			require.Zero(t, m.Lookup(ctx, dir, "f", &inode, &attr, true))
+		})
+	}
 }
 
 func testTKV(t *testing.T, c tkvClient) {
