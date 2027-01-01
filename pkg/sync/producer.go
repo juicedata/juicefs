@@ -498,12 +498,14 @@ func startProducer(ctx context.Context, tasks chan<- object.Object, src, dst obj
 	commonPrefix := make(chan object.Object, 1000)
 	startAfter := checkpointMgr.GetLastListedKey(prefix)
 
+	subtreeInRange := func(key string) bool {
+		return (key >= config.Start || strings.HasPrefix(config.Start, key)) &&
+			(config.End == "" || key <= config.End)
+	}
 	var onChildPrefix func(string)
 	if checkpointMgr != nil {
 		onChildPrefix = func(key string) {
-			if (len(config.rules) == 0 || matchLeveledPath(config.rules, key)) &&
-				key >= config.Start &&
-				(config.End == "" || key <= config.End) {
+			if (len(config.rules) == 0 || matchLeveledPath(config.rules, key)) && subtreeInRange(key) {
 				checkpointMgr.RegisterChildPrefix(key, listDepth-1)
 			}
 		}
@@ -573,11 +575,7 @@ func startProducer(ctx context.Context, tasks chan<- object.Object, src, dst obj
 				logger.Infof("exclude prefix %s", c.Key())
 				continue
 			}
-			if c.Key() < config.Start {
-				logger.Infof("ignore prefix %s", c.Key())
-				continue
-			}
-			if config.End != "" && c.Key() > config.End {
+			if !subtreeInRange(c.Key()) {
 				logger.Infof("ignore prefix %s", c.Key())
 				continue
 			}
@@ -598,14 +596,21 @@ func startProducer(ctx context.Context, tasks chan<- object.Object, src, dst obj
 		}
 	}()
 
+	if config.Start != "" || config.End != "" {
+		srcInRange, dstInRange := make(chan object.Object), make(chan object.Object)
+		go forwardListRange(listCtx, srckeys, srcInRange, config.Start, config.End, true)
+		go forwardListRange(listCtx, dstkeys, dstInRange, config.Start, config.End, true)
+		srckeys, dstkeys = srcInRange, dstInRange
+	}
+
 	// sync returned objects
 	err = produce(ctx, tasks, srckeys, dstkeys, config, checkpointMgr, prefix)
 	if err != nil {
 		cancel()
-		for range srckeys {
-		}
 	}
-	// consume all the keys from dst
+	// Both listings must finish sending child prefixes before commonPrefix closes.
+	for range srckeys {
+	}
 	for range dstkeys {
 	}
 	close(commonPrefix)
